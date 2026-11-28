@@ -40,6 +40,13 @@ pub use schema::{
     FieldSpec, FieldType, SchemaFrom, parse_fields, parse_optional_fields, schema_of,
 };
 
+#[cfg(any(feature = "connector-file", feature = "connector-s3"))]
+pub mod compression;
+#[cfg(any(feature = "connector-file", feature = "connector-s3"))]
+pub mod partition;
+#[cfg(any(feature = "connector-file", feature = "connector-s3"))]
+pub mod table_format;
+
 #[cfg(feature = "connector-channel")]
 pub mod channel;
 #[cfg(feature = "connector-clickhouse")]

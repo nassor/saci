@@ -547,18 +547,18 @@ fn temporality_from_name(name: &str) -> Option<AggregationTemporality> {
 }
 
 /// An empty string is OTLP's "not set" for unit, description and scope name.
-fn empty_to_none(text: &str) -> Option<String> {
+pub(crate) fn empty_to_none(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
 /// OTLP's fixed64 fields carry no presence, so zero is "not set".
-fn nonzero(value: u64) -> Option<u64> {
+pub(crate) fn nonzero(value: u64) -> Option<u64> {
     (value != 0).then_some(value)
 }
 
 /// The `otel.scope` object for one instrumentation scope, empty when the scope
 /// is unknown.
-fn scope_to_json(scope: Option<&InstrumentationScope>) -> Map<String, Json> {
+pub(crate) fn scope_to_json(scope: Option<&InstrumentationScope>) -> Map<String, Json> {
     let mut object = Map::new();
     let Some(scope) = scope else {
         return object;
@@ -587,14 +587,14 @@ fn point_attributes(attributes: &[KeyValue], scope: &Map<String, Json>) -> Map<S
 }
 
 /// One resource's attribute list as a JSON object.
-fn attributes_to_json(resource: Option<&Resource>) -> Map<String, Json> {
+pub(crate) fn attributes_to_json(resource: Option<&Resource>) -> Map<String, Json> {
     resource.map_or_else(Map::new, |resource| {
         attributes_to_json_from(&resource.attributes)
     })
 }
 
 /// An OTLP attribute list as a JSON object.
-fn attributes_to_json_from(attributes: &[KeyValue]) -> Map<String, Json> {
+pub(crate) fn attributes_to_json_from(attributes: &[KeyValue]) -> Map<String, Json> {
     let mut object = Map::with_capacity(attributes.len());
     for attribute in attributes {
         object.insert(attribute.key.clone(), any_value_to_json(&attribute.value));
@@ -603,7 +603,7 @@ fn attributes_to_json_from(attributes: &[KeyValue]) -> Map<String, Json> {
 }
 
 /// One OTLP attribute value in its JSON form.
-fn any_value_to_json(value: &Option<AnyValue>) -> Json {
+pub(crate) fn any_value_to_json(value: &Option<AnyValue>) -> Json {
     let inner = value.as_ref().and_then(|value| value.value.as_ref());
     match inner {
         None => Json::Null,
@@ -786,7 +786,7 @@ fn summary_distribution(point: &SummaryDataPoint) -> Json {
 
 /// One column's value in one row, before it is read as the column's own type.
 #[derive(Debug, Clone, PartialEq)]
-enum Cell {
+pub(crate) enum Cell {
     Null,
     Text(String),
     I64(i64),
@@ -813,7 +813,7 @@ fn canonical_cell(row: &Row, column: &str) -> Option<Cell> {
 }
 
 /// An optional string as a cell.
-fn optional_text(text: &Option<String>) -> Cell {
+pub(crate) fn optional_text(text: &Option<String>) -> Cell {
     match text {
         Some(text) => Cell::Text(text.clone()),
         None => Cell::Null,
@@ -821,7 +821,7 @@ fn optional_text(text: &Option<String>) -> Cell {
 }
 
 /// A JSON object as a cell, null when it holds no key.
-fn object_cell(object: &Map<String, Json>) -> Cell {
+pub(crate) fn object_cell(object: &Map<String, Json>) -> Cell {
     if object.is_empty() {
         Cell::Null
     } else {
@@ -842,7 +842,7 @@ fn declared_cell(row: &Row, column: &str) -> Cell {
 }
 
 /// One JSON attribute value as a cell.
-fn json_to_cell(value: &Json) -> Cell {
+pub(crate) fn json_to_cell(value: &Json) -> Cell {
     match value {
         Json::Null => Cell::Null,
         Json::Bool(flag) => Cell::Bool(*flag),
@@ -929,7 +929,7 @@ fn build_columns(schema: &Schema, rows: &[Row]) -> Result<Vec<ArrayRef>, SaciErr
 /// Returns [`SaciError::Generic`] when a cell cannot be read as the column's
 /// type, when a non-nullable column has a row with no value, or when the
 /// column's type has no representation here.
-fn build_column(field: &Field, cells: Vec<Cell>) -> Result<ArrayRef, SaciError> {
+pub(crate) fn build_column(field: &Field, cells: Vec<Cell>) -> Result<ArrayRef, SaciError> {
     let name = field.name().as_str();
     if !field.is_nullable()
         && let Some(index) = cells.iter().position(|cell| *cell == Cell::Null)
@@ -1880,7 +1880,7 @@ fn finite(what: &str, value: f64) -> Result<f64, SaciError> {
 }
 
 /// Refuse a non-finite double anywhere in an attribute list.
-fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(), SaciError> {
+pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(), SaciError> {
     for attribute in attributes {
         let value = attribute
             .value
@@ -1925,7 +1925,11 @@ fn reserved_type(index: usize, key: &str, expected: &str, value: &Json) -> SaciE
 }
 
 /// Parse an `attributes` or `resource_attributes` column into a JSON object.
-fn parse_object(what: &str, where_: &str, json: &str) -> Result<Map<String, Json>, SaciError> {
+pub(crate) fn parse_object(
+    what: &str,
+    where_: &str,
+    json: &str,
+) -> Result<Map<String, Json>, SaciError> {
     match serde_json::from_str::<Json>(json) {
         Ok(Json::Object(object)) => Ok(object),
         Ok(other) => Err(SaciError::generic(format!(
@@ -1938,7 +1942,7 @@ fn parse_object(what: &str, where_: &str, json: &str) -> Result<Map<String, Json
 }
 
 /// One instrumentation scope from its `otel.scope` object.
-fn scope_from_json(
+pub(crate) fn scope_from_json(
     index: usize,
     object: Map<String, Json>,
 ) -> Result<InstrumentationScope, SaciError> {
@@ -1978,7 +1982,7 @@ fn scope_from_json(
 }
 
 /// A JSON object as an OTLP attribute list.
-fn json_into_attributes(object: &Map<String, Json>) -> Vec<KeyValue> {
+pub(crate) fn json_into_attributes(object: &Map<String, Json>) -> Vec<KeyValue> {
     object
         .iter()
         .map(|(key, value)| KeyValue {
@@ -1990,7 +1994,7 @@ fn json_into_attributes(object: &Map<String, Json>) -> Vec<KeyValue> {
 }
 
 /// One JSON value as an OTLP attribute value.
-fn json_to_any_value(value: &Json) -> AnyValue {
+pub(crate) fn json_to_any_value(value: &Json) -> AnyValue {
     let option = match value {
         Json::Null => None,
         Json::Bool(flag) => Some(any_value::Value::BoolValue(*flag)),
@@ -2033,7 +2037,7 @@ fn bytes_from_json(object: &Map<String, Json>) -> Option<Vec<u8>> {
 }
 
 /// One cell as the JSON an attribute value takes.
-fn cell_to_json(cell: &Cell) -> Json {
+pub(crate) fn cell_to_json(cell: &Cell) -> Json {
     match cell {
         Cell::Null => Json::Null,
         Cell::Text(text) => Json::String(text.clone()),
@@ -2050,7 +2054,7 @@ fn cell_to_json(cell: &Cell) -> Json {
 /// `f64`, which is what keeps a nanosecond timestamp and a 64-bit count exact.
 /// A column type the mapping has no form for contributes no cell, and so no
 /// attribute, rather than one of the wrong type.
-fn cell_at(batch: &RecordBatch, column: usize, row: usize) -> Option<Cell> {
+pub(crate) fn cell_at(batch: &RecordBatch, column: usize, row: usize) -> Option<Cell> {
     if batch.column(column).is_null(row) {
         return Some(Cell::Null);
     }
@@ -2113,7 +2117,7 @@ fn timestamp_at(batch: &RecordBatch, column: usize, row: usize, unit: TimeUnit) 
 }
 
 /// The unsigned integer of one cell, read exactly where the cell is one.
-fn u64_of(cell: &Cell) -> Option<u64> {
+pub(crate) fn u64_of(cell: &Cell) -> Option<u64> {
     match cell {
         Cell::U64(number) => Some(*number),
         Cell::I64(number) => u64::try_from(*number).ok(),
@@ -2284,7 +2288,7 @@ fn rows_into_request(
 }
 
 /// A stable key for an attribute list, which is what groups resources.
-fn attributes_key(attributes: &[KeyValue]) -> String {
+pub(crate) fn attributes_key(attributes: &[KeyValue]) -> String {
     let mut parts: Vec<String> = attributes
         .iter()
         .map(|attribute| format!("{}\u{2}{:?}", attribute.key, attribute.value))
@@ -2294,7 +2298,7 @@ fn attributes_key(attributes: &[KeyValue]) -> String {
 }
 
 /// A stable key for a scope, which is what groups scope metrics.
-fn scope_key(scope: &Option<InstrumentationScope>) -> String {
+pub(crate) fn scope_key(scope: &Option<InstrumentationScope>) -> String {
     match scope {
         None => String::new(),
         Some(scope) => format!(
@@ -2524,14 +2528,18 @@ pub fn encode_response(
 /// `sfixed64`, `int64`, `uint64` or a length or offset beside them, plus the
 /// one such field of the response. `intValue` is absent because the derived
 /// deserializer already reads that one as either shape.
-const INT64_KEYS: [&str; 11] = [
+const INT64_KEYS: [&str; 15] = [
     "asInt",
     "bucketCounts",
     "count",
+    "endTimeUnixNano",
     "flags",
     "negativeOffset",
+    "observedTimeUnixNano",
     "positiveOffset",
     "rejectedDataPoints",
+    "rejectedLogRecords",
+    "rejectedSpans",
     "scale",
     "startTimeUnixNano",
     "timeUnixNano",
@@ -2545,7 +2553,7 @@ const INT64_KEYS: [&str; 11] = [
 /// spells an integer, so an attribute whose *value* is a string of digits is
 /// left alone: the keys that hold attributes are `key` and `value`, and the
 /// string a `stringValue` holds sits under `stringValue`.
-fn normalize_int64_strings(value: &mut Json) {
+pub(crate) fn normalize_int64_strings(value: &mut Json) {
     match value {
         Json::Array(values) => values.iter_mut().for_each(normalize_int64_strings),
         Json::Object(object) => {
@@ -2557,11 +2565,34 @@ fn normalize_int64_strings(value: &mut Json) {
                     } else {
                         as_integer(value);
                     }
+                } else if key == "traceId" {
+                    base64_id_to_hex(value, 16);
+                } else if key == "spanId" || key == "parentSpanId" {
+                    base64_id_to_hex(value, 8);
                 }
                 normalize_int64_strings(value);
             }
         }
         _ => {}
+    }
+}
+
+/// Convert a base64-encoded `traceId` (16 bytes) or `spanId`/`parentSpanId`
+/// (8 bytes) from generic protobuf-JSON into the lowercase hex string that
+/// OTLP/JSON (`opentelemetry_proto`) expects. Already-valid hex IDs pass
+/// through untouched.
+fn base64_id_to_hex(value: &mut Json, expected_bytes: usize) {
+    let Some(text) = value.as_str() else {
+        return;
+    };
+    let trimmed = text.trim();
+    let is_native_hex =
+        trimmed.len() == expected_bytes * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_native_hex
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed)
+        && bytes.len() == expected_bytes
+    {
+        *value = Json::String(hex::encode(bytes));
     }
 }
 
@@ -2584,7 +2615,7 @@ fn as_integer(value: &mut Json) {
 
 /// The current wall clock in Unix nanoseconds, for a batch with no timestamp
 /// column.
-fn now_unix_nanos() -> u64 {
+pub(crate) fn now_unix_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos() as u64)

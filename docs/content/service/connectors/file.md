@@ -191,9 +191,10 @@ The output file holds one row per input row, as the processor left them.
 
 ## How it delivers
 
-The source reads to the end of the file and reports EOF, so every run mode can drive it. The file is
-opened once and never reopened, so later passes of an `interval` or `continuous` run mode admit no
-rows.
+The source reads to the end of the file (or matching glob/table files) and reports EOF, so every
+run mode can drive it unless `watch` is active without `stop_at_end=#true` (which tails a
+directory continuously under `run "stream"`). Without `glob` or `watch`, the file is opened once
+and never reopened, so later passes of an `interval` or `continuous` run mode admit no rows.
 
 The sink appends by default. A format that terminates its output does not survive that: `parquet`,
 `avro` and `arrow-ipc` each close with a footer or an end-of-stream marker, so a second run's bytes
@@ -240,16 +241,27 @@ Source:
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `path` | string | required | the file to read |
+| `path` | string | required | file path or base directory |
+| `glob` | string | none | glob pattern relative to `path` (e.g. `"**/*.parquet"`) |
+| `compression` | string | `"none"` | `"none"`, `"auto"`, `"gzip"`, `"zstd"`, or `"br"` |
+| `hive_partitioning` | bool | `#false` | parse `col=val` directory segments into columns |
+| `partition_filter` | string | none | SQL predicate over partition columns or table stats |
+| `watch` | block | none | `poll_interval_ms`, `settle_ms`, `state_path`, `stop_at_end` for directory tailing |
+| `table_format` | block | none | `kind="delta"\|"iceberg"`, optional `version` or `timestamp_as_of` (mutually exclusive), `schema_evolution` |
 | `field` | lines | the format decides | the declared column list handed to the format |
 
 Sink:
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `path` | string | required | the file to write |
+| `path` | string | required | file path or table/partition root directory |
+| `truncate` | bool | `#false` | replace single file on build instead of appending to it |
+| `compression` | string | `"none"` | `"none"`, `"auto"`, `"gzip"`, `"zstd"`, or `"br"` |
+| `partition_by` | strings | empty | Hive partition columns (`col=val/...`) |
+| `include_partition_columns` | bool | `#true` | keep partition columns inside written files |
+| `rotate` | block | none | `max_rows`, `max_bytes`, `max_age_ms`, `prefix`, `suffix` multi-part rotation |
+| `table_format` | block | none | `kind="delta"\|"iceberg"`, `write_mode="append"\|"overwrite"\|"merge"`, `merge_keys`, `schema_evolution`, `compact_min_files` (`>= 2`) |
 | `field` | lines | required | the schema the rows are written with |
-| `truncate` | bool | `#false` | replace the file on build instead of appending to it |
 
 An unrecognised key inside `config` is a configuration error naming the key, so a misspelled
 `truncate` is refused rather than defaulted. `field` lines sit beside these keys.
@@ -260,8 +272,8 @@ An unrecognised key inside `config` is a configuration error naming the key, so 
 |---|---|
 | ``FileSource config: missing field `path` `` | add `path="..."` to the source's `config` |
 | ``FileSink config: missing field `path` `` | add `path="..."` to the sink's `config` |
-| ``FileSource config: unknown field `{key}`, expected `path` `` | fix the key's spelling, or drop it |
-| ``FileSink config: unknown field `{key}`, expected `path` or `truncate` `` | the same, for the sink |
+| ``FileSource config: unknown field `{key}`, expected ...`` | fix the key's spelling, or drop it |
+| ``FileSink config: unknown field `{key}`, expected ...`` | the same, for the sink |
 | `FileSource moves bytes and needs a 'codec' key naming a declared codec` | add `codec="<id>"` to the node, naming a declared `codec` |
 | `FileSource: cannot open {path:?}: {e}` | point `path` at a file that exists and is readable |
 | `FileSink: cannot create {path:?}: {e}` | create the parent directory, or fix the permissions, for a `truncate #true` sink |

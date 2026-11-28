@@ -127,8 +127,9 @@ flight waits for its response, which is how backpressure reaches the sender. `ma
 one body, announced or discovered.
 
 One listener serves HTTP/1.1 and HTTP/2 on that port, since the HTTP/2 connection preface is
-sniffed. There is no TLS block: an OTLP/HTTP exporter that needs TLS posts to a TLS terminator in
-front of this listener.
+sniffed (or negotiated over ALPN when TLS is configured). Add an optional `tls` block
+(`cert_file`, `key_file`, and optional `client_ca_file` for mutual TLS) on the push listener or a
+`mode.tls` block on `pull`.
 
 ## 2. A url instead of a listener
 
@@ -368,13 +369,56 @@ shorthand key beside a `mode` block.
 | `OtlpMetricsSource: cannot bind '{bind}': {e}` | free the port, or bind another address |
 | `OtlpMetricsSource: mode.path must start with '/', and it is '{path}'` | make the path absolute |
 | `OtlpMetricsSource: mode.url must start with 'http://' or 'https://'` | give the pull url its scheme |
-| `OtlpMetricsSource: bind, path, auth, buffer and max_body_bytes belong to the push mode, and a 'mode' block sets them for whichever kind it names` | keep one of the two forms |
+| `OtlpMetricsSource: bind, path, auth, buffer, max_body_bytes and tls belong to the push mode, and a 'mode' block sets them for whichever kind it names` | keep one of the two forms |
 | `OtlpMetricsSource: mode.interval_ms must be at least 1 when the pull mode repeats` | raise the interval, or set `stop_at_end=#true` |
 | `OtlpMetricsSource: mode.auth.bearer must not be empty` | name the token, or drop the block |
 | `OtlpMetricsSink: url must start with 'http://' or 'https://'` | give the endpoint its scheme |
 | `OtlpMetricsSink: batch_rows must be at least 1` | raise the count, or drop the key |
 | `OtlpMetricsSink: 'not a name' is not a valid header name` | fix the header pair |
 | `source connector 'otlp-metrics' never reaches EOF; it requires standalone mode with run "stream"` | set `run "stream"`, or make the pull read `stop_at_end` |
+
+## Sibling OTLP signals (`otlp-logs` and `otlp-traces`)
+
+Alongside `otlp-metrics` (`/v1/metrics`), `connector-otlp` also registers `otlp-logs` (`/v1/logs`) and `otlp-traces` (`/v1/traces`). Both share the exact same `bind`, `path`, `auth`, `buffer`, `max_body_bytes`, `tls`, `mode` (`push`/`pull`), and sink (`url`, `encoding`, `headers`, `timeout_ms`, `service_name`, `batch_rows`, `tls`) keys as `otlp-metrics` (without `metric_name`), and both support `field` lines for projecting or reading custom attributes.
+
+### `otlp-logs` canonical schema (13 columns)
+
+| Column | Type | Null | What it holds |
+|---|---|---|---|
+| `timestamp` | uint64 | no | event time in Unix nanoseconds (falls back to `observed_time_unix_nano`) |
+| `observed_timestamp` | uint64 | yes | observed time in Unix nanoseconds when non-zero |
+| `severity_number` | int32 | no | numeric OTLP severity (`0`–`24`) |
+| `severity_text` | utf8 | yes | severity text (`"INFO"`, `"ERROR"`, etc.) |
+| `body` | utf8 | yes | log body string or JSON-serialized `AnyValue` |
+| `trace_id` | utf8 | yes | 32-char lowercase hex W3C trace ID |
+| `span_id` | utf8 | yes | 16-char lowercase hex W3C span ID |
+| `flags` | uint32 | yes | W3C trace flags when non-zero |
+| `event_name` | utf8 | yes | structured event category name |
+| `attributes` | utf8 | yes | log record attributes as a JSON object |
+| `resource_attributes` | utf8 | yes | resource attributes as a JSON object |
+| `scope_name` | utf8 | yes | instrumentation scope name |
+| `scope_version` | utf8 | yes | instrumentation scope version |
+
+### `otlp-traces` canonical schema (16 columns)
+
+| Column | Type | Null | What it holds |
+|---|---|---|---|
+| `trace_id` | utf8 | no | 32-char lowercase hex W3C trace ID |
+| `span_id` | utf8 | no | 16-char lowercase hex W3C span ID |
+| `parent_span_id` | utf8 | yes | 16-char lowercase hex parent span ID |
+| `trace_state` | utf8 | yes | W3C `tracestate` header string |
+| `name` | utf8 | no | span operation name |
+| `kind` | utf8 | no | `internal`, `server`, `client`, `producer`, `consumer`, or `unspecified` |
+| `start_timestamp` | uint64 | no | start time in Unix nanoseconds |
+| `end_timestamp` | uint64 | no | end time in Unix nanoseconds |
+| `status_code` | utf8 | no | `unset`, `ok`, or `error` |
+| `status_message` | utf8 | yes | status description |
+| `attributes` | utf8 | yes | span attributes as a JSON object |
+| `events` | utf8 | yes | span events as a JSON array (`name`, `timestamp`, `attributes`) |
+| `links` | utf8 | yes | span links as a JSON array (`trace_id`, `span_id`, `trace_state`, `flags`, `attributes`) |
+| `resource_attributes` | utf8 | yes | resource attributes as a JSON object |
+| `scope_name` | utf8 | yes | instrumentation scope name |
+| `scope_version` | utf8 | yes | instrumentation scope version |
 
 ## Next
 

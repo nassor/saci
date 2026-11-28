@@ -73,6 +73,37 @@ impl Connector for FileConnector {
                 "a file is read from its start, so a second build re-delivers every row already read",
             ),
             Role::Sink => {
+                let has_partition_by = config.get("partition_by").is_some_and(|v| match v {
+                    ConfigValue::String(s) => !s.trim().is_empty(),
+                    ConfigValue::Array(arr) => !arr.is_empty(),
+                    _ => false,
+                });
+                if config.get("table_format").is_some()
+                    || config.get("rotate").is_some()
+                    || has_partition_by
+                {
+                    return Rebuild::No(
+                        "multi-file, partitioned, rotating, and lakehouse file sinks buffer rows \
+                         in memory before finish/commit, so a second build would discard buffered \
+                         rows",
+                    );
+                }
+                let path = config.get("path").and_then(ConfigValue::as_str);
+                let compression = config.get("compression").and_then(ConfigValue::as_str);
+                let has_active_compression = match compression {
+                    None => false,
+                    Some(c) if c.eq_ignore_ascii_case("none") => false,
+                    Some(c) if c.eq_ignore_ascii_case("auto") => path
+                        .and_then(crate::connector::compression::FileCompression::detect_from_path)
+                        .is_some(),
+                    Some(_) => true,
+                };
+                if has_active_compression {
+                    return Rebuild::No(
+                        "a compressed single-file sink writes one whole stream on close, so a \
+                         second build would replace the file",
+                    );
+                }
                 let truncate = config
                     .get("truncate")
                     .and_then(ConfigValue::as_bool)
@@ -89,8 +120,19 @@ impl Connector for FileConnector {
         }
     }
 
+    fn live(&self, config: &ConfigValue) -> bool {
+        let Some(watch) = config.get("watch") else {
+            return false;
+        };
+        let stop_at_end = watch
+            .get("stop_at_end")
+            .and_then(ConfigValue::as_bool)
+            .unwrap_or(false);
+        !stop_at_end
+    }
+
     fn detail_keys(&self, _role: Role) -> &'static [&'static str] {
-        &["path"]
+        &["path", "glob", "compression"]
     }
 }
 
@@ -107,9 +149,21 @@ mod connector_tests {
     fn the_connector_name_matches_the_config_connector_key() {
         assert_eq!(FileConnector.name(), "file");
         assert_eq!(FileConnector.roles(), &[Role::Source, Role::Sink]);
-        assert_eq!(FileConnector.detail_keys(Role::Source), &["path"]);
-        assert_eq!(FileConnector.detail_keys(Role::Sink), &["path"]);
+        assert_eq!(
+            FileConnector.detail_keys(Role::Source),
+            &["path", "glob", "compression"]
+        );
+        assert_eq!(
+            FileConnector.detail_keys(Role::Sink),
+            &["path", "glob", "compression"]
+        );
         assert!(!FileConnector.live(&empty_config()));
+        let watch_live = from_kdl_str("path \"/tmp/dir\"\nwatch poll_interval_ms=100\n")
+            .expect("parse watch config");
+        assert!(FileConnector.live(&watch_live));
+        let watch_once =
+            from_kdl_str("path \"/tmp/dir\"\nwatch stop_at_end=#true\n").expect("parse watch");
+        assert!(!FileConnector.live(&watch_once));
     }
 
     #[test]
@@ -127,6 +181,31 @@ mod connector_tests {
             FileConnector.rebuild(Role::Sink, &truncating),
             Rebuild::No(_)
         ));
+        let compressed = from_kdl_str("compression \"gzip\"\n").expect("parse compression");
+        assert!(matches!(
+            FileConnector.rebuild(Role::Sink, &compressed),
+            Rebuild::No(_)
+        ));
+        let auto_plain =
+            from_kdl_str("path \"/tmp/out.csv\"\ncompression \"auto\"\n").expect("parse auto");
+        assert_eq!(FileConnector.rebuild(Role::Sink, &auto_plain), Rebuild::Yes);
+        let auto_gz =
+            from_kdl_str("path \"/tmp/out.csv.gz\"\ncompression \"auto\"\n").expect("parse gz");
+        assert!(matches!(
+            FileConnector.rebuild(Role::Sink, &auto_gz),
+            Rebuild::No(_)
+        ));
+        for multi_kdl in [
+            "path \"/tmp/dir\"\npartition_by \"dt\"\n",
+            "path \"/tmp/dir\"\nrotate max_rows=100\n",
+            "path \"/tmp/dir\"\ntable_format kind=\"delta\"\n",
+        ] {
+            let cfg = from_kdl_str(multi_kdl).expect("parse multi");
+            assert!(matches!(
+                FileConnector.rebuild(Role::Sink, &cfg),
+                Rebuild::No(_)
+            ));
+        }
     }
 }
 

@@ -343,10 +343,12 @@ pub enum Connector {
     Turso,
     Redb,
     OpenTelemetry,
+    OtlpLogs,
+    OtlpTraces,
 }
 
 /// Every connector this matrix covers, in report order.
-pub const CONNECTORS: [Connector; 16] = [
+pub const CONNECTORS: [Connector; 18] = [
     Connector::Channel,
     Connector::File,
     Connector::Http,
@@ -363,6 +365,8 @@ pub const CONNECTORS: [Connector; 16] = [
     Connector::Turso,
     Connector::Redb,
     Connector::OpenTelemetry,
+    Connector::OtlpLogs,
+    Connector::OtlpTraces,
 ];
 /// Which codec surface a connector drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +394,9 @@ impl Connector {
             | Self::Turso
             | Self::Saci
             | Self::Clickhouse
-            | Self::OpenTelemetry => Surface::Rows,
+            | Self::OpenTelemetry
+            | Self::OtlpLogs
+            | Self::OtlpTraces => Surface::Rows,
             Self::File | Self::Http | Self::HttpPush | Self::S3 | Self::Redb => Surface::Stream,
             Self::Tcp | Self::Udp | Self::Kafka | Self::Nats => Surface::Message,
         }
@@ -408,7 +414,9 @@ impl Connector {
             | Self::Saci
             | Self::Turso
             | Self::Redb
-            | Self::OpenTelemetry => None,
+            | Self::OpenTelemetry
+            | Self::OtlpLogs
+            | Self::OtlpTraces => None,
             Self::Kafka => Some(Resource::Kafka),
             Self::Nats => Some(Resource::Nats),
             Self::Postgresql => Some(Resource::Postgres),
@@ -443,6 +451,8 @@ impl Connector {
             Self::Turso => "turso",
             Self::Redb => "redb",
             Self::OpenTelemetry => "otlp-metrics",
+            Self::OtlpLogs => "otlp-logs",
+            Self::OtlpTraces => "otlp-traces",
         }
     }
 
@@ -1177,6 +1187,8 @@ impl Case {
                 | Connector::Saci
                 | Connector::HttpPush
                 | Connector::OpenTelemetry
+                | Connector::OtlpLogs
+                | Connector::OtlpTraces
         )
     }
 }
@@ -2812,7 +2824,7 @@ enum SourceProbe {
         tls: Arc<MatrixTls>,
     },
     S3 {
-        connection: saci::connector::s3::ConnectionConfig,
+        connection: Box<saci::connector::s3::ConnectionConfig>,
         prefix: String,
         format: Format,
         schema: Arc<Schema>,
@@ -2870,9 +2882,10 @@ impl SourceProbe {
             } => Box::new(
                 saci::connector::s3::S3Source::new(
                     saci::connector::s3::S3SourceConfig {
-                        connection,
+                        connection: *connection,
                         prefix,
                         schema_from,
+                        ..Default::default()
                     },
                     schema,
                     format
@@ -3022,7 +3035,7 @@ enum Readback {
         _dir: tempfile::TempDir,
     },
     S3 {
-        connection: saci::connector::s3::ConnectionConfig,
+        connection: Box<saci::connector::s3::ConnectionConfig>,
         prefix: String,
         format: Format,
     },
@@ -3034,6 +3047,7 @@ enum Readback {
     /// collector, which answers `200` and keeps every body.
     Otlp {
         probe: HttpProbe,
+        connector: Connector,
     },
 }
 
@@ -3422,6 +3436,54 @@ async fn prepare_source(
             );
             side.otlp = Some((format!("https://{bind}/v1/metrics"), bodies));
         }
+        Connector::OtlpLogs => {
+            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bodies = if seedable {
+                let request =
+                    saci::connector::otlp::logs::record_batch_to_logs_request(&batch, None)
+                        .map_err(|e| format!("otlp-logs feed: {e}"))?;
+                vec![
+                    saci::connector::otlp::logs::encode_logs(
+                        saci::connector::otlp::Encoding::Protobuf,
+                        &request,
+                    )
+                    .map_err(|e| format!("otlp-logs feed: {e}"))?,
+                ]
+            } else {
+                Vec::new()
+            };
+            side.kdl = format!(
+                "    source \"in\" connector=\"otlp-logs\" component=\"{component}\" \
+                 {{\n            config {{\n            bind \"{bind}\"\n            \
+                 path \"/v1/logs\"\n            buffer 8\n{}\n{fields}\n        }}\n    }}",
+                endpoints.local_tls.server_tls_kdl("            ")
+            );
+            side.otlp = Some((format!("https://{bind}/v1/logs"), bodies));
+        }
+        Connector::OtlpTraces => {
+            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bodies = if seedable {
+                let request =
+                    saci::connector::otlp::traces::record_batch_to_trace_request(&batch, None)
+                        .map_err(|e| format!("otlp-traces feed: {e}"))?;
+                vec![
+                    saci::connector::otlp::traces::encode_traces(
+                        saci::connector::otlp::Encoding::Protobuf,
+                        &request,
+                    )
+                    .map_err(|e| format!("otlp-traces feed: {e}"))?,
+                ]
+            } else {
+                Vec::new()
+            };
+            side.kdl = format!(
+                "    source \"in\" connector=\"otlp-traces\" component=\"{component}\" \
+                 {{\n            config {{\n            bind \"{bind}\"\n            \
+                 path \"/v1/traces\"\n            buffer 8\n{}\n{fields}\n        }}\n    }}",
+                endpoints.local_tls.server_tls_kdl("            ")
+            );
+            side.otlp = Some((format!("https://{bind}/v1/traces"), bodies));
+        }
         Connector::Tcp => {
             let bind = format!("127.0.0.1:{}", reserved_port()?);
             let frames = if seedable {
@@ -3620,7 +3682,7 @@ async fn prepare_source(
                 (saci::connector::SchemaFrom::Config, "")
             };
             side.probe = format.key().map(|_| SourceProbe::S3 {
-                connection: endpoints.s3.clone(),
+                connection: Box::new(endpoints.s3.clone()),
                 prefix: prefix.clone(),
                 format,
                 schema: row.schema(),
@@ -3738,17 +3800,24 @@ async fn prepare_sink(
                     .to_string(),
             );
         }
-        Connector::OpenTelemetry => {
+        Connector::OpenTelemetry | Connector::OtlpLogs | Connector::OtlpTraces => {
             // The stand-in collector answers an empty `200`, which is OTLP's
             // success response, and keeps every body it was posted.
             let probe = HttpProbe::spawn(Vec::new(), &endpoints.local_tls)?;
             let kdl = format!(
-                "    sink \"out\" connector=\"otlp-metrics\" component=\"{component}\" {{\n\
+                "    sink \"out\" connector=\"{}\" component=\"{component}\" {{\n\
                  \x20       config {{\n            url \"{}\"\n            encoding \"protobuf\"\n{}\n{fields}\n        }}\n    }}",
+                case.sink.name(),
                 probe.url,
                 endpoints.local_tls.client_tls_kdl("            ", true)
             );
-            (kdl, Readback::Otlp { probe })
+            (
+                kdl,
+                Readback::Otlp {
+                    probe,
+                    connector: case.sink,
+                },
+            )
         }
         Connector::Tcp => {
             let probe = SaciProbe::spawn_tls(&endpoints.local_tls, false)?;
@@ -3944,7 +4013,7 @@ async fn prepare_sink(
                     s3_connection_kdl(&endpoints.s3, "            ")
                 ),
                 Readback::S3 {
-                    connection: endpoints.s3.clone(),
+                    connection: Box::new(endpoints.s3.clone()),
                     prefix,
                     format,
                 },
@@ -4052,6 +4121,7 @@ async fn seed_s3(
                 max_bytes: 0,
                 max_age_ms: 0,
             },
+            ..Default::default()
         },
         batch.schema(),
         codec,
@@ -4188,7 +4258,7 @@ async fn read_back(
             }
             return Ok(rendered);
         }
-        Readback::Otlp { probe } => {
+        Readback::Otlp { probe, connector } => {
             // The sink posts one body per batch, and a body identical to the
             // one before it is one delivery rather than two: the engine's
             // contract is at-least-once.
@@ -4198,17 +4268,49 @@ async fn read_back(
                 if body.is_empty() {
                     continue;
                 }
-                let request = saci::connector::otlp::schema::decode(
-                    saci::connector::otlp::Encoding::Protobuf,
-                    "opentelemetry readback",
-                    &body,
-                )
-                .map_err(|e| format!("opentelemetry readback: {e}"))?;
-                let (batch, _) = saci::connector::otlp::schema::export_request_to_record_batches(
-                    &request,
-                    Some(&row.schema()),
-                )
-                .map_err(|e| format!("opentelemetry readback: {e}"))?;
+                let batch = match connector {
+                    Connector::OtlpLogs => {
+                        let request = saci::connector::otlp::logs::decode_logs(
+                            saci::connector::otlp::Encoding::Protobuf,
+                            "otlp-logs readback",
+                            &body,
+                        )
+                        .map_err(|e| format!("otlp-logs readback: {e}"))?;
+                        saci::connector::otlp::logs::logs_request_to_record_batch(
+                            &request,
+                            Some(&row.schema()),
+                        )
+                        .map_err(|e| format!("otlp-logs readback: {e}"))?
+                    }
+                    Connector::OtlpTraces => {
+                        let request = saci::connector::otlp::traces::decode_traces(
+                            saci::connector::otlp::Encoding::Protobuf,
+                            "otlp-traces readback",
+                            &body,
+                        )
+                        .map_err(|e| format!("otlp-traces readback: {e}"))?;
+                        saci::connector::otlp::traces::trace_request_to_record_batch(
+                            &request,
+                            Some(&row.schema()),
+                        )
+                        .map_err(|e| format!("otlp-traces readback: {e}"))?
+                    }
+                    _ => {
+                        let request = saci::connector::otlp::schema::decode(
+                            saci::connector::otlp::Encoding::Protobuf,
+                            "opentelemetry readback",
+                            &body,
+                        )
+                        .map_err(|e| format!("opentelemetry readback: {e}"))?;
+                        let (batch, _) =
+                            saci::connector::otlp::schema::export_request_to_record_batches(
+                                &request,
+                                Some(&row.schema()),
+                            )
+                            .map_err(|e| format!("opentelemetry readback: {e}"))?;
+                        batch
+                    }
+                };
                 let group = row.render(&batch, widened_unsigned)?;
                 if previous.as_ref() == Some(&group) {
                     continue;
@@ -4514,13 +4616,14 @@ async fn read_back(
             let codec = format.codec().ok_or("s3 needs a format")?;
             let source = saci::connector::s3::S3Source::new(
                 saci::connector::s3::S3SourceConfig {
-                    connection,
+                    connection: *connection,
                     prefix,
                     schema_from: if format.carries_its_own_schema() {
                         saci::connector::SchemaFrom::Payload
                     } else {
                         saci::connector::SchemaFrom::Config
                     },
+                    ..Default::default()
                 },
                 row.readback_schema(widened_unsigned),
                 codec,
@@ -5342,6 +5445,7 @@ pub async fn run_maximal(
                 Connector::Turso,
                 Connector::Saci,
                 Connector::OpenTelemetry,
+                Connector::OtlpLogs,
             ],
             &[
                 Connector::Channel,
@@ -5353,6 +5457,7 @@ pub async fn run_maximal(
                 Connector::Turso,
                 Connector::Saci,
                 Connector::OpenTelemetry,
+                Connector::OtlpLogs,
             ],
         ),
         (
@@ -5364,6 +5469,7 @@ pub async fn run_maximal(
                 Connector::Nats,
                 Connector::S3,
                 Connector::OpenTelemetry,
+                Connector::OtlpTraces,
             ],
             &[
                 Connector::Http,
@@ -5371,6 +5477,7 @@ pub async fn run_maximal(
                 Connector::Nats,
                 Connector::S3,
                 Connector::OpenTelemetry,
+                Connector::OtlpTraces,
             ],
         ),
         (

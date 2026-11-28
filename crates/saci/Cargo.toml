@@ -112,7 +112,7 @@ codec-parquet = ["codec-api", "dep:parquet", "dep:bytes"]
 # `codec-arrow-ipc` so the feature alone is runnable; every other
 # connector's node names its `transformer` and the user picks the formats.
 connector-channel = ["connector-api"]
-connector-file = ["connector-api"]
+connector-file = ["connector-api", "dep:flate2", "dep:zstd", "dep:brotli", "dep:tempfile"]
 connector-http = [
     "connector-api", "tls", "dep:bytes", "dep:futures-util", "tokio/fs", "dep:tempfile",
     "dep:reqwest", "reqwest/http2", "reqwest/gzip", "reqwest/brotli", "reqwest/zstd", "reqwest/deflate",
@@ -122,7 +122,7 @@ connector-http = [
 connector-kafka = ["connector-api", "dep:futures-util", "dep:rdkafka", "codec-ndjson"]
 connector-nats = ["connector-api", "dep:futures-util", "tokio/fs", "dep:bytes", "dep:async-nats", "codec-ndjson"]
 connector-otlp = [
-    "connector-api", "tls", "dep:base64", "dep:bytes", "dep:serde_json", "tokio/net",
+    "connector-api", "tls", "dep:base64", "dep:bytes", "dep:hex", "dep:serde_json", "tokio/net",
     "dep:opentelemetry-proto", "dep:prost",
     "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:reqwest", "reqwest/http2", "reqwest/gzip", "reqwest/brotli", "reqwest/zstd", "reqwest/deflate",
@@ -148,6 +148,7 @@ connector-turso = ["connector-api", "dep:serde_json", "dep:base64", "dep:turso"]
 connector-s3 = [
     "connector-api", "dep:futures-util", "tokio/fs", "tokio/io-util",
     "dep:tempfile", "dep:object_store", "dep:chrono", "dep:base64",
+    "dep:flate2", "dep:zstd", "dep:brotli",
 ]
 connector-tcp = ["connector-api", "tls", "tokio/net", "tokio/io-util", "codec-arrow-ipc"]
 connector-udp = ["connector-api", "tokio/net", "codec-ndjson", "dep:futures"]
@@ -265,7 +266,7 @@ mysql_common  = { workspace = true, optional = true }
 clickhouse    = { workspace = true, optional = true }
 url           = { version = "2", optional = true }
 turso         = { workspace = true, optional = true }
-object_store  = { version = "0.14.2", default-features = false, features = ["aws"], optional = true }
+object_store  = { version = "0.14.2", default-features = false, features = ["aws", "gcp", "azure"], optional = true }
 chrono        = { version = "0.4.45", default-features = false, features = ["clock", "std"], optional = true }
 redb          = { workspace = true, optional = true }
 

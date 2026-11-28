@@ -97,7 +97,7 @@ impl Connector for S3Connector {
     }
 
     fn detail_keys(&self, _role: Role) -> &'static [&'static str] {
-        &["connection.bucket", "prefix"]
+        &["connection.bucket", "connection.provider", "prefix"]
     }
 }
 
@@ -143,7 +143,7 @@ field "id" type="int64" nullable=#false
     fn the_connector_declares_its_name_roles_and_detail_keys() {
         assert_eq!(S3Connector.name(), "s3");
         assert_eq!(S3Connector.roles(), &[Role::Source, Role::Sink]);
-        let keys: &[&str] = &["connection.bucket", "prefix"];
+        let keys: &[&str] = &["connection.bucket", "connection.provider", "prefix"];
         assert_eq!(S3Connector.detail_keys(Role::Source), keys);
         assert_eq!(S3Connector.detail_keys(Role::Sink), keys);
         assert!(!S3Connector.live(&empty_config()));

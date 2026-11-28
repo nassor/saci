@@ -167,7 +167,9 @@ mod live {
             s3 => S3,
             turso => Turso,
             redb => Redb,
+            otlp_logs => OtlpLogs,
             otlp_metrics => OpenTelemetry,
+            otlp_traces => OtlpTraces,
         ],
         processors: [native => Native, wasm => Wasm, plugin => Plugin],
         formats: [

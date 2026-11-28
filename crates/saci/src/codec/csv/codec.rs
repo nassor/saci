@@ -7,6 +7,7 @@ use arrow_array::RecordBatch;
 use arrow_csv::{ReaderBuilder, WriterBuilder};
 use arrow_schema::Schema;
 use arrow_select::concat::concat_batches;
+use regex::Regex;
 
 use crate::codec::registry::reject_unknown_options;
 use crate::codec::{
@@ -17,6 +18,10 @@ use crate::error::SaciError;
 
 /// Whether a header row is read and written by default.
 const DEFAULT_HAS_HEADERS: bool = true;
+/// Default field delimiter.
+const DEFAULT_DELIMITER: u8 = b',';
+/// Default quote byte.
+const DEFAULT_QUOTE: u8 = b'"';
 
 /// The `csv` byte format.
 ///
@@ -28,18 +33,35 @@ const DEFAULT_HAS_HEADERS: bool = true;
 /// has no header row at all, in either direction, whatever the option says. A
 /// payload is one record, which leaves no room for a line of column names, and
 /// [`open_message_decoder`](Codec::open_message_decoder) is handed the
-/// declared schema, so it needs none. A stream option that changed message
-/// framing would make one topic readable only by a consumer that guessed the
-/// producer's option.
+/// declared schema, so it needs none.
+///
+/// Additional dialect options (`delimiter`, `quote`, `escape`, `comment`,
+/// `null_value`, `null_regex`, `truncated_rows`) apply consistently across both
+/// surfaces.
+#[derive(Debug, Clone)]
 pub struct CsvCodec {
     has_headers: bool,
+    delimiter: u8,
+    quote: u8,
+    escape: Option<u8>,
+    comment: Option<u8>,
+    null_value: Option<String>,
+    null_regex: Option<Regex>,
+    truncated_rows: bool,
 }
 
 impl CsvCodec {
-    /// Build the format with a header row, the default.
+    /// Build the format with standard comma-separated defaults and a header row.
     pub fn new() -> Self {
         Self {
             has_headers: DEFAULT_HAS_HEADERS,
+            delimiter: DEFAULT_DELIMITER,
+            quote: DEFAULT_QUOTE,
+            escape: None,
+            comment: None,
+            null_value: None,
+            null_regex: None,
+            truncated_rows: false,
         }
     }
 
@@ -48,6 +70,92 @@ impl CsvCodec {
     pub fn has_headers(mut self, has_headers: bool) -> Self {
         self.has_headers = has_headers;
         self
+    }
+
+    /// Set the single-byte field delimiter (default `b','`).
+    pub fn delimiter(mut self, delimiter: u8) -> Self {
+        self.delimiter = delimiter;
+        self
+    }
+
+    /// Set the single-byte quote character (default `b'"'`).
+    pub fn quote(mut self, quote: u8) -> Self {
+        self.quote = quote;
+        self
+    }
+
+    /// Set the optional single-byte escape character.
+    pub fn escape(mut self, escape: u8) -> Self {
+        self.escape = Some(escape);
+        self
+    }
+
+    /// Set the optional single-byte comment line prefix character.
+    pub fn comment(mut self, comment: u8) -> Self {
+        self.comment = Some(comment);
+        self
+    }
+
+    /// Set the string literal used for null values on write (and on read when
+    /// `null_regex` is unset).
+    pub fn null_value(mut self, null_value: impl Into<String>) -> Self {
+        self.null_value = Some(null_value.into());
+        self
+    }
+
+    /// Set a compiled regular expression matching null fields on read.
+    pub fn null_regex(mut self, null_regex: Regex) -> Self {
+        self.null_regex = Some(null_regex);
+        self
+    }
+
+    /// Allow rows with fewer columns than the declared schema on read (filling
+    /// trailing nullable columns with null).
+    pub fn truncated_rows(mut self, allow: bool) -> Self {
+        self.truncated_rows = allow;
+        self
+    }
+
+    fn effective_null_regex(&self) -> Option<Regex> {
+        if let Some(re) = &self.null_regex {
+            return Some(re.clone());
+        }
+        self.null_value.as_ref().and_then(|val| {
+            let pat = format!("^{}$", regex::escape(val));
+            Regex::new(&pat).ok()
+        })
+    }
+
+    fn reader_builder(&self, schema: Arc<Schema>, with_header: bool) -> ReaderBuilder {
+        let mut builder = ReaderBuilder::new(schema)
+            .with_header(with_header)
+            .with_delimiter(self.delimiter)
+            .with_quote(self.quote)
+            .with_truncated_rows(self.truncated_rows);
+        if let Some(escape) = self.escape {
+            builder = builder.with_escape(escape);
+        }
+        if let Some(comment) = self.comment {
+            builder = builder.with_comment(comment);
+        }
+        if let Some(re) = self.effective_null_regex() {
+            builder = builder.with_null_regex(re);
+        }
+        builder
+    }
+
+    fn writer_builder(&self, with_header: bool) -> WriterBuilder {
+        let mut builder = WriterBuilder::new()
+            .with_header(with_header)
+            .with_delimiter(self.delimiter)
+            .with_quote(self.quote);
+        if let Some(escape) = self.escape {
+            builder = builder.with_escape(escape);
+        }
+        if let Some(null_value) = &self.null_value {
+            builder = builder.with_null(null_value.clone());
+        }
+        builder
     }
 }
 
@@ -73,7 +181,7 @@ impl Codec for CsvCodec {
         Ok(Box::new(CsvBatchReader {
             state: Some(CsvReaderState::Unstarted(input)),
             schema,
-            has_headers: self.has_headers,
+            codec: self.clone(),
             skip_corrupt: false,
             corrupt: Vec::new(),
         }))
@@ -85,8 +193,8 @@ impl Codec for CsvCodec {
         schema: Arc<Schema>,
     ) -> Result<Box<dyn BatchWriter>, SaciError> {
         let _ = schema;
-        let writer = WriterBuilder::new()
-            .with_header(self.has_headers)
+        let writer = self
+            .writer_builder(self.has_headers)
             .build(BufWriter::new(output));
         Ok(Box::new(CsvBatchWriter {
             writer,
@@ -103,11 +211,12 @@ impl Codec for CsvCodec {
         &self,
         schema: Arc<Schema>,
     ) -> Result<Box<dyn MessageDecoder>, SaciError> {
-        let decoder = ReaderBuilder::new(Arc::clone(&schema))
-            .with_header(false)
+        let decoder = self
+            .reader_builder(Arc::clone(&schema), false)
             .build_decoder();
         Ok(Box::new(CsvMessageDecoder {
             decoder,
+            codec: self.clone(),
             schema,
             pending: Vec::new(),
             skip_corrupt: false,
@@ -124,9 +233,7 @@ impl Codec for CsvCodec {
     fn encode_messages(&self, batch: &RecordBatch) -> Result<Vec<Vec<u8>>, SaciError> {
         let mut payloads = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
-            let mut writer = WriterBuilder::new()
-                .with_header(false)
-                .build(Vec::with_capacity(64));
+            let mut writer = self.writer_builder(false).build(Vec::with_capacity(64));
             writer
                 .write(&batch.slice(row, 1))
                 .map_err(|e| SaciError::generic(format!("csv: encode error: {e}")))?;
@@ -147,17 +254,57 @@ impl Codec for CsvCodec {
     }
 
     fn media_type(&self) -> Option<&'static str> {
-        Some("text/csv")
+        Some(if self.delimiter == b'\t' {
+            "text/tab-separated-values"
+        } else {
+            "text/csv"
+        })
     }
 }
 
 /// Factory for [`CsvCodec`].
 ///
 /// `config`:
-/// - `has_headers` (bool, optional, default `true`), written
-///   `config has_headers=#false`. Applies to the stream surface only; the
-///   message surface has no header row.
+/// - `has_headers` (bool, optional, default `true`), stream surface only.
+/// - `delimiter` (string, optional, default `","`): single ASCII byte or `"tab"`/`"\\t"`.
+/// - `quote` (string, optional, default `"\""`): single ASCII byte.
+/// - `escape` (string, optional): single ASCII byte.
+/// - `comment` (string, optional): single ASCII byte.
+/// - `null_value` (string, optional): literal string representing null.
+/// - `null_regex` (string, optional): regex matching null values on read.
+/// - `truncated_rows` (bool, optional, default `false`): allow short rows on read.
 pub struct CsvCodecFactory;
+
+const CSV_OPTIONS: &[&str] = &[
+    "has_headers",
+    "delimiter",
+    "quote",
+    "escape",
+    "comment",
+    "null_value",
+    "null_regex",
+    "truncated_rows",
+];
+
+fn parse_single_ascii_byte(
+    option: &str,
+    value: &ConfigValue,
+    allow_tab_alias: bool,
+) -> Result<u8, SaciError> {
+    let raw = value.as_str().ok_or_else(|| {
+        SaciError::configuration(format!("csv: option '{option}' must be a string"))
+    })?;
+    if allow_tab_alias && (raw.eq_ignore_ascii_case("tab") || raw == "\\t") {
+        return Ok(b'\t');
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() != 1 || !bytes[0].is_ascii() {
+        return Err(SaciError::configuration(format!(
+            "csv: option '{option}' must be a single ASCII byte, got '{raw}'"
+        )));
+    }
+    Ok(bytes[0])
+}
 
 impl CodecFactory for CsvCodecFactory {
     fn format_name(&self) -> &'static str {
@@ -165,11 +312,45 @@ impl CodecFactory for CsvCodecFactory {
     }
 
     fn build(&self, options: &ConfigValue) -> Result<Arc<dyn Codec>, SaciError> {
-        reject_unknown_options("csv", options, &["has_headers"])?;
+        reject_unknown_options("csv", options, CSV_OPTIONS)?;
         let mut codec = CsvCodec::new();
         if let Some(value) = options.get("has_headers") {
             codec = codec.has_headers(value.as_bool().ok_or_else(|| {
                 SaciError::configuration("csv: option 'has_headers' must be a boolean")
+            })?);
+        }
+        if let Some(value) = options.get("delimiter") {
+            codec = codec.delimiter(parse_single_ascii_byte("delimiter", value, true)?);
+        }
+        if let Some(value) = options.get("quote") {
+            codec = codec.quote(parse_single_ascii_byte("quote", value, false)?);
+        }
+        if let Some(value) = options.get("escape") {
+            codec = codec.escape(parse_single_ascii_byte("escape", value, false)?);
+        }
+        if let Some(value) = options.get("comment") {
+            codec = codec.comment(parse_single_ascii_byte("comment", value, false)?);
+        }
+        if let Some(value) = options.get("null_value") {
+            let null_val = value.as_str().ok_or_else(|| {
+                SaciError::configuration("csv: option 'null_value' must be a string")
+            })?;
+            codec = codec.null_value(null_val);
+        }
+        if let Some(value) = options.get("null_regex") {
+            let pattern = value.as_str().ok_or_else(|| {
+                SaciError::configuration("csv: option 'null_regex' must be a string")
+            })?;
+            let re = Regex::new(pattern).map_err(|e| {
+                SaciError::configuration(format!(
+                    "csv: option 'null_regex' is not a valid regex: {e}"
+                ))
+            })?;
+            codec = codec.null_regex(re);
+        }
+        if let Some(value) = options.get("truncated_rows") {
+            codec = codec.truncated_rows(value.as_bool().ok_or_else(|| {
+                SaciError::configuration("csv: option 'truncated_rows' must be a boolean")
             })?);
         }
         Ok(Arc::new(codec))
@@ -189,15 +370,36 @@ enum CsvReaderState {
 struct CsvBatchReader {
     state: Option<CsvReaderState>,
     schema: Arc<Schema>,
-    has_headers: bool,
+    codec: CsvCodec,
     skip_corrupt: bool,
     corrupt: Vec<CorruptRecord>,
 }
 
+fn has_unclosed_quote(raw: &[u8], quote: u8, escape: Option<u8>) -> bool {
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if let Some(esc) = escape
+            && b == esc
+            && (esc != quote || in_quote)
+        {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            in_quote = !in_quote;
+        }
+        i += 1;
+    }
+    in_quote
+}
+
 impl CsvBatchReader {
     fn decode_csv_bytes(&self, bytes: &[u8]) -> Result<Option<RecordBatch>, SaciError> {
-        let mut decoder = ReaderBuilder::new(Arc::clone(&self.schema))
-            .with_header(false)
+        let mut decoder = self
+            .codec
+            .reader_builder(Arc::clone(&self.schema), false)
             .build_decoder();
         let mut rem = bytes;
         while !rem.is_empty() {
@@ -223,8 +425,7 @@ impl CsvBatchReader {
         if *eof {
             return Ok(None);
         }
-        if *header_pending {
-            *header_pending = false;
+        while *header_pending {
             let mut hdr = Vec::new();
             let n = reader
                 .read_until(b'\n', &mut hdr)
@@ -233,6 +434,13 @@ impl CsvBatchReader {
                 *eof = true;
                 return Ok(None);
             }
+            while matches!(hdr.last(), Some(b'\n' | b'\r')) {
+                hdr.pop();
+            }
+            if hdr.is_empty() || self.codec.comment.is_some_and(|c| hdr.first() == Some(&c)) {
+                continue;
+            }
+            *header_pending = false;
         }
         let mut valid_batches = Vec::new();
         let mut collected_rows = 0usize;
@@ -250,10 +458,15 @@ impl CsvBatchReader {
                         *eof = true;
                         break;
                     }
+                    if prev_len == 0 && self.codec.comment.is_some_and(|c| raw.first() == Some(&c))
+                    {
+                        break;
+                    }
                     // Keep reading across embedded newlines while inside an
-                    // odd-quoted CSV field so multiline quoted records stay whole.
-                    let quote_count = raw.iter().filter(|&&b| b == b'"').count();
-                    if quote_count % 2 == 0 || raw.len() == prev_len {
+                    // unclosed quoted CSV field so multiline quoted records stay whole.
+                    if !has_unclosed_quote(&raw, self.codec.quote, self.codec.escape)
+                        || raw.len() == prev_len
+                    {
                         break;
                     }
                 }
@@ -263,7 +476,7 @@ impl CsvBatchReader {
                 while matches!(raw.last(), Some(b'\n' | b'\r')) {
                     raw.pop();
                 }
-                if raw.is_empty() {
+                if raw.is_empty() || self.codec.comment.is_some_and(|c| raw.first() == Some(&c)) {
                     continue;
                 }
                 joined.extend_from_slice(&raw);
@@ -336,12 +549,13 @@ impl BatchReader for CsvBatchReader {
             if self.skip_corrupt {
                 self.state = Some(CsvReaderState::SafeLines {
                     reader: BufReader::new(input),
-                    header_pending: self.has_headers,
+                    header_pending: self.codec.has_headers,
                     eof: false,
                 });
             } else {
-                let reader = ReaderBuilder::new(Arc::clone(&self.schema))
-                    .with_header(self.has_headers)
+                let reader = self
+                    .codec
+                    .reader_builder(Arc::clone(&self.schema), self.codec.has_headers)
                     .build(input)
                     .map_err(|e| SaciError::generic(format!("csv: reader build failed: {e}")))?;
                 self.state = Some(CsvReaderState::Fast(Box::new(reader)));
@@ -404,6 +618,7 @@ impl BatchWriter for CsvBatchWriter {
 /// One CSV record per payload, folded into one batch per window.
 struct CsvMessageDecoder {
     decoder: arrow_csv::reader::Decoder,
+    codec: CsvCodec,
     schema: Arc<Schema>,
     pending: Vec<RecordBatch>,
     skip_corrupt: bool,
@@ -454,8 +669,9 @@ impl MessageDecoder for CsvMessageDecoder {
         }
         if self.skip_corrupt {
             let decode_one = || -> Result<Option<RecordBatch>, SaciError> {
-                let mut iso = ReaderBuilder::new(Arc::clone(&self.schema))
-                    .with_header(false)
+                let mut iso = self
+                    .codec
+                    .reader_builder(Arc::clone(&self.schema), false)
                     .build_decoder();
                 for chunk in [body, b"\n".as_slice()] {
                     let mut remaining = chunk;
@@ -926,6 +1142,133 @@ mod tests {
             .unwrap();
         assert_eq!(notes.value(0), "line one\nline two");
         assert_eq!(notes.value(1), "ok");
+        assert_eq!(reader.drain_corrupt().len(), 1);
+    }
+
+    #[test]
+    fn custom_delimiter_quote_escape_comment_and_null_value_round_trip() {
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&declared),
+            vec![
+                Arc::new(Int64Array::from(vec![1i64, 2])),
+                Arc::new(StringArray::from(vec![Some("hello|world"), None])),
+            ],
+        )
+        .expect("batch");
+
+        // Pipe-delimited with single-quote, backslash escape, comment, and \N null
+        let opts = crate::codec::from_kdl_str(
+            "delimiter \"|\"\nquote \"'\"\nescape \"\\\\\"\ncomment \"#\"\nnull_value \"\\\\N\"",
+        )
+        .expect("kdl");
+        let codec = CsvCodecFactory.build(&opts).expect("build");
+
+        let file = NamedTempFile::new().expect("temp file");
+        {
+            let mut writer = codec
+                .open_writer(
+                    Box::new(file.reopen().expect("reopen for write")),
+                    Arc::clone(&declared),
+                )
+                .expect("writer");
+            writer.write_batch(&batch).expect("write");
+            writer.finish().expect("finish");
+        }
+        let text = std::fs::read_to_string(file.path()).expect("read utf8");
+        assert!(text.contains("id|note\n"), "got: {text}");
+        assert!(text.contains("2|\\N\n"), "got: {text}");
+
+        // Prepend a comment line:
+        let with_comment = format!("# ignored comment\n{text}");
+        let mut reader = codec
+            .open_reader(
+                with_comment.into_bytes().into(),
+                Some(Arc::clone(&declared)),
+            )
+            .expect("reader");
+        let read_back = reader.next_batch().expect("read").expect("batch");
+        assert_eq!(read_back, batch);
+
+        // Message surface preserves custom delimiter & null_value
+        let payloads = codec.encode_messages(&batch).expect("encode messages");
+        assert_eq!(payloads[1], b"2|\\N");
+        let mut decoder = codec
+            .open_message_decoder(Arc::clone(&declared))
+            .expect("decoder");
+        for p in &payloads {
+            decoder.push(p).expect("push");
+        }
+        let decoded = decoder.flush().expect("flush").expect("batch");
+        assert_eq!(decoded, batch);
+    }
+
+    #[test]
+    fn tsv_delimiter_alias_sets_tab_and_tsv_media_type() {
+        let opts = crate::codec::from_kdl_str("delimiter \"\\t\"").expect("kdl");
+        let codec = CsvCodecFactory.build(&opts).expect("build");
+        assert_eq!(codec.media_type(), Some("text/tab-separated-values"));
+
+        let opts2 = crate::codec::from_kdl_str("delimiter \"tab\"").expect("kdl");
+        let codec2 = CsvCodecFactory.build(&opts2).expect("build");
+        assert_eq!(codec2.media_type(), Some("text/tab-separated-values"));
+    }
+
+    #[test]
+    fn null_regex_and_truncated_rows_decode_partial_and_sentinel_values() {
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        let opts = crate::codec::from_kdl_str("null_regex \"^(|N/A|NULL)$\"\ntruncated_rows #true")
+            .expect("kdl");
+        let codec = CsvCodecFactory.build(&opts).expect("build");
+        let data = b"id,score\n1,N/A\n2\n3,4.5\n".to_vec();
+        let mut reader = codec
+            .open_reader(data.into(), Some(declared))
+            .expect("reader");
+        let batch = reader.next_batch().expect("read").expect("batch");
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.column(1).null_count(), 2);
+    }
+
+    #[test]
+    fn safelines_skips_leading_comments_and_handles_escaped_quotes() {
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("note", DataType::Utf8, false),
+        ]));
+        let raw = concat!(
+            "# file header comment\n",
+            "id,note\n",
+            "# inline comment\n",
+            "1,\"hello \\\"quoted\\\"\nworld\"\n",
+            "not_an_int,\"bad\"\n",
+            "2,\"clean\"\n",
+        );
+        let mut reader = CsvCodec::new()
+            .escape(b'\\')
+            .comment(b'#')
+            .open_reader(raw.as_bytes().to_vec().into(), Some(Arc::clone(&declared)))
+            .expect("reader");
+        reader.set_skip_corrupt(true);
+
+        let mut batches = Vec::new();
+        while let Some(b) = reader.next_batch().expect("next") {
+            batches.push(b);
+        }
+        let merged = concat_batches(&declared, &batches).expect("concat");
+        assert_eq!(merged.num_rows(), 2);
+        let notes = merged
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(notes.value(0), "hello \"quoted\"\nworld");
+        assert_eq!(notes.value(1), "clean");
         assert_eq!(reader.drain_corrupt().len(), 1);
     }
 }

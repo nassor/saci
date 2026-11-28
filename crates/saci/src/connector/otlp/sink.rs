@@ -47,14 +47,132 @@ const WHAT: &str = "OtlpMetricsSink";
 /// assert_eq!(sink.endpoint(), "http://localhost:4318/v1/metrics");
 /// ```
 pub struct OtlpMetricsSink {
+    exporter: HttpExporter,
+    metric_name: Option<String>,
+    service_name: Option<String>,
+}
+
+/// Shared OTLP/HTTP POST client and batch chunking transport.
+pub(crate) struct HttpExporter {
+    what: &'static str,
     schema: Arc<Schema>,
     client: reqwest::Client,
     endpoint: String,
     headers: http::HeaderMap,
     encoding: crate::connector::otlp::config::Encoding,
-    metric_name: Option<String>,
-    service_name: Option<String>,
     batch_rows: usize,
+}
+
+impl HttpExporter {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        what: &'static str,
+        schema: Arc<Schema>,
+        endpoint: String,
+        encoding: crate::connector::otlp::config::Encoding,
+        raw_headers: &std::collections::HashMap<String, String>,
+        timeout_ms: u64,
+        batch_rows: usize,
+        tls: Option<&crate::tls::ClientTlsConfig>,
+    ) -> Result<Self, SaciError> {
+        let mut headers = http::HeaderMap::with_capacity(raw_headers.len() + 1);
+        for (name, value) in raw_headers {
+            // The `encoding` key owns the body's `content-type`, and two of
+            // them on one request leaves the receiver to pick: the same
+            // separation `content_encoding` and a `content-encoding` header
+            // have in the HTTP sink.
+            if name.eq_ignore_ascii_case("content-type") {
+                return Err(SaciError::configuration(format!(
+                    "{what}: headers must not name a content-type, which `encoding` decides"
+                )));
+            }
+            let name = http::header::HeaderName::try_from(name.as_str()).map_err(|e| {
+                SaciError::configuration(format!(
+                    "{what}: '{name}' is not a valid header name: {e}"
+                ))
+            })?;
+            let value = http::header::HeaderValue::try_from(value.as_str()).map_err(|e| {
+                SaciError::configuration(format!(
+                    "{what}: header '{name}' has an invalid value: {e}"
+                ))
+            })?;
+            headers.append(name, value);
+        }
+        crate::connector::otlp::install_ring();
+        let builder = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms));
+        let client = crate::connector::otlp::config::apply_reqwest_tls(what, builder, tls)?
+            .build()
+            .map_err(|e| SaciError::configuration(format!("{what}: cannot build a client: {e}")))?;
+        Ok(Self {
+            what,
+            schema,
+            client,
+            endpoint,
+            headers,
+            encoding,
+            batch_rows,
+        })
+    }
+
+    pub(crate) fn schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.schema)
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub(crate) async fn post_body(&self, body: Vec<u8>) -> Result<(), SaciError> {
+        let mut call = self
+            .client
+            .post(&self.endpoint)
+            .header(
+                http::header::CONTENT_TYPE,
+                schema::media_type(self.encoding),
+            )
+            .body(body);
+        for (name, value) in &self.headers {
+            call = call.header(name, value);
+        }
+        let response = call.send().await.map_err(|e| {
+            SaciError::store(format!(
+                "{}: {} did not answer: {e}",
+                self.what, self.endpoint
+            ))
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let reason = response.text().await.unwrap_or_default();
+        let reason: String = reason.trim().chars().take(200).collect();
+        Err(SaciError::store(format!(
+            "{}: {} answered {status}: {reason}",
+            self.what, self.endpoint
+        )))
+    }
+
+    pub(crate) async fn write_chunked<F>(
+        &self,
+        batch: &RecordBatch,
+        encode: F,
+    ) -> Result<(), SaciError>
+    where
+        F: Fn(&RecordBatch, crate::connector::otlp::config::Encoding) -> Result<Vec<u8>, SaciError>,
+    {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let rows = self.batch_rows.min(batch.num_rows() - offset);
+            let slice = batch.slice(offset, rows);
+            let body = encode(&slice, self.encoding)?;
+            self.post_body(body).await?;
+            offset += rows;
+        }
+        Ok(())
+    }
 }
 
 impl OtlpMetricsSink {
@@ -75,134 +193,52 @@ impl OtlpMetricsSink {
         declared: Option<Arc<Schema>>,
     ) -> Result<Self, SaciError> {
         let endpoint = config.endpoint(WHAT)?;
-        let mut headers = http::HeaderMap::with_capacity(config.headers.len() + 1);
-        for (name, value) in &config.headers {
-            // The `encoding` key owns the body's `content-type`, and two of
-            // them on one request leaves the receiver to pick: the same
-            // separation `content_encoding` and a `content-encoding` header
-            // have in the HTTP sink.
-            if name.eq_ignore_ascii_case("content-type") {
-                return Err(SaciError::configuration(format!(
-                    "{WHAT}: headers must not name a content-type, which `encoding` decides"
-                )));
-            }
-            let name = http::header::HeaderName::try_from(name.as_str()).map_err(|e| {
-                SaciError::configuration(format!(
-                    "{WHAT}: '{name}' is not a valid header name: {e}"
-                ))
-            })?;
-            let value = http::header::HeaderValue::try_from(value.as_str()).map_err(|e| {
-                SaciError::configuration(format!(
-                    "{WHAT}: header '{name}' has an invalid value: {e}"
-                ))
-            })?;
-            headers.append(name, value);
-        }
-        // Every request and response body is one whole OTLP payload, so the
-        // timeout is the whole exchange, and a gzip'd response is decoded by
-        // the client without a key of its own.
-        crate::connector::otlp::install_ring();
-        let builder = reqwest::Client::builder().timeout(Duration::from_millis(config.timeout_ms));
-        let client =
-            crate::connector::otlp::config::apply_reqwest_tls(WHAT, builder, config.tls.as_ref())?
-                .build()
-                .map_err(|e| {
-                    SaciError::configuration(format!("{WHAT}: cannot build a client: {e}"))
-                })?;
-        Ok(Self {
-            schema: declared.unwrap_or_else(schema::metrics_schema),
-            client,
+        let exporter = HttpExporter::new(
+            WHAT,
+            declared.unwrap_or_else(schema::metrics_schema),
             endpoint,
-            headers,
-            encoding: config.encoding,
+            config.encoding,
+            &config.headers,
+            config.timeout_ms,
+            config.batch_rows,
+            config.tls.as_ref(),
+        )?;
+        Ok(Self {
+            exporter,
             metric_name: config.metric_name.clone(),
             service_name: config.service_name.clone(),
-            batch_rows: config.batch_rows,
         })
     }
 
     /// The url every export is posted to.
     pub fn endpoint(&self) -> &str {
-        &self.endpoint
-    }
-
-    /// Post one built request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SaciError::Generic`] when the request cannot be encoded, and
-    /// [`SaciError::Store`] when the endpoint does not answer or answers a
-    /// status outside 2xx.
-    async fn export(&self, batch: &RecordBatch) -> Result<(), SaciError> {
-        let request = schema::record_batch_to_export_request(
-            batch,
-            self.metric_name.as_deref(),
-            self.service_name.as_deref(),
-        )?;
-        let body = schema::encode(self.encoding, &request)?;
-        let mut call = self
-            .client
-            .post(&self.endpoint)
-            .header(
-                http::header::CONTENT_TYPE,
-                schema::media_type(self.encoding),
-            )
-            .body(body);
-        for (name, value) in &self.headers {
-            call = call.header(name, value);
-        }
-        let response = call.send().await.map_err(|e| {
-            SaciError::store(format!("{WHAT}: {} did not answer: {e}", self.endpoint))
-        })?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        // The collector's own reason is what an operator needs, and it is
-        // short: a full page of HTML from a proxy in front of it is not.
-        let reason = response.text().await.unwrap_or_default();
-        let reason: String = reason.trim().chars().take(200).collect();
-        Err(SaciError::store(format!(
-            "{WHAT}: {} answered {status}: {reason}",
-            self.endpoint
-        )))
+        self.exporter.endpoint()
     }
 }
 
 #[async_trait]
 impl Sink for OtlpMetricsSink {
     async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-        if batch.num_rows() <= self.batch_rows {
-            return self.export(batch).await;
-        }
-        // A batch larger than `batch_rows` goes out as several requests, so one
-        // export stays inside a collector's body limit.
-        let mut offset = 0;
-        while offset < batch.num_rows() {
-            let rows = self.batch_rows.min(batch.num_rows() - offset);
-            let slice = batch.slice(offset, rows);
-            self.export(&slice).await?;
-            offset += rows;
-        }
-        Ok(())
+        let metric_name = self.metric_name.as_deref();
+        let service_name = self.service_name.as_deref();
+        self.exporter
+            .write_chunked(batch, |slice, encoding| {
+                let request =
+                    schema::record_batch_to_export_request(slice, metric_name, service_name)?;
+                schema::encode(encoding, &request)
+            })
+            .await
     }
 
     async fn finish(&mut self) -> Result<(), SaciError> {
-        // Every export is awaited in `write_batch`, so nothing is buffered to
-        // flush here.
         Ok(())
     }
 
     fn schema(&self) -> Arc<Schema> {
-        Arc::clone(&self.schema)
+        self.exporter.schema()
     }
 
     fn pending_rows(&self) -> Option<usize> {
-        // A batch is posted before `write_batch` returns, so the backlog is
-        // always empty; the flow controller reads zero rather than nothing.
         Some(0)
     }
 }
