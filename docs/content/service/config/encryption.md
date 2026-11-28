@@ -30,7 +30,7 @@ SACI separates encryption into three layers you can turn on together or independ
             <rect class="hd hd-bnd" x="226" y="60" width="208" height="8"/>
             <text class="t-lbl t-bnd" x="236" y="63">transport TLS / mTLS</text>
             <text class="t-sm" x="238" y="92">rustls (ring provider)</text>
-            <text class="t-sm" x="238" y="112">peer, tcp, http, otlp-metrics,</text>
+            <text class="t-sm" x="238" y="112">peer, tcp, http, otlp-*,</text>
             <text class="t-sm" x="238" y="128">postgresql, mariadb, nats</text>
             <path class="arw arw-ctl" d="M434 98 H502" marker-end="url(#enc-c)"/>
         </g>
@@ -157,7 +157,7 @@ Connectors that speak TLS share `rustls` with the `ring` crypto provider and kee
 | `peer` | `config.tls` on source and sink | `client_ca_file` + client `cert_file`/`key_file` | [Peer](@/service/connectors/peer.md) |
 | `tcp` | `config.tls` on source and sink | `client_ca_file` + client `cert_file`/`key_file` | [TCP](@/service/connectors/tcp.md) |
 | `http` / `http-listen` | `config.tls` (`cert_file`, `key_file`, optional `client_ca_file` on listener) | `client_ca_file` + client `cert_file`/`key_file` | [HTTP](@/service/connectors/http.md) |
-| `otlp-metrics` | `config.tls` or `config.mode.tls` | `client_ca_file` + client `cert_file`/`key_file` | [OTLP metrics](@/service/connectors/otlp-metrics.md) |
+| `otlp-metrics` / `otlp-logs` / `otlp-traces` | `config.tls` or `config.mode.tls` | `client_ca_file` + client `cert_file`/`key_file` | [OTLP metrics](@/service/connectors/otlp-metrics.md), [OTLP logs](@/service/connectors/otlp-logs.md), [OTLP traces](@/service/connectors/otlp-traces.md) |
 | `postgresql` | `connection.sslmode`, `sslrootcert`, `sslcert`, `sslkey` | client cert + `verify-ca` / `verify-full` | [PostgreSQL](@/service/connectors/postgresql.md) |
 | `mariadb` / MySQL | `connection.ssl_mode`, `ssl_ca` | TLS identity verification | [MariaDB](@/service/connectors/mariadb.md) |
 | `nats` | `connection.tls_*` and `tls_first` | client cert + CA verification | [NATS](@/service/connectors/nats.md) |

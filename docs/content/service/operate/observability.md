@@ -326,7 +326,35 @@ lineage {
 }
 ```
 
-## 6. Stop it cleanly
+## 6. Outbound alerting
+
+Add a top-level `alerts` block in standalone mode to send non-blocking
+notifications when a connector exhausts self-healing retries (`heal_exhausted`),
+a supervised workflow enters `failed` (`workflow_failed`), a sink batch lands in
+the dead letter queue (`dlq_recorded`), or a dead letter store drops a record
+(`dlq_lost`).
+
+```kdl,name=Outbound webhook, Slack, and PagerDuty alerting
+alerts cooldown_ms=60000 timeout_ms=5000 {
+    webhook "ops-hook" url="https://hooks.example.com/saci" {
+        header Authorization="Bearer ${ALERT_TOKEN}"
+        events "heal_exhausted" "workflow_failed" "dlq_recorded" "dlq_lost"
+    }
+    slack "ops-slack" webhook_url="${SLACK_WEBHOOK_URL}" channel="#saci-alerts"
+    pagerduty "ops-pd" routing_key="${PD_ROUTING_KEY}" severity="critical" {
+        events "workflow_failed" "dlq_lost"
+        cooldown_ms 300000
+    }
+}
+```
+
+`cooldown_ms` deduplicates repeated notifications per `(target, event, workflow,
+node)` key (`0` disables cooldown deduplication); omitted `events` delivers all
+four event kinds (`dlq_recorded` carries `warning` severity by default, and the
+other three carry `critical`). Reloading the configuration via
+`POST /api/reload` or `SIGHUP` updates alert targets and cooldowns live.
+
+## 7. Stop it cleanly
 
 Ctrl-C always stops the process, and `SIGTERM` does on Linux and macOS. The
 signal cancels every runner, which flushes what it has staged and calls

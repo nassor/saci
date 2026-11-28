@@ -6,7 +6,7 @@ sort_by = "weight"
 weight = 8
 aliases = ["/operations/", "/operations/running-saci/"]
 +++
-`saci-service` has four subcommands, one global flag and seven environment
+`saci-service` has seven subcommands, one global flag and seven environment
 variables.
 
 <div class="dgm animate-in">
@@ -75,6 +75,10 @@ variables.
 | `status --url URL` | One summary line from `/status`. `--full` prints the whole JSON document. With no `--url` it loads `--config` and uses `http://{http.bind}`. |
 | `cluster init` | Pre-flight only: confirms `mode "cluster"` and `cluster { bootstrap #true }`, then tells you to run `serve`. It starts nothing. |
 | `cluster status --url URL` | Reads `/status` and prints `node ID  mode=cluster` for a cluster node. With no `--url` it loads `--config` and uses `http://{http.bind}`. |
+| `backfill WORKFLOW` | Run a parameterized historical backfill (`run "once"` over `[--start, --end]`) against a running service or locally with `--local`. Accepts `--time-field`, repeatable `--param KEY=VALUE`, `--reset-state`, and `--url URL`. |
+| `cursor list WORKFLOW` | Print current source cursors, timestamped checkpoint snapshots, and processor priors from `/api/workflows/{id}/cursors`. Accepts `--url URL`. |
+| `cursor reset WORKFLOW` | Roll back source cursors and priors to a checkpoint (`--to TIMESTAMP` or `--to-unix-ms MS`) or reset to origin (`--source ID`, `--items-processed N`, `--keep-priors`). |
+| `reload` | Live-reload a running service without restarting (`POST /api/reload`). Pass `--file PATH` to upload a replacement KDL file, or omit `--file` to re-read `--config` on disk. |
 
 Every `cluster` subcommand needs `--features service-cluster`; without it the command exits 1.
 
@@ -101,7 +105,7 @@ flag wins when both are set.
 | `SACI_CONFIG` | `-c`, `--config` | Config file path |
 | `SACI_NODE_ID` | `--node-id` | Node id override, on `serve` |
 | `SACI_HTTP_BIND` | `--bind` | HTTP bind address, on `serve` |
-| `SACI_URL` | `--url` | Node base URL, on `status` and `cluster status` |
+| `SACI_URL` | `--url` | Node base URL, on `status`, `cluster status`, `backfill`, `cursor`, and `reload` |
 | `SACI_LOG_FORMAT` | `--log-format` | `pretty` or `json`, on `serve` |
 | `SACI_LOG_LEVEL` | `--log-level` | The log filter, on `serve` |
 | `SACI_OTLP_ENDPOINT` | `--otlp-endpoint` | OTLP/HTTP collector root for span export, on `serve` |
@@ -149,7 +153,14 @@ system, so copy the one nearest your own and edit its `config` blocks.
 | `http.kdl` | an endpoint spooled through a format: [HTTP](@/service/connectors/http.md) | yes |
 | `s3.kdl` | objects read and written in a bucket: [S3](@/service/connectors/s3.md) | no: `--features connector-s3` |
 | `turso.kdl` | rows read and written in an embedded or synced database: [Turso](@/service/connectors/turso.md) | no: `--features connector-turso` |
+| `clickhouse.kdl` | queries and batch inserts over HTTP `ArrowStream`: [ClickHouse](@/service/connectors/clickhouse.md) | no: `--features connector-clickhouse` |
+| `opentelemetry_metrics.kdl` | OTLP metrics ingestion and export: [OTLP metrics](@/service/connectors/otlp-metrics.md) | no: `--features connector-otlp` |
+| `otlp_observability.kdl` | OTLP logs and traces pipelines side by side: [OTLP logs](@/service/connectors/otlp-logs.md), [OTLP traces](@/service/connectors/otlp-traces.md) | no: `--features connector-otlp` |
+| `lakehouse_delta.kdl` | Hive-partitioned, Zstd-compressed Delta Lake table with `merge` upserts and compaction: [File](@/service/connectors/file.md) | yes |
 | `redb.kdl` | a stream run persisting its cursors and priors: [Run modes and persistence](@/service/config/run-modes.md) | yes |
+| `redb_connector.kdl` | embedded `redb` key/value source and sink transport: [redb](@/service/connectors/redb.md) | yes |
+| `dlq.kdl` | dead letter queue capture and replay: [Dead letter queue](@/service/operate/dead-letter-queue.md) | yes |
+| `governance.kdl` | corrupt-record DLQ isolation, data quality quarantine, schema evolution, and OpenLineage: [Declarative operators](@/service/processors/operators.md) | yes |
 | `cluster.kdl` | a three-node cluster template: [Running a cluster](@/service/operate/cluster.md) | no: `--features service-cluster` |
 | `extension_example.kdl` | the template for your own connectors: [Embedding saci-service](@/library/service/_index.md) | no: the `mongo` and `clickhouse-enriched` connectors are not built in, so the stock binary cannot run it at any feature level; a custom server registers them with `saci::service::cli::main_with` |
 

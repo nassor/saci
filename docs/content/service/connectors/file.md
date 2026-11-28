@@ -1,6 +1,6 @@
 +++
 title = "File"
-description = "One transport for every local file. The byte format is a declared codec, named by the required codec key."
+description = "Local files, multi-file globs, live directory watches, transparent compression, Hive partitioning, file rotation, and Delta Lake or Apache Iceberg tables."
 template = "subpage.html"
 weight = 1
 aliases = ["/connectors/file/"]
@@ -9,10 +9,10 @@ label = "Direction"
 value = "Source and sink"
 [[extra.facts]]
 label = "Format"
-value = "Required on both halves, and never inferred from the extension"
+value = "Required on both halves (table_format and ndjson can infer source schemas)"
 [[extra.facts]]
 label = "Run modes"
-value = "Any: the source reaches EOF at the end of the file"
+value = "Any, or stream when watch is active without stop_at_end=#true"
 [[extra.facts]]
 label = "In the server build"
 value = "yes"
@@ -149,7 +149,68 @@ A sink always declares `field` lines, whatever the format, because that is the s
 written with. `truncate #true` empties the file when the config is built; the default keeps whatever
 is already in it and adds rows after.
 
-## 4. Validate and run
+## 4. Globs, compression, and live directory watching
+
+Set `glob` on a source to walk every matching file under `path`, `compression` (`"auto"`, `"gzip"`,
+`"zstd"`, or `"br"`) to transparently compress or decompress files on the fly, and `watch` to tail
+a directory continuously under `run "stream"` (with processed file cursors persisted in `state_path`):
+
+```kdl,name=Watch a compressed directory of arriving NDJSON files
+source "events_in" connector="file" component="Event" codec="events_json" {
+    config path="/data/incoming" glob="**/*.ndjson.zst" compression="auto" {
+        watch poll_interval_ms=500 settle_ms=200 state_path="/var/lib/saci/watch.json"
+        field "id" type="int64" nullable=#false
+        field "ts" type="int64" nullable=#false
+    }
+}
+```
+
+## 5. Hive partitioning and file rotation
+
+Set `hive_partitioning #true` and `partition_filter` on a source to decode `col=val` directory
+segments and skip non-matching partitions before reading a byte. On a sink, combine `partition_by`
+with `rotate` to emit partitioned, size- and time-bounded output files:
+
+```kdl,name=Write Hive-partitioned Parquet files with row and byte rotation
+sink "orders_part" connector="file" component="Order" codec="orders_parquet" {
+    config path="/data/orders_partitioned" compression="zstd" partition_by="dt" include_partition_columns=#false {
+        rotate max_rows=100000 max_bytes=134217728 max_age_ms=60000 prefix="part" suffix=".parquet.zst"
+        field "id" type="int64" nullable=#false
+        field "dt" type="utf8" nullable=#false
+        field "amount" type="float64" nullable=#false
+    }
+}
+```
+
+## 6. Delta Lake and Apache Iceberg tables
+
+Add a `table_format` block to read or write transactional Delta Lake (`kind="delta"`, `_delta_log/`)
+or Apache Iceberg (`kind="iceberg"`, `metadata/v*.metadata.json`) tables directly on disk. Sources
+support `partition_filter` data skipping and point-in-time reads (`version` or `timestamp_as_of`);
+sinks support `write_mode` (`"append"`, `"overwrite"`, or key-based `"merge"`), `schema_evolution`,
+and small-file compaction (`compact_min_files`):
+
+```kdl,name=Merge upserts into a partitioned Delta Lake table and compact small files
+sink "orders_delta" connector="file" component="Order" codec="orders_parquet" {
+    config path="/data/orders_delta" partition_by="dt" include_partition_columns=#false {
+        table_format {
+            kind "delta"
+            write_mode "merge"
+            merge_keys "dt" "id"
+            schema_evolution #true
+            compact_min_files 8
+            max_commit_retries 5
+        }
+        field "id" type="int64" nullable=#false
+        field "dt" type="utf8" nullable=#false
+        field "amount" type="float64" nullable=#false
+    }
+}
+```
+
+See `examples/configs/lakehouse_delta.kdl` for a complete end-to-end Delta Lake configuration.
+
+## 7. Validate and run
 
 `examples/configs/standalone.kdl` is this pair over
 `examples/configs/fixtures/orders.csv`. `--connectors-only` checks both nodes and skips the

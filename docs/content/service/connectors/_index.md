@@ -7,14 +7,14 @@ weight = 4
 aliases = ["/connectors/"]
 +++
 
-A workflow reads rows through a `source` node and writes them through a `sink` node. Sixteen
+A workflow reads rows through a `source` node and writes them through a `sink` node. Eighteen
 connectors ship with `saci-service`, and the pages below walk each transport from an empty config file to a
 running pipeline.
 
 <div class="dgm animate-in">
     <div class="dgm-scroll"><svg viewBox="0 0 660 242" role="img" aria-labelledby="cx-t cx-d">
         <title id="cx-t">A source node turns a transport into rows for the workflow, and a sink node turns rows back into a transport</title>
-        <desc id="cx-d">Two lanes run left to right. In the top lane, a byte transport (file, http, http-listen, kafka, nats, redb, s3, tcp or udp) hands bytes to a codec, which decodes them into rows for the workflow. In the bottom lane, a row transport (postgresql, mariadb, turso, clickhouse, peer, channel or otlp-metrics) hands rows to the workflow directly, with no format. The right half mirrors the left: the workflow's rows pass through a codec to a byte transport, or go straight to a row transport. A bracket over the left half names it the source node, and one over the right half the sink node.</desc>
+        <desc id="cx-d">Two lanes run left to right. In the top lane, a byte transport (file, http, http-listen, kafka, nats, redb, s3, tcp or udp) hands bytes to a codec, which decodes them into rows for the workflow. In the bottom lane, a row transport (postgresql, mariadb, turso, clickhouse, peer, channel, otlp-metrics, otlp-logs or otlp-traces) hands rows to the workflow directly, with no format. The right half mirrors the left: the workflow's rows pass through a codec to a byte transport, or go straight to a row transport. A bracket over the left half names it the source node, and one over the right half the sink node.</desc>
         <g class="anim anim-1">
             <text class="t-lbl t-data t-mid" x="126" y="14">source node</text>
             <text class="t-sm t-mid" x="126" y="28">a connector, plus a codec for bytes</text>
@@ -32,8 +32,8 @@ running pipeline.
             <text class="t-lbl" x="10" y="160">row transports</text>
             <text class="t-sm" x="10" y="180">postgresql  mariadb</text>
             <text class="t-sm" x="10" y="194">turso  clickhouse</text>
-            <text class="t-sm" x="10" y="208">peer  channel</text>
-            <text class="t-sm" x="10" y="222">otlp-metrics</text>
+            <text class="t-sm" x="10" y="208">peer  channel  otlp-logs</text>
+            <text class="t-sm" x="10" y="222">otlp-metrics  otlp-traces</text>
             <path class="arw arw-data" d="M140 89 H158" marker-end="url(#cx-a)"/>
             <rect class="blk blk-bnd" x="162" y="52" width="90" height="74" rx="8"/>
             <rect class="hd hd-bnd" x="162" y="52" width="90" height="18" rx="8"/>
@@ -82,8 +82,8 @@ running pipeline.
             <text class="t-lbl" x="530" y="160">row transports</text>
             <text class="t-sm" x="530" y="180">postgresql  mariadb</text>
             <text class="t-sm" x="530" y="194">turso  clickhouse</text>
-            <text class="t-sm" x="530" y="208">peer  channel</text>
-            <text class="t-sm" x="530" y="222">otlp-metrics</text>
+            <text class="t-sm" x="530" y="208">peer  channel  otlp-logs</text>
+            <text class="t-sm" x="530" y="222">otlp-metrics  otlp-traces</text>
         </g>
         <defs>
             <marker id="cx-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
@@ -102,12 +102,12 @@ running pipeline.
 ## Pick a connector
 
 Each connector provides a source, a sink or both, and the `Source` and `Sink` columns say which.
-`Needs a format` means the node names a declared codec, a [`codec` node](@/service/formats/_index.md); the seven row-carrying
+`Needs a format` means the node names a declared codec, a [`codec` node](@/service/formats/_index.md); the nine row-carrying
 connectors take none.
 
 | Connector | Source | Sink | Needs a format | Run modes | Feature | In the server build |
 |---|---|---|---|---|---|---|
-| [`file`](@/service/connectors/file.md) | yes | yes | yes | any | `connector-file` | yes |
+| [`file`](@/service/connectors/file.md) | yes | yes | yes | any, or `stream` for a live directory `watch` | `connector-file` | yes |
 | [`http`](@/service/connectors/http.md) | yes | yes | yes | any | `connector-http` | yes |
 | [`http-listen`](@/service/connectors/http.md) | yes | no | yes | stream | `connector-http` | yes |
 | [`kafka`](@/service/connectors/kafka.md) | yes | yes | yes | stream, or any run mode with `stop_at_end` or `compacted` | `connector-kafka` | no |
@@ -117,11 +117,13 @@ connectors take none.
 | [`turso`](@/service/connectors/turso.md) | yes | yes | no | any | `connector-turso` | no |
 | [`clickhouse`](@/service/connectors/clickhouse.md) | yes | yes | no | any | `connector-clickhouse` | no |
 | [`redb`](@/service/connectors/redb.md) | yes | yes | yes | any | `connector-redb` | yes |
-| [`s3`](@/service/connectors/s3.md) | yes | yes | yes | any | `connector-s3` | no |
+| [`s3`](@/service/connectors/s3.md) | yes | yes | yes | any (S3, GCS via `provider="gcs"`, Azure via `provider="azure"`) | `connector-s3` | no |
 | [`tcp`](@/service/connectors/tcp.md) | yes | yes | yes | stream for the source, any for the sink | `connector-tcp` | yes |
 | [`udp`](@/service/connectors/udp.md) | yes | yes | yes | stream for the source, any for the sink | `connector-udp` | yes |
 | [`peer`](@/service/connectors/peer.md) | yes | yes | no | stream for the source, any for the sink | `connector-peer` | yes |
 | [`otlp-metrics`](@/service/connectors/otlp-metrics.md) | yes | yes | no | stream for the source, any for the sink | `connector-otlp` | no |
+| [`otlp-logs`](@/service/connectors/otlp-logs.md) | yes | yes | no | stream for the source, any for the sink | `connector-otlp` | no |
+| [`otlp-traces`](@/service/connectors/otlp-traces.md) | yes | yes | no | stream for the source, any for the sink | `connector-otlp` | no |
 | [`channel`](@/service/connectors/channel.md) | yes | yes | no | any | `connector-channel` | yes |
 
 The `server` feature includes every connector marked `yes`. A connector marked `no` needs its
@@ -129,7 +131,7 @@ feature added to the build, for example `--features server,connector-kafka`.
 
 A node picks its connector with the `connector` property, which holds the lowercase name from the
 first column: `file`, `http`, `http-listen`, `kafka`, `nats`, `postgresql`, `mariadb`, `turso`,
-`clickhouse`, `redb`, `s3`, `otlp-metrics`, `channel`, `tcp`, `udp` or `peer`, the link between two
+`clickhouse`, `redb`, `s3`, `otlp-metrics`, `otlp-logs`, `otlp-traces`, `channel`, `tcp`, `udp` or `peer`, the link between two
 services. The node kind, `source` or `sink`, gives the direction. A name no connector registers is
 refused with `no connector named '{name}' is registered`, and a name whose connector lacks that
 role with `connector '{name}' has no source` or `connector '{name}' has no sink`.
@@ -206,7 +208,7 @@ connectors it keeps:
 
 ```toml
 [dependencies]
-saci = { version = "0.1", default-features = false, features = ["service", "connector-file", "codec-csv"] }
+saci = { version = "0.3", default-features = false, features = ["service", "connector-file", "codec-csv"] }
 ```
 
 Its `main` hands the connector to the same `serve` and `validate` subcommands as `saci-service`:

@@ -260,6 +260,7 @@ is the runnable example.
 |---|---|---|---|
 | leading argument | string | required | the workflow id, unique across the process |
 | `name` | string | the id | display name on the dashboard |
+| `run` | child node | top-level `run` | optional per-workflow standalone run mode override (`"continuous"`, `"once"`, `"interval"`, `"cron"`, `"stream"`); see [Run modes and persistence](@/service/config/run-modes.md) |
 | `dlq` | child block | none | this workflow's dead letter queue; see [Dead letter queue](@/service/operate/dead-letter-queue.md) |
 | `schema_evolution` | string or block | `"strict"` | default schema drift policy for all links in the workflow (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block setting `add_nullable_columns`, `drop_extra_columns`, `widen_types`) |
 

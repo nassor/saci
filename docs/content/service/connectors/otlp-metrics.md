@@ -379,7 +379,7 @@ shorthand key beside a `mode` block.
 
 ## Sibling OTLP signals (`otlp-logs` and `otlp-traces`)
 
-Alongside `otlp-metrics` (`/v1/metrics`), `connector-otlp` also registers `otlp-logs` (`/v1/logs`) and `otlp-traces` (`/v1/traces`). Both share the exact same `bind`, `path`, `auth`, `buffer`, `max_body_bytes`, `tls`, `mode` (`push`/`pull`), and sink (`url`, `encoding`, `headers`, `timeout_ms`, `service_name`, `batch_rows`, `tls`) keys as `otlp-metrics` (without `metric_name`), and both support `field` lines for projecting or reading custom attributes.
+Alongside `otlp-metrics` (`/v1/metrics`), `connector-otlp` also registers [otlp-logs](@/service/connectors/otlp-logs.md) (`/v1/logs`) and [otlp-traces](@/service/connectors/otlp-traces.md) (`/v1/traces`). Both share the exact same `bind`, `path`, `auth`, `buffer`, `max_body_bytes`, `tls`, `mode` (`push`/`pull`), and sink (`url`, `encoding`, `headers`, `timeout_ms`, `service_name`, `batch_rows`, `tls`) keys as `otlp-metrics` (without `metric_name`), and both support `field` lines for projecting or reading custom attributes.
 
 ### `otlp-logs` canonical schema (13 columns)
 

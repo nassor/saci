@@ -99,12 +99,12 @@ A connector declares whether building it a second time is sound:
 
 | Connector | Rebuilt | Why |
 |---|---|---|
-| `tcp`, `udp`, `peer`, `kafka`, `nats`, `http` and `otlp-metrics` source and sink, `http-listen`, `postgresql`, `mariadb`, `turso` and `clickhouse` sources, the `redb` sink, the `file` sink without `truncate` | yes | a fresh instance resumes from state outside the process: a committed consumer offset, an offset table, a replication slot, a request it simply issues again, or a file reopened for append |
+| `tcp`, `udp`, `peer`, `kafka`, `nats`, `http`, `otlp-metrics`, `otlp-logs`, and `otlp-traces` sources and sinks, `http-listen`, `postgresql`, `mariadb`, `turso` and `clickhouse` sources, the `redb` sink, the `file` sink without `truncate` | yes | a fresh instance resumes from state outside the process: a committed consumer offset, an offset table, a replication slot, a request it simply issues again, or a file reopened for append |
 | `postgresql`, `mariadb` and `clickhouse` sinks, `s3` sink | no | rows accepted but not yet flushed survive an outage inside the instance, and the instance re-establishes its own connection; replacing it would discard those rows |
 | `turso` sink | no | the connector does not declare that building it a second time is sound |
 | `file` source, `s3` source, `redb` source | no | each reads its input once from the start, so a fresh instance would re-deliver everything already read |
 | `file` sink with `truncate #true` | no | a fresh instance would replace the file and erase what this run already wrote |
-| `channel` source and sink | no | a channel is one mpsc pair created once per process |
+| `channel` source and sink | no (heal) / yes (workflow restart) | an in-process channel cannot drop its network peer mid-pass, so per-call self-healing does not replace it; stopping, restarting, or reloading the workflow swaps fresh channel halves cleanly |
 
 A connector from outside this repository is not rebuilt until it says so,
 because the `Connector` trait's default `rebuild` answer is that a second build is

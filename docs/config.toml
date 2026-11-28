@@ -116,6 +116,12 @@ path = "@/service/connectors/peer.md"
 title = "OTLP metrics"
 path = "@/service/connectors/otlp-metrics.md"
 [[extra.areas.nav.items.children]]
+title = "OTLP logs"
+path = "@/service/connectors/otlp-logs.md"
+[[extra.areas.nav.items.children]]
+title = "OTLP traces"
+path = "@/service/connectors/otlp-traces.md"
+[[extra.areas.nav.items.children]]
 title = "Channel"
 path = "@/service/connectors/channel.md"
 [[extra.areas.nav.items]]

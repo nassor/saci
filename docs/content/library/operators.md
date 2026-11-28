@@ -1,6 +1,6 @@
 +++
 title = "Relational & stream operators"
-description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
+description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, DataQualitySystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
 template = "page.html"
 weight = 8
 +++
@@ -96,6 +96,7 @@ The `saci::operators` module (re-exported in `saci::prelude`) provides a Tokio-f
 | `DeduplicateSystem` | Drops duplicate keys within a batch (`KeepPolicy::{First, Last}`) or across batches with TTL and `max_keys` | Optional `sdk::State<DeduplicateState>` |
 | `WindowAggregateSystem` | Stateful cross-batch tumbling, sliding, and session window aggregations (`windows` feature) | `sdk::State<WindowAggregateState>` |
 | `RouteSystem` | Evaluates boolean predicates to partition rows (`RouteMode::Row`) or route batches (`FirstRow`, `BatchAny`, `BatchAll`) | Stateless |
+| `DataQualitySystem` | Checks declarative `QualityRule` assertions (`NotNull`, `NotEmpty`, `Regex`, `Range`, `InSet`, `Unique`, `Check`) and routes passing/quarantined rows with optional `__dq_*` diagnostics | Optional `sdk::State<DataQualityState>` (when a `Unique` rule has `stateful: true`) |
 | `SqlSystem` | Embedded SQL `SELECT [DISTINCT] ... FROM ... [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ... OFFSET ...]` | Stateless |
 
 ## Composing operators in Rust
@@ -230,6 +231,41 @@ let router = RouteSystem::new(
 .mode(RouteMode::Row)
 .exclusive(true)
 .default_branch("standard");
+```
+
+## Declarative data quality & quarantine routing in Rust
+
+Use `DataQualitySystem` with `QualityRule`s and `QualityFailureAction::{Quarantine, Drop, Fail}` to validate batches inline and split offending rows onto branch `"quarantine"` (and optionally a named component) with `__dq_rule`, `__dq_column`, and `__dq_reason` diagnostic columns:
+
+```rust,name=DataQualitySystem in Rust
+use saci::prelude::*;
+
+let quality = DataQualitySystem::new(
+    "Order",
+    vec![
+        QualityRule::NotNull {
+            name: "id_present".to_string(),
+            column: "id".to_string(),
+        },
+        QualityRule::Range {
+            name: "positive_amount".to_string(),
+            column: "amount".to_string(),
+            min: Some(0.0),
+            max: None,
+            min_exclusive: false,
+            max_exclusive: false,
+        },
+        QualityRule::Unique {
+            name: "unique_order_id".to_string(),
+            columns: vec!["id".to_string()],
+            stateful: true,
+            max_keys: Some(100_000),
+        },
+    ],
+)?
+.on_violation(QualityFailureAction::Quarantine)
+.quarantine_into("QuarantinedOrder")
+.include_diagnostics(true);
 ```
 
 ## Resizing batches with `set_batch`

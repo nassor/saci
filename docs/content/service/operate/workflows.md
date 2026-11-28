@@ -1,6 +1,6 @@
 +++
 title = "Workflow lifecycle"
-description = "Pause, resume, stop, start and restart one workflow or the whole service, from the API or the dashboard."
+description = "Pause, resume, stop, start, restart, hot-reload, backfill, and roll back cursors from the API, the CLI, or the dashboard."
 template = "page.html"
 weight = 6
 aliases = ["/service/workflow-lifecycle/"]
@@ -159,8 +159,9 @@ Invoke-RestMethod -Method Post http://localhost:8080/api/workflows/orders/restar
 
 A new runner counts from zero, so `/status` reports that workflow's
 `iterations` and `rows_processed` from the start of the current run. `runs` is
-what survives. The config file is not re-read, so a change on disk needs a
-service restart.
+what survives. `restart` uses the workflow definition already loaded in memory;
+to pick up edits on disk or updated processor artifacts without restarting the
+process, use [`POST /api/reload`](#5-live-configuration-reload).
 
 **A stop redelivers the last in-flight batch.** Dropping the built workflow
 drops its connectors, so the call that would have acknowledged the batch
@@ -209,27 +210,105 @@ Stopping every workflow does not stop the service. The process stays up, the
 control plane keeps answering, and `POST /api/service/start` brings them all
 back. `Ctrl-C` is still what ends the process, draining whatever is running.
 
-## 5. What cannot be rebuilt
+## 5. Live configuration reload
 
-Two shapes hold a resource created once per process, so tearing them down would
-leave nothing to build again. Such a workflow reports `"restartable": false`
-with a `restart_blocked_reason`, answers `409` to `start`, `stop` and
-`restart`, and still pauses and resumes.
+A running standalone `saci-service` reloads its configuration and changed `.wasm`
+or native plugin files without dropping unchanged workflows or closing `/ui`
+connections. Trigger a reload from disk, upload a replacement KDL document, or
+send `SIGHUP` on Unix:
 
-| Shape | Why |
-|---|---|
-| A `wasm` node or a `plugin` node with no `path` | Its runtime came from `ServiceBuilder::runtime` and the build consumed it |
-| A `channel` source or sink | It is bound to one in-process channel, and its sink is the only sender the consumer's end of file depends on |
+Linux/macOS:
+
+```bash,name=Reload from disk, upload a file, or signal SIGHUP
+saci-service reload
+saci-service reload --file /etc/saci/service.kdl
+curl -s -X POST http://localhost:8080/api/reload | jq
+kill -HUP "$(pgrep saci-service)"
+```
+
+Windows (PowerShell):
+
+```powershell
+saci-service reload
+saci-service reload --file C:\saci\service.kdl
+Invoke-RestMethod -Method Post http://localhost:8080/api/reload
+```
+
+If the request body is empty (or omitted), the service re-reads the `--config`
+file it started with. A non-empty `POST /api/reload` (or `POST /api/service/reload`)
+body is parsed as replacement KDL text. Every new or changed workflow is
+validated and pre-built before any running workflow is stopped, so a bad config
+or failing processor build returns `400 Bad Request` and leaves running workflows
+untouched. Unchanged workflows keep running uninterrupted.
+
+## 6. Historical backfills and cursor time-travel
+
+Run a parameterized ad-hoc backfill (`RunMode::Once`) for any declared workflow
+without disturbing the live schedule, substituting `${start_date}`, `${end_date}`,
+and arbitrary `${KEY}` variables into source, codec, sink, operator, and
+processor configs:
+
+Linux/macOS:
+
+```bash,name=Run a historical backfill over HTTP or locally from --config
+saci-service backfill orders \
+  --start 2026-01-01 \
+  --end 2026-01-31 \
+  --time-field event_ts \
+  --param ENV=backfill
+
+# Or trigger the same request directly over HTTP:
+curl -s -X POST http://localhost:8080/api/workflows/orders/backfill \
+  -H 'content-type: application/json' \
+  -d '{"start_date":"2026-01-01","end_date":"2026-01-31","time_field":"event_ts","params":{"ENV":"backfill"}}'
+```
+
+Windows (PowerShell):
+
+```powershell
+saci-service backfill orders --start 2026-01-01 --end 2026-01-31 --time-field event_ts --param ENV=backfill
+```
+
+When `--start` or `--end` is given alongside `--time-field` (or inherited from a
+downstream processor's `window.time_field`), SACI wraps matching sources in a
+`TimeWindowSource` that retains records inside `[start_date, end_date]` inclusive.
+Pass `--local` to execute a single backfill pass directly from `--config` without
+a running daemon, and `--reset-state` to start with empty processor state instead
+of persisted priors.
+
+When `store "redb"` is configured, SACI keeps bounded historical cursor and
+prior snapshots so you can inspect positions or rewind to an earlier timestamp:
+
+```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
+saci-service cursor list orders
+saci-service cursor reset orders --to 2026-01-15T00:00:00Z
+```
+
+The same operations are exposed on `GET /api/workflows/{id}/cursors` and
+`POST /api/workflows/{id}/cursors/reset` (accepting `source`, `timestamp`,
+`to_unix_ms`, `items_processed`, and `reset_priors`).
+
+## 7. What cannot be rebuilt
+
+In config-driven standalone services, every workflow—including workflows wired
+with in-process `channel` sources and sinks—is `"restartable": true` because
+the channel bridge swaps fresh sender/receiver pairs across rebuilds. The one
+shape that cannot be rebuilt is a `wasm` or `plugin` node without a `path`
+whose runtime was injected programmatically via `ServiceBuilder::runtime` and
+consumed once on build: such a workflow reports `"restartable": false` with a
+`restart_blocked_reason`, answers `409` to `start`, `stop` and `restart`, and
+still pauses and resumes.
 
 `stop` is refused too, deliberately, because stopping a workflow that cannot
 be started again would leave no way to bring it back.
 
-## 6. Status codes
+## 8. Status codes
 
 | Code | Means |
 |---|---|
 | `200` | The transition settled, and the body is the resulting status |
 | `202` | Accepted, still in progress after 5 seconds; poll `GET /api/workflows` |
+| `400` | Invalid backfill, cursor reset, or reload request; running workflows stay intact |
 | `404` | No workflow with that id, or the control plane is not mounted |
 | `409` | The verb is illegal from the current state, or the workflow cannot be rebuilt. For `/api/service/`, that no workflow at all accepted it |
 | `503` | The workflow's supervisor is gone, which a completed workflow leaves behind |
@@ -239,10 +318,9 @@ a paused workflow, `stop` on a stopped one.
 
 A workflow that finished its own work reports `completed`. Its supervisor has
 returned, which is what lets a `run "once"` service exit, so `start` and
-`restart` answer `503` rather than building it again. Bringing it back needs a
-service restart.
+`restart` answer `503` rather than building it again.
 
-## 7. The dashboard
+## 9. The dashboard
 
 The Pipelines tab carries the same verbs. One bar above the cards acts on every
 workflow, and each card's header carries its own state badge, its start count
@@ -253,7 +331,7 @@ and its own buttons.
 A verb the service would refuse is disabled, and its tooltip says why. The
 buttons are absent when the control plane is not mounted.
 
-## 8. Turn it off
+## 10. Turn it off
 
 The endpoints are on by default, on the same unauthenticated port that already
 serves the topology, the connector options and the log tail.
