@@ -489,8 +489,9 @@ async fn runner_poisons_undecodable_batch_and_moves_on() {
 }
 
 /// A rebalance between two claims moves the first claim's accumulator into
-/// shard 0. The second claim restarts the chain from that shard, saves both
-/// batches' rows and consumes the shard.
+/// shard 0. The second claim's save names that re-sharded checkpoint, so the
+/// store refuses it; the retry starts from shard 0, saves both batches' rows
+/// and consumes the shard.
 #[tokio::test]
 async fn runner_consumes_its_partition_shard() {
     use saci::component::Component as _;
@@ -523,8 +524,12 @@ async fn runner_consumes_its_partition_shard() {
         .expect("run");
 
     assert_eq!(processed, 2);
-    assert_eq!(entry_rows.lock().expect("entry rows").as_slice(), &[0, 1]);
-    assert!(wrapped.released().is_empty(), "{:?}", wrapped.released());
+    assert_eq!(
+        entry_rows.lock().expect("entry rows").as_slice(),
+        &[0, 1, 1],
+        "the refused claim and its retry each start from one row"
+    );
+    assert_eq!(wrapped.released().len(), 1, "only the refused claim");
     let acked = wrapped.acked();
     assert_eq!(acked.len(), 2);
     let last = wrapped
@@ -672,18 +677,35 @@ enum Rebalance {
     BeforeSecondClaim,
     /// Inside the first `save_accumulator_checkpoint`, before the save.
     InFirstSave,
+    /// Not at all.
+    Never,
 }
 
-/// A redb store that rebalances at one point of the runner's loop and records
-/// the claims it acked and released.
+/// One `save_accumulator_checkpoint` the store accepted.
+#[derive(Clone, Debug)]
+struct AccumulatorSave {
+    claim_id: Uuid,
+    supersedes: Option<Uuid>,
+    rows: usize,
+}
+
+/// A redb store that rebalances at one point of the runner's loop, records the
+/// batches it handed out, the claims it acked and released and the
+/// accumulator saves it accepted, and can lower its checkpoint cap or answer
+/// every checkpoint read with nothing, as a replica that has not applied the
+/// writes yet does.
 #[derive(Clone)]
 struct RebalancingStore {
     inner: std::sync::Arc<RedbSharedStore>,
     when: Rebalance,
+    checkpoint_cap: Option<usize>,
+    blind_reads: bool,
     claims: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    claimed_batches: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     acked: std::sync::Arc<std::sync::Mutex<Vec<Uuid>>>,
     released: std::sync::Arc<std::sync::Mutex<Vec<Uuid>>>,
+    accumulator_saves: std::sync::Arc<std::sync::Mutex<Vec<AccumulatorSave>>>,
 }
 
 impl RebalancingStore {
@@ -691,10 +713,14 @@ impl RebalancingStore {
         Self {
             inner: std::sync::Arc::new(inner),
             when,
+            checkpoint_cap: None,
+            blind_reads: false,
             claims: Default::default(),
             saves: Default::default(),
+            claimed_batches: Default::default(),
             acked: Default::default(),
             released: Default::default(),
+            accumulator_saves: Default::default(),
         }
     }
 
@@ -704,6 +730,14 @@ impl RebalancingStore {
 
     fn released(&self) -> Vec<Uuid> {
         self.released.lock().expect("released").clone()
+    }
+
+    fn claimed_batches(&self) -> Vec<u64> {
+        self.claimed_batches.lock().expect("claimed").clone()
+    }
+
+    fn accumulator_saves(&self) -> Vec<AccumulatorSave> {
+        self.accumulator_saves.lock().expect("saves").clone()
     }
 
     async fn rebalance(&self) {
@@ -726,7 +760,14 @@ impl PartitionSource for RebalancingStore {
         if call == 1 && matches!(self.when, Rebalance::BeforeSecondClaim) {
             self.rebalance().await;
         }
-        self.inner.claim_next_batch(instance_id).await
+        let claim = self.inner.claim_next_batch(instance_id).await?;
+        if let Some(claim) = &claim {
+            self.claimed_batches
+                .lock()
+                .expect("claimed")
+                .push(claim.batch_id);
+        }
+        Ok(claim)
     }
     async fn renew_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<u64> {
         self.inner.renew_claim(claim_id, instance_id).await
@@ -769,7 +810,14 @@ impl CheckpointStore for RebalancingStore {
         claim_id: Uuid,
         stage_idx: u32,
     ) -> SaciResult<Option<saci::distributed::checkpoint::Checkpoint>> {
+        if self.blind_reads {
+            return Ok(None);
+        }
         self.inner.load_checkpoint(claim_id, stage_idx).await
+    }
+    fn max_checkpoint_bytes(&self) -> usize {
+        self.checkpoint_cap
+            .unwrap_or_else(|| self.inner.max_checkpoint_bytes())
     }
     async fn save_accumulator_checkpoint(
         &self,
@@ -783,10 +831,29 @@ impl CheckpointStore for RebalancingStore {
         if call == 0 && matches!(self.when, Rebalance::InFirstSave) {
             self.rebalance().await;
         }
+        let rows = accumulator_rows(&ipc_bytes);
         self.inner
             .save_accumulator_checkpoint(claim_id, ipc_bytes, schema_id, supersedes, consumed_shard)
-            .await
+            .await?;
+        self.accumulator_saves
+            .lock()
+            .expect("saves")
+            .push(AccumulatorSave {
+                claim_id,
+                supersedes,
+                rows,
+            });
+        Ok(())
     }
+}
+
+/// Window accumulator rows in an accumulator checkpoint payload.
+fn accumulator_rows(payload: &[u8]) -> usize {
+    use saci::component::Component as _;
+    saci::dataset::Dataset::read_ipc(&mut &*payload)
+        .expect("decode accumulator payload")
+        .batch_named(saci::windows::WindowAccumulator::name())
+        .map_or(0, |batch| batch.num_rows())
 }
 
 /// One window accumulator row with key hash 0.
@@ -840,4 +907,284 @@ fn accumulating_pipeline() -> (
         },
     ));
     (pipeline, entry_rows)
+}
+
+/// Register batch `batch_id` with no payload and ten rows, so the runner's
+/// world factory supplies the data.
+async fn register_empty(store: &RedbSharedStore, batch_id: u64) {
+    store
+        .register_master_batch(batch_id, "test".to_string(), 1, Vec::new(), 10)
+        .await
+        .expect("register");
+}
+
+/// A pipeline whose one system always fails.
+fn failing_pipeline() -> saci::pipeline::Pipeline {
+    saci::pipeline::Pipeline::new("test").system(saci::system::system_fn(
+        saci::SystemMeta::new("fail"),
+        |_| Err(saci::SaciError::generic("processor failed")),
+    ))
+}
+
+/// The registry the instruments of this test binary record into. Installing
+/// a meter provider is a process-global one-shot that has to precede the
+/// first recorded value; nextest runs each test in its own process, so the
+/// test that reads it forces it first.
+static METRICS: std::sync::LazyLock<prometheus::Registry> = std::sync::LazyLock::new(|| {
+    let registry = prometheus::Registry::new();
+    let exporter = opentelemetry_prometheus::exporter()
+        .without_counter_suffixes()
+        .with_registry(registry.clone())
+        .build()
+        .expect("build prometheus exporter");
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(exporter)
+        .build();
+    opentelemetry::global::set_meter_provider(provider);
+    saci::metrics::init();
+    registry
+});
+
+/// The value of `series` for `workflow`, or 0 when the scrape has no sample.
+fn workflow_sample(series: &str, workflow: &str) -> f64 {
+    let text = prometheus::TextEncoder::new()
+        .encode_to_string(&METRICS.gather())
+        .expect("encode prometheus text");
+    let label = format!("workflow=\"{workflow}\"");
+    text.lines()
+        .find(|line| line.starts_with(&format!("{series}{{")) && line.contains(&label))
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// A runner re-entered after an idle pause continues its accumulator chain:
+/// the second run's save supersedes the first run's checkpoint, so one
+/// checkpoint holds both batches' rows.
+#[tokio::test]
+async fn runner_chain_survives_run_reentry() {
+    use saci::distributed::accumulator_store::partition_accumulator_claim_id;
+    use saci::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+
+    let dir = TempDir::new().expect("tempdir");
+    let wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    register_empty(&wrapped.inner, 1).await;
+    let (pipeline, entry_rows) = accumulating_pipeline();
+    let config = RunnerConfig {
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(pipeline), config);
+    let first = tokio::time::timeout(Duration::from_secs(10), runner.run(accumulator_world))
+        .await
+        .expect("first run finishes")
+        .expect("first run");
+    assert_eq!(first, 1);
+
+    register_empty(&wrapped.inner, 2).await;
+    let second = tokio::time::timeout(Duration::from_secs(10), runner.run(accumulator_world))
+        .await
+        .expect("second run finishes")
+        .expect("second run");
+    assert_eq!(second, 1);
+    assert_eq!(
+        entry_rows.lock().expect("entry rows").as_slice(),
+        &[0, 1],
+        "the second run starts from the first run's accumulator"
+    );
+
+    let mut live = 0;
+    for claim_id in wrapped.acked() {
+        if wrapped
+            .inner
+            .load_checkpoint(claim_id, ACCUMULATOR_STAGE_SENTINEL)
+            .await
+            .expect("load")
+            .is_some()
+        {
+            live += 1;
+        }
+    }
+    assert_eq!(live, 1, "the second save superseded the first checkpoint");
+
+    wrapped
+        .inner
+        .rebalance_partitions(1, Vec::new())
+        .await
+        .expect("rebalance");
+    let shard = wrapped
+        .inner
+        .load_checkpoint(
+            partition_accumulator_claim_id(0),
+            ACCUMULATOR_STAGE_SENTINEL,
+        )
+        .await
+        .expect("load shard")
+        .expect("shard 0 written");
+    assert_eq!(
+        accumulator_rows(&shard.payload),
+        2,
+        "shard 0 holds both batches' rows"
+    );
+}
+
+/// A processor error counts toward `max_claim_releases` across re-entered
+/// runs, so a batch whose processor always fails is poisoned and the next
+/// claim takes the following batch.
+#[tokio::test]
+async fn runner_poisons_batch_whose_processor_always_fails() {
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+
+    const WORKFLOW: &str = "always-fails";
+    const SERIES: &str = "saci_workflow_batches_poisoned_total";
+    let before = workflow_sample(SERIES, WORKFLOW);
+
+    let dir = TempDir::new().expect("tempdir");
+    let wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    register_empty(&wrapped.inner, 0).await;
+    register_empty(&wrapped.inner, 1).await;
+    let config = RunnerConfig {
+        max_claim_releases: 2,
+        checkpoint_strategy: CheckpointStrategy::None,
+        workflow_id: WORKFLOW.to_string(),
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(failing_pipeline()), config);
+    // The cluster loop re-enters `run` after each error.
+    for _ in 0..3 {
+        let result = tokio::time::timeout(Duration::from_secs(10), runner.run(accumulator_world))
+            .await
+            .expect("run finishes");
+        assert!(result.is_err(), "the processor error surfaces: {result:?}");
+    }
+
+    assert_eq!(wrapped.claimed_batches(), vec![0, 0, 1]);
+    assert_eq!(wrapped.inner.poisoned_batches().expect("poisoned"), vec![0]);
+    assert_eq!(workflow_sample(SERIES, WORKFLOW) - before, 1.0);
+}
+
+/// State over the store's checkpoint cap is released without counting, so no
+/// batch is ever poisoned for it.
+#[tokio::test]
+async fn runner_does_not_poison_batches_when_state_exceeds_cap() {
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    wrapped.checkpoint_cap = Some(64);
+    for batch_id in 0..3 {
+        register_empty(&wrapped.inner, batch_id).await;
+    }
+    let (pipeline, _entry_rows) = accumulating_pipeline();
+    let config = RunnerConfig {
+        max_claim_releases: 2,
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(pipeline), config);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop.cancel();
+    });
+    let processed = tokio::time::timeout(
+        Duration::from_secs(3),
+        runner.run_with_shutdown(accumulator_world, shutdown),
+    )
+    .await
+    .expect("the runner stops at shutdown");
+    assert!(matches!(processed, Ok(0)), "{processed:?}");
+    assert!(
+        wrapped.released().len() >= 3,
+        "the oversized save was retried: {:?}",
+        wrapped.released()
+    );
+    assert!(
+        wrapped
+            .inner
+            .poisoned_batches()
+            .expect("poisoned")
+            .is_empty(),
+        "every batch stays active"
+    );
+}
+
+/// A runtime that appends one accumulator row per call, returns the call
+/// count as its state blob, and records every `prior` it was handed.
+struct ChainRuntime {
+    calls: std::sync::atomic::AtomicI64,
+    priors: std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl saci::runtime::PipelineRuntime for ChainRuntime {
+    fn name(&self) -> &str {
+        "chain"
+    }
+
+    async fn run_batch(
+        &self,
+        data: &mut saci::dataset::Dataset,
+        prior: Option<&[u8]>,
+    ) -> SaciResult<saci::runtime::RuntimeOutput> {
+        self.priors
+            .lock()
+            .expect("priors")
+            .push(prior.map(<[u8]>::to_vec));
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        data.append::<saci::windows::WindowAccumulator>(&[accumulator_row(call)])?;
+        Ok(saci::runtime::RuntimeOutput {
+            state: Some(vec![call as u8 + 1]),
+            ..Default::default()
+        })
+    }
+
+    fn template_dataset(&self) -> saci::dataset::Dataset {
+        accumulator_world()
+    }
+}
+
+/// A replica that has not applied this runner's saves yet answers every
+/// checkpoint read with nothing; the runner still chains both its
+/// accumulator and its state blob from what it saved.
+#[tokio::test]
+async fn runner_reads_its_own_state_past_a_lagging_replica() {
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    wrapped.blind_reads = true;
+    register_empty(&wrapped.inner, 0).await;
+    register_empty(&wrapped.inner, 1).await;
+    let priors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runtime = ChainRuntime {
+        calls: std::sync::atomic::AtomicI64::new(0),
+        priors: std::sync::Arc::clone(&priors),
+    };
+    let config = RunnerConfig {
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(runtime), config);
+    let processed = tokio::time::timeout(Duration::from_secs(10), runner.run(accumulator_world))
+        .await
+        .expect("runner finishes")
+        .expect("run");
+    assert_eq!(processed, 2);
+
+    let saves = wrapped.accumulator_saves();
+    assert_eq!(saves.len(), 2, "{saves:?}");
+    assert_eq!(saves[1].supersedes, Some(saves[0].claim_id));
+    assert_eq!(saves[1].rows, 2, "the second save holds both batches' rows");
+    assert_eq!(
+        priors.lock().expect("priors").as_slice(),
+        &[None, Some(vec![1])],
+        "the second call receives the first call's state blob"
+    );
 }

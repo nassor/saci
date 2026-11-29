@@ -113,18 +113,34 @@ mod ipc_bytes_serde {
     use std::sync::Arc;
 
     use base64::Engine as _;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use base64::display::Base64Display;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserializer, Serializer};
 
+    /// Writes the base64 text straight into the serializer's output, with no
+    /// intermediate `String`.
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+        s.collect_str(&Base64Display::new(bytes, &STANDARD))
     }
 
+    struct Base64Visitor;
+
+    impl serde::de::Visitor<'_> for Base64Visitor {
+        type Value = Arc<Vec<u8>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a base64 string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+            STANDARD.decode(text).map(Arc::new).map_err(E::custom)
+        }
+    }
+
+    /// Decodes the base64 text the deserializer hands over, borrowed where the
+    /// input allows, without first copying it into a `String`.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
-        let text = String::deserialize(d)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .map(Arc::new)
-            .map_err(serde::de::Error::custom)
+        d.deserialize_str(Base64Visitor)
     }
 }
 
@@ -469,6 +485,49 @@ impl ExchangePeerSender for FlakySender {
     }
 }
 
+/// Test capture of every log line formatted while its guard lives, on this
+/// thread only.
+#[cfg(all(test, feature = "tracing"))]
+pub(crate) struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(all(test, feature = "tracing"))]
+impl LogCapture {
+    /// Install the capturing subscriber as this thread's default.
+    pub(crate) fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || Writer(Arc::clone(&sink)))
+            .finish();
+        (Self(buf), tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Every captured line holding `level` (`"WARN"`, `"ERROR"`) and the
+    /// `saci::cluster` target.
+    pub(crate) fn cluster_lines(&self, level: &str) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+            .lines()
+            .filter(|l| l.contains(level) && l.contains(crate::distributed::CLUSTER_LOG_TARGET))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 /// Test sender that delivers through `inner` and then reports a failure for
 /// the first send per target, as when the acknowledgement is lost.
 #[cfg(test)]
@@ -519,6 +578,9 @@ impl ExchangePeerSender for LostAckSender {
 struct Ring {
     members: Vec<(u64, String)>,
     hash: u64,
+    /// Set by [`ExchangeRouter::pin_members`]; a pinned ring ignores
+    /// [`ExchangeRouter::set_members`].
+    pinned: bool,
 }
 
 impl Ring {
@@ -527,6 +589,7 @@ impl Ring {
         Self {
             members: members.into_iter().collect(),
             hash,
+            pinned: false,
         }
     }
 
@@ -582,6 +645,10 @@ struct TargetQueue {
     next_attempt: Option<Instant>,
     backoff: Duration,
     failures: u32,
+    /// When the last send-failure warning for this target was logged; kept
+    /// across successes, so a flapping peer warns at most once per
+    /// [`BACKOFF_CAP`].
+    last_warned: Option<Instant>,
 }
 
 /// Queued envelopes per workflow, then per target node.
@@ -684,12 +751,35 @@ impl ExchangeRouter {
         self.outbox.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Replace the member ring (`node_id -> addr`).
+    /// Replace the member ring (`node_id -> addr`), unless
+    /// [`pin_members`](Self::pin_members) pinned it.
     ///
     /// Every sender's dedup state is kept, so a node that left the ring still
     /// delivers the outbox it re-partitions under the survivors' ring.
     pub fn set_members(&self, members: BTreeMap<u64, String>) {
-        *self.ring.write().unwrap_or_else(|e| e.into_inner()) = Ring::new(members);
+        {
+            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+            if ring.pinned {
+                return;
+            }
+            *ring = Ring::new(members);
+        }
+        self.bump_activity();
+    }
+
+    /// Replace the member ring and pin it, so a later
+    /// [`set_members`](Self::set_members) changes nothing.
+    ///
+    /// An evicted node pins the survivors' ring: its own replica stops
+    /// learning membership, and the ring it drains its outbox under must be
+    /// the one the survivors accept. Calling this again replaces the pinned
+    /// ring.
+    pub fn pin_members(&self, members: BTreeMap<u64, String>) {
+        {
+            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+            *ring = Ring::new(members);
+            ring.pinned = true;
+        }
         self.bump_activity();
     }
 
@@ -781,7 +871,7 @@ impl ExchangeRouter {
         self.activity.subscribe()
     }
 
-    fn bump_activity(&self) {
+    pub(crate) fn bump_activity(&self) {
         self.activity.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -1310,8 +1400,14 @@ impl ExchangeRouter {
                         (queue.backoff * 2).min(BACKOFF_CAP)
                     };
                     queue.next_attempt = Some(Instant::now() + queue.backoff);
-                    #[cfg(feature = "tracing")]
-                    if queue.failures == 1 || queue.backoff == BACKOFF_CAP {
+                    crate::metrics::instruments().exchange_send_failure();
+                    let now = Instant::now();
+                    if queue
+                        .last_warned
+                        .is_none_or(|t| now.duration_since(t) >= BACKOFF_CAP)
+                    {
+                        queue.last_warned = Some(now);
+                        #[cfg(feature = "tracing")]
                         tracing::warn!(
                             target: crate::distributed::CLUSTER_LOG_TARGET,
                             workflow = %workflow_id,
@@ -2248,5 +2344,142 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         r1.flush_outbox("wf").await;
         assert_eq!(flaky.attempts(2), 9);
+    }
+
+    /// Eight distinct keys, so a two-node ring sends part of it to the peer.
+    fn keyed_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let keys: Vec<String> = (0..8).map(|i| format!("k{i}")).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(Int64Array::from((0..8).collect::<Vec<i64>>())) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Fails every odd-numbered send, delivering the even ones through
+    /// `inner`: a peer that flaps between reachable and not.
+    struct AlternatingSender {
+        inner: Arc<dyn ExchangePeerSender>,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExchangePeerSender for AlternatingSender {
+        async fn send_exchange(
+            &self,
+            target_node_id: u64,
+            target_addr: &str,
+            env: ExchangeEnvelope,
+        ) -> SaciResult<u32> {
+            if self
+                .attempts
+                .fetch_add(1, Ordering::SeqCst)
+                .is_multiple_of(2)
+            {
+                return Err(SaciError::generic("flapping peer"));
+            }
+            self.inner
+                .send_exchange(target_node_id, target_addr, env)
+                .await
+        }
+    }
+
+    /// The value of the unlabelled counter `name` in the test registry.
+    #[cfg(feature = "metrics")]
+    fn counter(name: &str) -> f64 {
+        let text = prometheus::TextEncoder::new()
+            .encode_to_string(&crate::metrics::test_registry().gather())
+            .expect("encode prometheus text");
+        text.lines()
+            .filter(|l| {
+                l.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(['{', ' ']))
+            })
+            .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+            .sum()
+    }
+
+    /// A success between two failures does not re-arm the warning: a peer
+    /// that keeps flapping warns at most once per backoff cap, and every
+    /// failure is counted.
+    #[cfg(feature = "tracing")]
+    #[tokio::test(start_paused = true)]
+    async fn send_failure_warning_is_rate_limited_across_successes() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r2 = mesh.add_router(2, ring.clone());
+        r2.register_workflow("wf");
+        let sender = Arc::new(AlternatingSender {
+            inner: Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>,
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let r1 = mesh.add_router_with_sender(1, ring, Arc::clone(&sender) as _);
+        r1.register_workflow("wf");
+        let mode = PartitionMode::Hash {
+            keys: vec!["key".to_string()],
+        };
+        #[cfg(feature = "metrics")]
+        let failures_before = counter("saci_exchange_send_failures_total");
+        let (logs, _guard) = LogCapture::install();
+        let warnings = || {
+            logs.cluster_lines("WARN")
+                .into_iter()
+                .filter(|l| l.contains("exchange send failed"))
+                .count()
+        };
+
+        let flap = |rounds: usize| {
+            let r1 = Arc::clone(&r1);
+            let mode = mode.clone();
+            async move {
+                for _ in 0..rounds {
+                    r1.enqueue_partitioned("wf", "ex", "Order", &keyed_batch(), &mode)
+                        .unwrap();
+                    r1.flush_outbox("wf").await;
+                    tokio::time::advance(BACKOFF_START).await;
+                    assert_eq!(r1.flush_outbox("wf").await, 0, "the retry lands");
+                }
+            }
+        };
+        flap(20).await;
+        assert_eq!(
+            sender.attempts.load(Ordering::SeqCst),
+            40,
+            "each round fails once and then lands"
+        );
+        assert_eq!(warnings(), 1, "one warning inside the first 5 s");
+
+        tokio::time::advance(BACKOFF_CAP).await;
+        flap(1).await;
+        assert_eq!(warnings(), 2, "the next failure past the cap warns again");
+        #[cfg(feature = "metrics")]
+        assert!(
+            counter("saci_exchange_send_failures_total") - failures_before >= 21.0,
+            "every failure is counted"
+        );
+    }
+
+    /// A pinned ring keeps its members against `set_members`, and a second
+    /// `pin_members` replaces it.
+    #[test]
+    fn pinned_ring_ignores_set_members() {
+        let router = ExchangeRouter::new(1, members(&[1, 2, 3]));
+        router.pin_members(members(&[2, 3]));
+        router.set_members(members(&[1, 2, 3, 4]));
+        let ids = |r: &ExchangeRouter| -> Vec<u64> {
+            r.members_snapshot().into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(ids(&router), [2, 3]);
+        router.pin_members(members(&[2, 3, 4]));
+        assert_eq!(ids(&router), [2, 3, 4]);
+        router.set_members(members(&[1]));
+        assert_eq!(ids(&router), [2, 3, 4]);
     }
 }

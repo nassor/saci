@@ -215,6 +215,14 @@ fn print_members(members: &ClusterMembersResponse) {
     for l in &members.learners {
         println!("  learner id={} addr={}", l.node_id, l.addr);
     }
+    if !members.poisoned_batches.is_empty() {
+        let ids: Vec<String> = members
+            .poisoned_batches
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        println!("  poisoned batches: {}", ids.join(", "));
+    }
 }
 
 #[cfg(feature = "service-cluster")]
@@ -320,4 +328,74 @@ async fn cmd_rebalance(
     println!("{}", body.message);
     print_members(&body.members);
     Ok(())
+}
+
+#[cfg(all(test, feature = "service-cluster"))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    /// Serve `/api/cluster/join` answering 408 to the first request and 409
+    /// with body `x` to every later one; answers its base URL.
+    async fn refusing_node() -> String {
+        let calls = Arc::new(AtomicU32::new(0));
+        let app = axum::Router::new().route(
+            "/api/cluster/join",
+            axum::routing::post(move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    match calls.fetch_add(1, Ordering::SeqCst) {
+                        0 => (StatusCode::REQUEST_TIMEOUT, String::new()),
+                        _ => (StatusCode::CONFLICT, "x".to_string()),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn cmd_join_reports_every_kind_of_failure() {
+        let global = GlobalOpts {
+            config: "absent.kdl".into(),
+        };
+        let base = refusing_node().await;
+        let join = async |url: &str| {
+            cmd_join(&global, 4, "10.0.0.4:9000", true, Some(url))
+                .await
+                .expect_err("the join is refused")
+                .to_string()
+        };
+
+        let timed_out = join(&base).await;
+        assert!(
+            timed_out.contains(&no_answer_error().to_string()),
+            "{timed_out}"
+        );
+        let refused = join(&base).await;
+        assert!(
+            refused.contains("/api/cluster/join returned HTTP 409 Conflict: x"),
+            "{refused}"
+        );
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("reserve a port");
+        let unreachable = join(&format!("http://{closed}")).await;
+        assert!(
+            unreachable.starts_with("Error: failed to reach"),
+            "{unreachable}"
+        );
+    }
 }

@@ -93,16 +93,46 @@ Cluster mode runs two workflow shapes, side by side in one config:
   passes through Raft. Every voter must run every such workflow under the same
   workflow id, node ids and stage ids. A peer that does not run it refuses the
   rows, and the sender pauses that workflow's sources until the peer accepts
-  them.
+  them. A processor that no link targets runs on every pass of a voter, so a
+  processor that generates its own rows needs no inbound link.
 - **The registered-batch workflow:** a `workflow` of exactly one `wasm` or
   `plugin` node and nothing else. It claims row ranges of master batches
   registered in the Raft state machine. At most one such workflow runs per
   config, because the replicated batch queue has no workflow dimension.
 
-The exchange between peers is at-least-once across a peer outage and a graceful
-stop. A sender keeps undelivered rows in an outbox, retries with a backoff from
-50 ms to 5 s, and pauses its sources while anything is queued; the receiver
-drops batches it has already accepted. These rows are not delivered:
+Only voters do work. A learner reads no source and claims nothing until it is
+promoted.
+
+Cluster mode is outside the `server` feature. Build it with
+`--features service-cluster`: [Install saci-service](@/service/install.md).
+[Distributed processing](@/library/distributed.md) in the Library area covers
+the claim loop, the leases and the checkpoints.
+
+## What a processor and sink can assume
+
+Delivery in a cluster is at-least-once. A sink and a stateful processor must
+accept a row arriving twice: write idempotently, or deduplicate on a key.
+
+A sender keeps undelivered rows in an outbox, retries with a backoff from
+50 ms to 5 s, and pauses its sources while anything is queued. A receiver
+drops an envelope it has already accepted from the same sender. Rows still
+arrive twice in five cases:
+
+- a sender that crashed, or was killed with `SIGKILL`, reads its unfinished
+  sources again on the next start, including the rows it had already
+  delivered;
+- a stopping node whose drain ran past its 10-second budget leaves its
+  sources unfinished, with the same result;
+- a membership change between a lost acknowledgement and its retry: the retry
+  partitions the batch again under the new membership, and the copy may go to
+  a different node;
+- a receiver that restarts forgets the sequences it accepted, so an envelope
+  it took in before the restart, whose acknowledgement the sender never saw,
+  is delivered again;
+- a registered-batch row range whose lease expired before its ack is claimed
+  and processed again by another node.
+
+These rows are not delivered:
 
 - rows a peer has accepted into memory, when that peer crashes;
 - the batch a processor was running when it failed, as in standalone mode;
@@ -113,22 +143,39 @@ drops batches it has already accepted. These rows are not delivered:
   drops its whole batch with an `exchange partition error (dropping the batch)`
   line.
 
-A membership change between a lost acknowledgement and its retry can deliver
-rows twice: the retry partitions the batch again under the new membership, and
-the copy may go to a different node.
+Rows from one sender to one receiver arrive in the order the sender queued
+them. There is no order across senders, and none across a membership change,
+which partitions the queued rows again under new sequences.
+
+Every voter must give a component the same column names and types. An
+`exchange` stage aligns a peer batch to its own schema by column name. A peer
+batch whose columns or types differ is dropped on its own, logged as
+`exchange stage dropped a peer batch whose schema differs from this node's`
+with its `rows`, and counted in `saci_workflow_pass_errors_total`; the stage
+keeps every other row. On a `partition_by` link, a slice the receiving node
+cannot append is dropped with `fan-out append error (continuing)` at `warn` on
+the module's own target, which shows only with `log_level "warn"` or lower.
+
+A `partition_by` link between two processors carries exactly one component.
+Each component is routed on its own, so a second one would reach the receiver
+paired with rows of other entities. `validate` and `serve` refuse such a link.
+
+### Windows and state across a membership change
 
 Window and processor state in a cluster DAG lives in memory on each node. It
-does not survive a restart and does not move on a rebalance. Re-sharding of
-`WindowAccumulator` checkpoints across voters applies to the registered-batch
-workflow only.
+does not survive a restart and does not move with its keys. A hash-partitioned
+row goes to the voter at its hash modulo the voter count, over the sorted
+voter ids, so a join or a leave moves most keys to another owner: going from
+three voters to four moves about three keys in four. Then:
 
-Only voters do work. A learner reads no source and claims nothing until it is
-promoted.
+- a window open across the change can emit one partial result from each
+  owner for the same key and window;
+- keyed `deduplicate` and join state starts empty on the new owner, so a
+  duplicate the old owner would have caught passes.
 
-Cluster mode is outside the `server` feature. Build it with
-`--features service-cluster`: [Install saci-service](@/service/install.md).
-[Distributed processing](@/library/distributed.md) in the Library area covers
-the claim loop, the leases and the checkpoints.
+Change membership between window boundaries, or make the sink merge results
+by key and window. Re-sharding of `WindowAccumulator` checkpoints across
+voters applies to the registered-batch workflow only.
 
 ## 2. Write the cluster config
 
@@ -190,7 +237,8 @@ A node listed in `peers` that also sets `listen_addr` must give both the same
 address. A node whose own peer `addr` is a hostname needs `listen_addr` for the
 `ip:port` it binds.
 
-`validate` confirms the header:
+`validate` confirms the header. The lines below are an excerpt of what it
+prints:
 
 ```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
 saci-service validate --config node1.kdl
@@ -352,10 +400,14 @@ Membership changes live over Raft, without restarting the surviving nodes.
 2. Start it: `saci-service serve --config new-node.kdl`. It asks each seed in
    turn to add it. If no seed accepts within 30 seconds, `serve` fails with
    `dynamic node {id} failed to join through any seed within 30s`, followed by
-   the last error from each seed, and deletes the half-written Raft files so the
-   next start can retry. A seed that answers that the change is still in
-   progress has admitted the node: the node then keeps asking that seed once a
-   second, past the 30 seconds, until the change commits.
+   the last error from each seed, and deletes the half-written Raft files so
+   the next start can retry. A seed that answers that the change is still in
+   progress has admitted the node. The node then keeps going past the 30
+   seconds, asking every seed in turn once a second and stopping once this
+   node sees itself a voter. A seed that answers `409` ends the attempt, since
+   the join can never succeed as sent. A node stopped after its admission keeps
+   its Raft files and prints
+   `[saci cluster] the join was admitted; keeping the raft files`.
 
 To add or promote a node that is already running:
 
@@ -366,6 +418,8 @@ saci-service cluster join --node-id 4 --addr 10.0.0.4:9000 --url http://10.0.0.1
 `--learner` adds the node as a non-voting learner. A learner reads no source,
 claims nothing, and does not change `partition_count`. A voter cannot be
 demoted: `--learner` for a node that is already a voter is refused with `409`.
+Sending the same `join` again for a node that is already a member at that
+address, of the kind asked for, answers `200` and changes nothing.
 
 **Remove a node:**
 
@@ -375,15 +429,35 @@ saci-service cluster leave --node-id 4 --url http://10.0.0.1:8080
 
 The removed node drains what it holds, hands the rows still queued for its
 peers to the survivors, finishes its sinks, writes `removed.lock` into its
-`data_dir` and exits 0. The leader keeps notifying the removed node for two
-minutes. A node that was down for all of that finds out when it restarts:
-after 10 seconds without a leader it asks the other voters, and the leader's
-answer that it is no longer a member stops it.
+`data_dir` and exits 0. If a node joins while the removed node drains, the
+removed node asks the survivors for their membership once a second and hands
+its rows to the ring they agree on. The leader keeps notifying the removed
+node for two minutes, then logs
+`removal notice unanswered; the removed node finds out when it next asks a voter`.
+
+A node that was down for all of that finds out when it restarts. A voter asks
+the other voters once it has gone 10 seconds without a leader, then every 5
+seconds; a learner asks every 10 seconds whether or not it sees a leader. The
+node stops when more than half of the voters it asked answer and the answer
+at the highest term comes from a leader that no longer lists it. A removed
+node that reaches fewer than half of them keeps running idle until it is
+stopped.
+
+Sending the same `leave` again for a node that was already removed answers
+`200`.
 
 Node ids are never reused. A directory holding `removed.lock` refuses every
 later start, and the cluster refuses a join under a removed id. To bring the
 machine back, give it a new `node.id`, an empty `data_dir`, `bootstrap #false`,
 `cluster.listen_addr` and a seed `peer`, as for any new node.
+
+A removed node's source share is no longer read. If its sources read a
+per-node path through `${SACI_NODE_ID}`, the replacement's new id reads a
+different path: give the replacement that share explicitly, or point a
+surviving voter at it. Its dead letters go with its directory when the `dlq`
+store is `redb`, which keeps them in `dlq/<workflow>.redb` inside `data_dir`:
+replay them before you delete the directory. A `kafka` or `nats` store keeps
+them outside the node.
 
 Claims the removed node still held return to pending when their lease expires.
 To return them at once, pass the node's `instance` value from `cluster members`.
@@ -395,7 +469,8 @@ saci-service cluster rebalance --removed-instance 0193a7c2-5f1e-7b3a-9c4d-2e8f6a
 ```
 
 `cluster members` prints one line per node, with `partition=-/N` on a node that
-owns no partition:
+owns no partition. A line `  poisoned batches: 3, 7` follows the members when a
+registered batch was poisoned (see [A batch was poisoned](#a-batch-was-poisoned)):
 
 ```text
 node 1  listen=10.0.0.1:9000  leader=Some(1)  term=2  partition=0/3  instance=0193a7c2-5f1e-7b3a-9c4d-2e8f6a1b0c3d
@@ -420,48 +495,83 @@ until the node's coordinator is up. The three `POST` routes are mounted unless
 | `POST /api/cluster/leave` | `{"node_id": 4}` |
 | `POST /api/cluster/rebalance` | `{"removed_instances": ["<uuid>"]}`; the body is optional |
 
-A success is `200` with `status`, `message` and the updated `members`. A
-refusal carries one of these codes:
+A success is `200` with `status`, `message` and the updated `members`. The
+members answer also carries `poisoned_batches`, the registered batch ids that
+were poisoned. A refusal carries one of these codes:
 
 | Code | When |
 |---|---|
-| `400` | `addr` is blank, has leading or trailing whitespace, has no port, or is an unspecified IP such as `0.0.0.0`; an instance id is not a UUID; the change would remove the last voter |
-| `404` | `leave` names a node that is not a member |
+| `400` | the body is not valid JSON; `addr` is blank, has leading or trailing whitespace, has no port, is an unspecified IP such as `0.0.0.0`, or is an IPv6 host without brackets or with an unclosed one; an instance id is not a UUID; the change would remove the last voter |
+| `404` | `leave` names a node that was never a member |
 | `408` | the node did not answer within 35 seconds; the change may have been applied |
-| `409` | `join` names a node id that is already a member at another address, a node id that was removed from the cluster, or a voter with `"voter": false`; a rebalance was refused because an accumulator shard would reach the 1 MiB checkpoint cap |
-| `415`, `422` | the body is not the JSON documented above |
+| `409` | `join` names a node id that is already a member at another address, an address another member holds, a node id that was removed from the cluster, or a voter with `"voter": false`; a rebalance was refused because an accumulator shard would reach the 1 MiB checkpoint cap |
+| `415` | the request has no `content-type: application/json` |
+| `422` | the body is valid JSON without the fields documented above |
 | `500` | the rebalance failed |
-| `502` | Raft or the peer transport failed |
-| `503` | there is no leader, the coordinator is not up yet, or leadership moved while a follower forwarded the request; a rebalance found no leader |
-| `504` | the change did not commit within 25 seconds; it completes in the background |
+| `502` | Raft or the peer transport failed, including a leader that could not be reached for 25 seconds |
+| `503` | no leader answered within 25 seconds, or the coordinator is not up yet; a rebalance found no leader, or leadership moved while a follower forwarded it |
+| `504` | the change did not commit within 25 seconds; it stays queued on the leader and completes in the background, or another membership change is still committing and this one was not applied |
+
+A `join` or `leave` keeps trying for 25 seconds while the cluster elects a
+leader or the leader cannot be reached, and answers `503` or `502` only when
+that time runs out. The 504 bodies tell the two cases apart: `membership
+change still in progress after 25s; it completes in the background, check
+'cluster members'` for a queued change, `another membership change is still
+committing; retry once 'cluster members' shows it done` for one that was not
+applied.
 
 In cluster mode every HTTP request has a 35-second timeout.
 
 ### Upgrading a cluster
 
 A rolling upgrade from an earlier release is not supported. Stop every node,
-upgrade the binary on all of them, then start them. An older node cannot
-decode the `SaveAccumulator` entry, written on every accumulator save of a
-windowed registered-batch workflow, the `RebalancePartitions` and
-`MemberRemoved` entries, or a version 3 snapshot.
+[back up](#backing-up-a-node) every node's `data_dir`, upgrade the binary on
+all of them, then start them. An older node cannot decode the
+`SaveAccumulator` entry, written on every accumulator save of a windowed
+registered-batch workflow, the `RebalancePartitions` and `MemberRemoved`
+entries, or a version 3 snapshot. Once any node commits one of those, the
+stopped backup is the only way back to the older binary.
+
+## Clocks
+
+Run NTP or chrony on every node. A claim's lease expiry is stamped from the
+clock of the node that claims the range, and a sweep compares it with the
+clock of the node that sweeps. Clock skew between the two shortens or
+lengthens the lease one for one: with `lease_ttl_ms 30000`, a sweeping node
+25 seconds ahead reclaims a range after 5 seconds of real time, while the
+first node is still processing it. Keep the skew well under `lease_ttl_ms`
+minus the longest batch time. Window watermarks use event time, so skew does
+not move them.
 
 ## Security
 
 The peer port carries Raft, membership changes and exchange batches with no
-authentication and no encryption. Anything that can reach it can join the
-cluster, evict a node or inject rows. Keep it on an isolated network.
+authentication and no encryption. It answers Raft votes, log appends and
+snapshot installs from any sender, so a host that can reach it can replace
+the replicated state, as well as join the cluster, evict a node or inject
+rows. It has no TLS: the `tls` feature covers connectors only. It accepts at
+most 1024 connections, so a sender that floods it shuts out the real peers.
+
+Allow the peer port only from the other members' addresses, in both
+directions, with a host firewall or a security group, or carry it over
+WireGuard or IPsec.
 
 The HTTP port, `0.0.0.0:8080` by default, serves the three membership `POST`
-routes without authentication. Set `http { control #false }`, or bind `http`
-to a private address.
+routes without authentication. Bind `http` to a private address or put it
+behind an authenticating proxy. `http { control #false }` removes only the
+three `POST` routes: `GET /api/cluster/members` stays, and it returns every
+member's address and this node's `instance` id, which is what
+`cluster rebalance --removed-instance` takes.
 
 ## 6. Stop it
 
-Ctrl-C, or `SIGTERM` on Linux and macOS, stops a node cleanly: the node
-finishes or releases the row range it holds before exiting, and the last line
-it prints is `saci-service stopped cleanly`. If it was the leader, a remaining
-node calls an election once its own randomised timeout expires, which falls
-between one and two times `election_timeout_ms`.
+Ctrl-C, or `SIGTERM` on Linux and macOS, stops a node cleanly, and the last
+line it prints is `saci-service stopped cleanly`. A node running a registered
+batch finishes and acks it, for up to 10 seconds; a batch still running after
+that is left to its lease, and another node reclaims it once the lease
+expires. A cluster DAG workflow drains for up to 10 seconds. If the node was
+the leader, a remaining node calls an election once its own randomised timeout
+expires, which falls between one and two times `election_timeout_ms`.
 
 `SIGKILL` bypasses that. On the registered-batch path the claim's lease expires
 and another node reclaims the range, so processing pauses by up to one lease
@@ -484,27 +594,57 @@ removed node.
   presence refuses a start.
 
 Every node carries a full copy of the replicated state, so a three-node cluster
-keeps three copies. Recover a lost node by starting it with an empty data
-directory and `bootstrap #false`: the leader refills it. Never copy a data
-directory between nodes, because the `node-id` file in it belongs to the node
-that wrote it.
+keeps three copies. A node that lost its `data_dir` is replaced, not
+restarted: follow [One node crashed permanently](#one-node-crashed-permanently).
+Restarting the same id from an empty directory discards the vote it already
+cast, which Raft needs it to keep, so two candidates could win one term.
+Never copy a data directory between nodes, because the `node-id` file in it
+belongs to the node that wrote it.
 
 `raft-log.redb` grows until the node snapshots and purges the log behind the
 snapshot. `snapshot_log_interval` sets that cadence: a snapshot is taken once
 that many entries have been committed since the last one. There is no manual
 compaction command.
 
+## Backing up a node
+
+1. Stop the node. A copy of a running node's redb files can be torn.
+2. Copy every file in `data_dir` together: `raft-log.redb`,
+   `cluster-app.redb`, `bootstrap.lock` and `node-id`, and `dlq/` when it
+   exists.
+3. Start the node again.
+
+Never restore one file without the others. A log and a state machine from
+different moments refuse to start with `store consistency violation: … Do not
+mix log and state-machine redb files from different backups.`
+
+Never restore one member's backup into a live cluster: it rewinds the vote
+and the log that member already acknowledged. To recover a single member,
+replace it as in [One node crashed permanently](#one-node-crashed-permanently).
+A backup is for recovering the whole cluster: stop every node and restore
+every node from the same moment.
+
 ## Sizing
 
 - **Registered batches and checkpoints:** 1 MiB of Arrow IPC each, because they
   travel in the Raft log.
+- **Peer frames:** every message on the peer port is at most 16 MiB. Exchange
+  payloads are base64-encoded inside it, so one carries about 12 MiB of Arrow
+  IPC. Snapshots travel in 4 MiB chunks.
 - **Exchange chunks:** a batch for a peer leaves in chunks of up to 4 MiB. A
   single row over about 12 MiB cannot fit one peer frame and is refused.
-- **Exchange inboxes:** 256 MiB per receiving stage and component. A full inbox
-  refuses the envelope, and the sender retries it.
+- **Exchange inboxes:** one per workflow, receiving stage and component, up to
+  4096 per node, each holding up to 256 MiB. A full inbox refuses the envelope,
+  and the sender retries it. Sum the inboxes your workflows declare and
+  multiply by 256 MiB for the memory a node can hold in them.
+- **Connections:** the peer port accepts at most 1024 connections.
 - **Outbox:** a node stops reading its sources while anything is queued for a
-  peer, and stops running processors while more than 64 MiB is queued. Rows
-  headed to a sink keep moving.
+  peer. While more than 64 MiB is queued it also stops running the processors
+  whose output can reach a `partition_by` link or an `exchange` operator, and
+  the processors no link targets. Processors whose output stays on the node,
+  and rows headed to a sink, keep moving, and a drain ignores the limit.
+  Sending runs beside the passes, so a peer that stops answering holds back
+  only the rows queued for it.
 - **Shutdown:** a stopping node drains for up to 10 seconds, inside the
   30-second shutdown budget of the whole process.
 
@@ -514,42 +654,127 @@ compaction command.
 peers and not yet had acknowledged. It returns to zero after each burst; a
 value that stays above zero means a peer is unreachable or refusing the rows,
 and this node's sources stay paused until it accepts them.
+`saci_exchange_send_failures_total` counts every failed send of a queued
+chunk. `saci_raft_voters` is how many voters this node counts.
+`saci_workflow_batches_poisoned_total` counts the registered batches poisoned,
+under `workflow`.
 
 The `saci::cluster` log target prints at the default `log_level "error"` and
-is never sampled. Its lines:
+is never sampled. Its lines, and what to do about each:
 
 `exchange send failed; keeping the batch in the outbox` <small>warn</small>
-:   a peer did not accept a chunk; `peer` names it. The chunk is retried with
-    backoff, and the line repeats once the backoff reaches its 5-second cap
+:   a peer did not accept a chunk; `peer` names it and `error` says why. The
+    chunk is retried with backoff, and the line repeats at most once every 5
+    seconds per peer. `exchange ring mismatch` for a second or two after a
+    membership change is expected while the nodes agree on the new ring.
+    `exchange workflow '…' is not running on this node` and
+    `exchange link stage '…' is not declared in workflow '…'` mean the peer
+    runs a different config: give every voter the same workflows, node ids and
+    stage ids. `exchange inbox full`, and `exchange inbox limit 4096 reached`,
+    mean the peer is overloaded or declares too many stages. An
+    `exchange ingest IPC … decode failed` error means the two nodes run
+    incompatible binaries
 
 `exchange re-route failed; keeping the entry for its old target` <small>error</small>
 :   after a membership change, a queued chunk could not be partitioned again
-    for the new ring
+    for the new ring. This should not happen: report it with the `error` text
 
 `exchange partition error (dropping the batch)` <small>warn</small>
-:   a batch could not be partitioned, such as one holding a row over the peer
-    frame limit; `rows` is how many rows were dropped
+:   a batch could not be partitioned; `rows` is how many rows were dropped.
+    `error` names the row over the peer frame limit or the missing key column:
+    shrink that row, or correct the `partition_by` keys
+
+`partitioned link carries more than one component (dropping the batch)` <small>warn</small>
+:   a workflow built from code sent two components over one `partition_by`
+    link between processors; `components` names them. Split the link into one
+    per component
+
+`exchange stage dropped a peer batch whose schema differs from this node's` <small>error</small>
+:   a peer sent an `exchange` stage a batch with other columns or types;
+    `rows` is how many rows were dropped. Give every voter the same config and
+    the same processor build
 
 `auto-rebalance refused; not retrying until the voter count changes` <small>error</small>
-:   a re-shard would push an accumulator shard to the 1 MiB checkpoint cap
+:   a re-shard would push an accumulator shard to the 1 MiB checkpoint cap.
+    Reduce the keys a window holds, or change the voter count by a different
+    amount
 
 `auto-rebalance failed; retrying with backoff` <small>warn</small>
-:   the leader could not commit the rebalance, logged on the first failure only
+:   the leader could not commit the rebalance, logged on the first failure
+    only. Check that the cluster has a stable leader
 
 `batch poisoned after consecutive releases` <small>error</small>
-:   a registered batch was claimed and released 8 times in a row, because it
-    would not decode or its state could not be loaded or saved; it is no longer
-    claimed
+:   a registered batch was released 8 times in a row on this node; see
+    [A batch was poisoned](#a-batch-was-poisoned)
 
 `poison_batch failed; the batch stays claimable` <small>error</small>
-:   the poisoning itself did not commit, so the batch is claimed again
+:   the poisoning itself did not commit, so the batch is claimed again. Check
+    that the cluster has a leader
+
+`runner state exceeds the checkpoint cap; the batch is retried, not poisoned` <small>error</small>
+:   the registered-batch processor's state or window accumulator is over the
+    1 MiB checkpoint cap, logged once per batch. The batch is retried until
+    the state fits: reduce what the processor keeps between batches
+
+`registered-batch run failed` <small>error</small>
+:   the registered-batch runner returned an error, logged once per distinct
+    `error` text. A batch it held was released, and that release counts
+    toward poisoning
+
+`membership change failed after its caller timed out` <small>error</small>
+:   a `join` or `leave` (`op`) answered 504 and then failed in the background.
+    Run `cluster members` and send the change again
+
+`removal notice unanswered; the removed node finds out when it next asks a voter` <small>warn</small>
+:   the leader gave up notifying a removed node after two minutes. If the node
+    still runs, stop it
 
 `undelivered rows at shutdown; sources not finished` <small>error</small>
 :   the drain budget ran out; `outbox_rows`, `inbox_rows` and `in_memory_rows`
-    say where the rows were
+    say where the rows were. Expect the input to be read again on the next
+    start, and check the peer the outbox was waiting on
 
 `node N was removed from cluster membership; draining and stopping` <small>warn</small>
-:   this node left the cluster and is stopping
+:   this node left the cluster and is stopping. Disable its service unit, so
+    it is not restarted into the `removed.lock` refusal, and give the machine
+    a new `node.id` to bring it back
+
+### Alerts
+
+Each entry is a Prometheus expression and what it catches, for a cluster of
+`N` voters scraped under `job="saci"`.
+
+`count(up{job="saci"} == 1) < floor(N / 2) + 1`
+:   quorum is at risk: fewer than a majority of the nodes answer the scrape
+
+`count(count_values("leader", saci_raft_leader_id)) > 1` for 1 minute
+:   the nodes disagree on the leader. A leader that lost its majority keeps
+    naming itself, so this, not a `-1`, is what shows it
+
+`saci_raft_leader_id == -1` for 30 seconds
+:   a node sees no leader past several election timeouts
+
+`changes(saci_raft_term[10m]) > 3`
+:   elections keep happening
+
+`count(count_values("voters", saci_raft_voters)) > 1` for 1 minute
+:   the nodes disagree on the voter count; a membership change is stuck
+
+`max(saci_raft_commit_index) - saci_raft_commit_index > 10000`
+:   a node lags the others by more than one `snapshot_log_interval`
+
+`min_over_time(saci_exchange_outbox_entries[5m]) > 0`
+:   a peer has not accepted rows for five minutes, and this node's sources
+    are paused
+
+`rate(saci_exchange_send_failures_total[5m]) > 0` for 10 minutes
+:   sends to a peer keep failing
+
+`increase(saci_workflow_batches_poisoned_total[1h]) > 0`
+:   a registered batch was poisoned
+
+Alert on every `error` line of the `saci::cluster` target in your log
+pipeline as well.
 
 ## Runbooks
 
@@ -560,18 +785,62 @@ is never sampled. Its lines:
 2. On the replacement machine, write a config with a new `node.id`, because a
    removed id is never reused, `bootstrap #false`, an empty `data_dir`,
    `cluster.listen_addr` set to its routable `ip:port`, and a surviving node as
-   a seed `peer`.
+   a seed `peer`. Give it the removed node's source share explicitly, since
+   `${SACI_NODE_ID}` now names a different share.
 3. Start the replacement. It joins as a learner, the leader replicates the
    state into it, and it is promoted to voter.
 
+### A leave answered 502 or 504 and its leader then stopped
+
+A leader that stops in the middle of a membership change can leave the change
+half done, with the node still listed. Run `cluster members` against a
+surviving node. If the node is still listed, send the same `leave` again; it
+finishes the change. If it is gone, the change committed. Either way the
+removed node may have missed its removal notice; it finds out from the voters
+once it next asks them, as a restarted removed node does.
+
+### A removed learner
+
+A learner removed while it was down asks the voters every 10 seconds once it
+restarts, and stops as a removed voter does. One that cannot reach more than
+half of the voters keeps running idle: stop it, and delete its `data_dir`.
+
+### A batch was poisoned
+
+A registered batch is poisoned when one node releases it 8 times in a row
+instead of acking it. Every release counts: a payload that would not decode,
+an accumulator that would not load, a lease renewal that failed, a processor
+error, and a checkpoint or state save that failed after the run. The count is
+per node and lives in memory, so a restart resets it, and an ack clears it.
+State over the 1 MiB checkpoint cap, and a save refused because a rebalance
+re-sharded the state it built on, are retried without counting.
+
+A poisoned batch is never claimed again, and nothing un-poisons it. Its
+record stays in the replicated state. `cluster members` lists it under
+`poisoned batches`, `GET /api/cluster/members` under `poisoned_batches`, and
+`saci_workflow_batches_poisoned_total` counts it. To recover, find the cause
+in the `registered-batch run failed` and release lines logged before the
+poisoning, fix the producer or the processor, and register the input again as
+a new batch.
+
 ### Quorum is lost
 
-With a majority of the voters gone, nothing commits: `leave` answers `503`, and
-no claim, checkpoint or membership change goes through. There is no
-forced-membership command. Bring a failed node back with its data directory
-intact, so it rejoins as the member it was. If no majority can come back,
-bootstrap a new cluster from empty data directories and register the input
-again.
+With a majority of the voters gone, nothing commits: no claim, checkpoint, ack
+or membership change goes through. A leader that loses its majority keeps its
+office, because openraft does not step a leader down for it, and its
+`saci_raft_leader_id` keeps naming itself. Detect quorum loss from the scrape
+side instead, with the first two [alerts](#alerts).
+
+A `join` or `leave` sent while quorum is lost answers after 25 seconds. A
+`504` means the change is queued on the leader and may commit when the
+majority returns; a `503` (`the cluster has no leader`) or a `502` means it
+was not applied. Do not send membership changes while quorum is lost. After
+recovery, run `cluster members` to see which changes committed.
+
+There is no forced-membership command. Bring a failed node back with its data
+directory intact, so it rejoins as the member it was. If no majority can come
+back, bootstrap a new cluster from empty data directories and register the
+input again.
 
 ### The leader is degraded
 
@@ -584,9 +853,11 @@ the degraded node to trigger a clean election.
 
 The majority side keeps its leader, or elects one, and keeps claiming ranges.
 On the minority side every claim, checkpoint and ack fails after 30 seconds,
-in-flight leases expire, and `saci_raft_leader_id` reports `-1`. A node that
-restarts into a minority partition does start, settles as a follower, and then
-reports the same `-1`.
+in-flight leases expire, and a membership change answers as in
+[Quorum is lost](#quorum-is-lost). A minority node can keep reporting the old
+leader in `saci_raft_leader_id`, so compare the gauge across nodes rather than
+waiting for `-1`. A node that restarts into a minority partition does start
+and settles as a follower.
 
 When the partition heals, the minority-side nodes rejoin and resume claiming.
 Ranges whose leases expired return to pending on the next sweep. No manual
@@ -601,6 +872,21 @@ action is required.
    writing the state machine out more often.
 3. Registered batches and checkpoints travel in this log, so split a large
    input across several batches rather than registering one huge one.
+
+## Troubleshooting
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `saci_exchange_outbox_entries` stays above zero | a peer is down, refuses the rows, or runs a different config | Read the `error` of `exchange send failed` and act on it as listed under [What to watch](#what-to-watch). |
+| a node's sources stay paused | its outbox holds rows for a peer | The same as the row above. |
+| `exchange send failed` repeats for a second or two after a join or leave | the nodes are agreeing on the new ring (`exchange ring mismatch`) | Nothing; it stops once every node has the new membership. |
+| `dynamic node N failed to join through any seed within 30s` | no seed could add the node; the last error of each seed follows | Read each seed's error. A `was removed` error needs a new `node.id`; a transport error needs the seed address and the peer port reachable. |
+| `409` with `was removed` | the join names an id that left the cluster | Give the node a new `node.id` and an empty `data_dir`. |
+| `503` or `504` on `leave` or `join` | no leader within 25 seconds, or quorum is lost | Follow [Quorum is lost](#quorum-is-lost); check `cluster members` before sending the change again. |
+| `Raft did not settle within 30s` at startup | the node reached no majority | Check the peer addresses and the peer port between the nodes, and start the nodes within 30 seconds of each other. |
+| `store consistency violation` at startup | `raft-log.redb` and `cluster-app.redb` come from different moments | Restore both from one [backup](#backing-up-a-node), or replace the node. |
+| `ArrowRaftDriver::start failed: openraft config: …` at `serve` | `heartbeat_interval_ms` is not below `election_timeout_ms`; `validate` does not check it | Lower `heartbeat_interval_ms` below `election_timeout_ms`. |
+| rows arrive twice at a sink | at-least-once delivery | See [What a processor and sink can assume](#what-a-processor-and-sink-can-assume); make the sink idempotent or deduplicate on a key. |
 
 ## Every key
 
@@ -657,13 +943,19 @@ action is required.
 | ``workflow 'orders': a cluster DAG workflow needs at least one source; only a workflow of exactly one 'wasm' or 'plugin' node and nothing else runs the registered-batch path`` | Add a `source`, or reduce the workflow to one `wasm` or `plugin` node. |
 | `cluster mode runs at most one registered-batch workflow (found 2: a, b); the replicated batch queue has no workflow dimension` | Merge the processors into one workflow, or give the others a source. |
 | ``workflow 'settle': a registered-batch workflow declares no sink node, so there is nothing to dead-letter`` | Delete the `dlq` block. |
-| ``workflow 'settle': cluster mode cannot honour wasm node 'settle' window block; cluster-mode windowing lives in the processor's own pipeline (WindowedSystem + WindowAccumulator)`` | Delete the `window` block from the registered-batch node, or make the workflow a DAG with a source. |
-| ``source connector 'kafka' never reaches EOF; mode "cluster" runs every workflow continuously and cannot host it`` | Use a source that reaches EOF, or run that workflow in standalone mode. |
+| ``mode "cluster" does not take a `flow_control` block when every workflow is a registered-batch workflow: a registered-batch workflow declares no source node, so there is no admission to govern`` | Delete the block, or add a cluster DAG workflow, one with a `source`. |
+| ``mode "cluster" does not take a `heal` block when every workflow is a registered-batch workflow: a registered-batch workflow declares no source or sink node, so there is no connector to rebuild`` | Delete the block, or add a cluster DAG workflow, one with a `source`. |
+| ``workflow 'settle': a registered-batch workflow cannot honour wasm node 'settle' window block; add a source and links to run it as a cluster DAG, or window inside the processor's pipeline (WindowedSystem + WindowAccumulator)`` | Delete the `window` block from the registered-batch node, or make the workflow a DAG with a source. |
+| ``source connector 'kafka' never reaches EOF; mode "cluster" does not host a live source`` | Use a source that reaches EOF, or run that workflow in standalone mode. |
+| `workflow 'orders': link 'enrich' -> 'score': partition_by carries 2 components (Order, Customer); a partitioned link between processors must carry exactly one component` | Declare one shared component on the two processors, or route each component over its own processors. |
+| `cluster peer id=2 has invalid addr: "::1:9000": an IPv6 host must be bracketed, e.g. [::1]:9000` | Write the IPv6 address in brackets. |
+| `cluster peer id=2 has invalid addr: "[::1:9000" has an unclosed or invalid IPv6 bracket` | Close the bracket around a valid IPv6 address. |
 | `lease_ttl_ms (1000) must be >= 3 × election_timeout_ms (1000) = 3000` | Raise `lease_ttl_ms`, or lower `election_timeout_ms`. |
 | `snapshot_log_interval must be at least 1; a zero interval snapshots on every committed entry` | Set an interval of 1 or more; the default is 10000. |
 | `data_dir "/var/lib/saci/data" contains 'raft-log.redb' but no 'bootstrap.lock'. This indicates an unclean shutdown before bootstrap completed. Restore from backup or delete the data directory to reinitialise.` | Restore the directory from a backup, or empty it and bootstrap again. |
 | `data_dir "/var/lib/saci/data" belongs to a node that was removed from the cluster; node ids are never reused: delete the data directory and start the node with a new node.id` | Empty the directory and give the node a new `node.id`, then start it to join again. |
 | `node-id file contains 2 but config has node.id=1. Data directory belongs to a different node. Use the correct data_dir or update node.id.` | Point `data_dir` at this node's own directory, or correct `node.id`. |
+| `store consistency violation: log store purged up to index 120 but state machine last_applied is index 80 — state machine is behind. Do not mix log and state-machine redb files from different backups.` | Restore both redb files from one backup, or replace the node. |
 | `node.data_dir must not be empty` | Set `data_dir`; a cluster node writes there. |
 
 A `mode "cluster"` config in a binary built without the cluster feature fails at

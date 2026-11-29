@@ -873,6 +873,10 @@ pub struct ClusterMembersResponse {
     pub voters: Vec<ClusterMemberWire>,
     /// Non-voting learner members.
     pub learners: Vec<ClusterMemberWire>,
+    /// Registered batches no node claims again, read from the responding
+    /// node's replica, in ascending order.
+    #[serde(default)]
+    pub poisoned_batches: Vec<u64>,
 }
 
 /// Body for `POST /api/cluster/join`.

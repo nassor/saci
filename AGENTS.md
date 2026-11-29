@@ -215,8 +215,10 @@ outside the group on purpose: they start no container of their own, so they run 
 against the ones `cargo xtask matrix` started.
 
 `distributed_cluster_dag` has a group of its own, `cluster-loopback`, also `max-threads = 1` and
-applied in both profiles. It needs no Docker, but two of its multi-node clusters at once contend
-for enough CPU to miss election and delivery deadlines.
+applied in both profiles, and both overrides set `threads-required = 4`, the worker count of its
+multi-thread tests. It needs no Docker, but two of its multi-node clusters at once contend for
+enough CPU to miss election and delivery deadlines, and each node's exchange shares its Raft
+listener, so a starved node misses both.
 
 ## Workspace layout
 

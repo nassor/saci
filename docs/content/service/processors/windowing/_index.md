@@ -192,8 +192,10 @@ Metadata columns come first in the output schema (optional `window_id_field`, th
 | `allowed_lateness_ms` | integer | `0` | how far behind the watermark a row may sit and still be counted |
 
 A geometry key that does not belong to the declared `kind` is a parse error, and so is an
-unknown `kind`. Cluster mode takes no `window` block, because a clustered processor keeps its
-windows in its own state.
+unknown `kind`. A registered-batch workflow in cluster mode takes no `window` block, because
+its processor keeps its windows in its own state. A cluster DAG workflow does take one, and
+each node keeps that window state in its own memory; see
+[Running a cluster](@/service/operate/cluster.md#windows-and-state-across-a-membership-change).
 
 ## When the sinks go quiet
 

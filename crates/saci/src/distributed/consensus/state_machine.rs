@@ -60,7 +60,7 @@ pub use queries::{
     count_completed_claims, find_data_checkpoint_schema_id, find_first_pending_batch,
     find_first_pending_claim, read_checkpoint, read_claim, read_master_batch,
 };
-pub use queries::{read_rebalanced_width, read_removed_members};
+pub use queries::{read_poisoned_batches, read_rebalanced_width, read_removed_members};
 pub use records::{BatchStatus, CheckpointRecord, ClaimRecord, InstanceRecord, MasterBatchRecord};
 pub use snapshot_io::{DumpedState, dump_state, restore_state};
 

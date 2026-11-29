@@ -18,18 +18,19 @@
 //!
 //! ## Chained keying
 //!
-//! Both functions take a bare `claim_id`, not a [`BatchClaim`](super::BatchClaim): the runner
-//! chains the accumulator the same way it chains the runtime state blob
-//! (`processor_state_store`), loading under the id of the claim that last
-//! wrote a checkpoint and saving under the id it currently holds. A fresh
-//! claim's own id never has a checkpoint yet, because the state is saved
-//! before the claim is acked.
+//! Both functions take a bare `claim_id`, not a [`BatchClaim`](super::BatchClaim).
+//! A save is written under the id of the claim the runner holds and names the
+//! checkpoint it supersedes, so one checkpoint is the head of each chain. The
+//! runner keeps the accumulator it last saved in memory and continues from that
+//! rather than reading the store, because a save a follower forwards returns before
+//! the follower's own replica applies it. A fresh claim's own id never has a
+//! checkpoint yet, because the state is saved before the claim is acked.
 //!
 //! ## Rebalanced shards
 //!
 //! A partition rebalance merges every accumulator checkpoint and writes one
 //! shard per partition ordinal under [`partition_accumulator_claim_id`]. A
-//! runner whose chain has no checkpoint loads its ordinal's shard with
+//! runner with no chain loads its ordinal's shard with
 //! [`load_accumulator_shard`] and names it as consumed on the next save.
 
 #[cfg(feature = "windows")]
@@ -52,10 +53,9 @@ use uuid::Uuid;
 
 /// Load the window accumulator state persisted under `claim_id` from `store`.
 ///
-/// The caller passes the id of the claim that last wrote an accumulator
-/// checkpoint (the chain pointer), mirroring `processor_state_store`; a fresh
-/// claim's own id would never have a checkpoint, because the state is saved
-/// before the claim is acked.
+/// The caller passes the id of the claim that wrote the checkpoint; a fresh
+/// claim's own id would never have one, because the state is saved before the
+/// claim is acked.
 ///
 /// Returns the raw `RecordBatch` (after schema migration) so the caller can
 /// append it into a pipeline registered with [`WindowAccumulator`].

@@ -457,10 +457,10 @@ workflow "w" {
         let cfg = parse(raw).expect("parse");
         let err = cfg
             .validate()
-            .expect_err("cluster mode cannot honour a window block");
+            .expect_err("a registered-batch workflow cannot honour a window block");
         assert!(
             err.to_string()
-                .contains("cluster mode cannot honour wasm node 'p' window block"),
+                .contains("a registered-batch workflow cannot honour wasm node 'p' window block"),
             "got: {err}"
         );
     }

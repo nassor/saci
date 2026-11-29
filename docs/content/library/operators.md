@@ -305,6 +305,8 @@ let slices = saci::partition_batch(
 )?;
 ```
 
+Give each `ExchangeSystem` in a pipeline its own `with_stage_id`, the same on every node. Two systems left at the default `"exchange"` share one inbox and drain each other's rows. A batch from a peer is aligned to the local schema by column name; one whose columns or types differ is dropped on its own, logged on `saci::cluster` as `exchange stage dropped a peer batch whose schema differs from this node's` and counted in `saci_workflow_pass_errors_total`, and the stage returns every row that aligned.
+
 ## Resizing batches with `set_batch`
 
 Operators that change a component's row count (`FilterSystem`, `GroupBySystem`, `UnnestSystem`, `JoinSystem`, `DeduplicateSystem`, `TopNSystem`) write their output using `Dataset::set_batch` / `Dataset::set_batch_named`, which updates `Dataset::rows()` and keeps the alive bitmap consistent across IPC round trips.

@@ -14,8 +14,9 @@ use super::keys::{
     batch_range_end, batch_range_start, checkpoint_key, dec, decode_claims_by_batch_value,
 };
 use super::records::{
-    CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord, KEY_SM_REBALANCED_WIDTH,
-    KEY_SM_REMOVED_MEMBERS, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES, SM_META_TABLE,
+    BatchStatus, CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord,
+    KEY_SM_POISONED_BATCHES, KEY_SM_REBALANCED_WIDTH, KEY_SM_REMOVED_MEMBERS, MASTER_BATCHES,
+    MasterBatchRecord, PENDING_BATCHES, SM_META_TABLE,
 };
 
 /// Read a [`MasterBatchRecord`] by `batch_id`. Returns `Ok(None)` if absent.
@@ -109,6 +110,12 @@ pub fn read_removed_members(db: &Database) -> SaciResult<std::collections::BTree
         .collect())
 }
 
+/// The batch ids `PoisonBatch` disqualified, in ascending order. A batch
+/// poisoned before the state machine kept this list is not in it.
+pub fn read_poisoned_batches(db: &Database) -> SaciResult<Vec<u64>> {
+    Ok(read_meta::<Vec<u64>>(db, KEY_SM_POISONED_BATCHES)?.unwrap_or_default())
+}
+
 /// The partition width of the last applied `RebalancePartitions`, or
 /// `Ok(None)` when no rebalance was applied.
 pub fn read_rebalanced_width(db: &Database) -> SaciResult<Option<u32>> {
@@ -151,8 +158,8 @@ pub fn find_data_checkpoint_schema_id(db: &Database) -> SaciResult<Option<u32>> 
 
 /// Find the first pending (unclaimed) row range for `batch_id`.
 ///
-/// Returns `Ok(None)` when no pending range exists: the batch is missing, empty, or
-/// every row is already covered by a Claimed or Completed claim. Completed claims are
+/// Returns `Ok(None)` when no pending range exists: the batch is missing, poisoned,
+/// empty, or every row is already covered by a Claimed or Completed claim. Completed claims are
 /// occupied and never re-issuable, so they share the exclusion set with Claimed.
 ///
 /// Uses the `arrow_claims_by_batch` secondary index for an O(k) scan where k
@@ -160,6 +167,7 @@ pub fn find_data_checkpoint_schema_id(db: &Database) -> SaciResult<Option<u32>> 
 pub fn find_first_pending_claim(db: &Database, batch_id: u64) -> SaciResult<Option<(u32, u32)>> {
     let batch = match read_master_batch(db, batch_id)? {
         None => return Ok(None),
+        Some(b) if b.status == BatchStatus::Poisoned => return Ok(None),
         Some(b) => b,
     };
 

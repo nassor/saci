@@ -1,6 +1,6 @@
 +++
 title = "Logs, metrics and traces"
-description = "Pick the log format and level, probe the four endpoints, scrape the thirty-three series, export spans, and stop the process cleanly."
+description = "Pick the log format and level, probe the four endpoints, scrape the thirty-six series, export spans, and stop the process cleanly."
 template = "page.html"
 weight = 1
 aliases = ["/service/observability/"]
@@ -384,7 +384,7 @@ Each entry names the series, then its type and its labels, then what moves it.
 :   one workflow pass, which under an admission credit is one credit-sized admission per source rather than one drain to EOF
 
 `saci_workflow_pass_errors_total` <small>counter, labels `workflow`</small>
-:   a processor run that failed, plus a lease renewal or a post-run persist failure in cluster mode. Source and sink failures stay on `/status`, so a processor alert is not diluted by them
+:   a processor run that failed, plus in cluster mode a lease renewal or a post-run persist failure, a batch dropped because it could not be partitioned, and a peer batch an `exchange` stage dropped for its schema. Source and sink failures stay on `/status`, so a processor alert is not diluted by them
 
 `saci_stage_duration_seconds` <small>histogram, no labels</small>
 :   the lifetime of one stage inside a native pipeline
@@ -393,7 +393,7 @@ Each entry names the series, then its type and its labels, then what moves it.
 :   one non-empty source drain, or one claimed partition in a cluster
 
 `saci_sink_batches_total` <small>counter, labels `sink`</small>
-:   one batch written to a sink. A cluster has no sinks, so it stays at zero there
+:   one batch written to a sink. A registered-batch workflow has no sinks, so it stays at zero for one
 
 `saci_sink_rows_total` <small>counter, labels `sink`</small>
 :   the rows in each written batch, which is the comparable measure of what a sink is moving
@@ -424,6 +424,15 @@ Each entry names the series, then its type and its labels, then what moves it.
 
 `saci_exchange_outbox_entries` <small>gauge, no labels</small>
 :   the same: exchange chunks queued for a peer and not yet acknowledged. A value that stays above zero means a peer is unreachable or refusing rows
+
+`saci_raft_voters` <small>gauge, no labels</small>
+:   the same: how many voters this node's membership view counts
+
+`saci_exchange_send_failures_total` <small>counter, no labels</small>
+:   one send of a queued exchange chunk to a peer that failed. The chunk stays queued and is retried
+
+`saci_workflow_batches_poisoned_total` <small>counter, labels `workflow`</small>
+:   one registered batch the cluster runner poisoned after too many releases in a row; see [Running a cluster](@/service/operate/cluster.md#a-batch-was-poisoned)
 
 `saci_processor_batch_duration_seconds` <small>histogram, labels `processor`</small>
 :   one processor call. This is the dashboard's per-node latency
@@ -479,7 +488,7 @@ Each entry names the series, then its type and its labels, then what moves it.
 `saci_dlq_letters_pending` <small>gauge, labels `workflow` only</small>
 :   after every record and every replay: the letters that workflow is holding
 
-The dashboard reads these same thirty-three series and introduces none of its
+The dashboard reads these same thirty-six series and introduces none of its
 own, so a dashboard number and a `/metrics` number are always the same value.
 
 ## What is not there

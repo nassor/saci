@@ -67,6 +67,11 @@ pub(crate) mod raft_impl {
         /// timeouts, so a slow change answers instead of dropping the
         /// connection.
         pub membership_change_timeout: Duration,
+        /// How long the leader keeps telling a removed node of its removal
+        /// before it gives up. A node it never reached learns of its removal
+        /// from the eviction probe of the membership watcher. Defaults to
+        /// 120 s.
+        pub removal_notice_window: Duration,
     }
 
     impl Default for ArrowRaftDriverConfig {
@@ -80,6 +85,7 @@ pub(crate) mod raft_impl {
                 election_timeout_max_ms: 300,
                 snapshot_log_interval: 10_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+                removal_notice_window: NOTICE_RETRY_WINDOW,
             }
         }
     }
@@ -152,6 +158,8 @@ pub(crate) mod raft_impl {
         evicted: Arc<AtomicBool>,
         /// [`ArrowRaftDriverConfig::membership_change_timeout`].
         membership_change_timeout: Duration,
+        /// [`ArrowRaftDriverConfig::removal_notice_window`].
+        removal_notice_window: Duration,
     }
 
     impl ArrowRaftDriverHandle {
@@ -276,16 +284,43 @@ pub(crate) mod raft_impl {
         }
 
         /// Synchronize [`ExchangeRouter`] members and `shared_peers` from the
-        /// live Raft membership configuration.
+        /// live Raft membership configuration. Does nothing once `evicted` is
+        /// set: the ring of an evicted node is the survivors' pinned ring.
         pub fn sync_exchange_members(&self) {
+            if self.evicted.load(Ordering::SeqCst) {
+                return;
+            }
             let wire = self.membership();
-            sync_membership_caches(&wire, Some(&self.shared_peers), Some(&self.exchange_router));
+            sync_membership_caches(
+                &wire,
+                Some(&self.shared_peers),
+                Some(&self.exchange_router),
+                false,
+            );
         }
 
         /// Synchronize [`ExchangeRouter`] members and `shared_peers` from an
         /// explicit [`ClusterMembershipWire`] snapshot returned by a remote join/leave RPC.
         pub fn apply_membership_wire(&self, wire: &ClusterMembershipWire) {
-            sync_membership_caches(wire, Some(&self.shared_peers), Some(&self.exchange_router));
+            sync_membership_caches(
+                wire,
+                Some(&self.shared_peers),
+                Some(&self.exchange_router),
+                false,
+            );
+        }
+
+        /// Install `wire` as the membership of an evicted node: the exchange
+        /// ring is pinned to its voters, so this node's own lagging Raft view
+        /// can no longer change it. Called again with a newer survivors' view
+        /// to replace the pinned ring.
+        pub(crate) fn pin_exchange_members(&self, wire: &ClusterMembershipWire) {
+            sync_membership_caches(
+                wire,
+                Some(&self.shared_peers),
+                Some(&self.exchange_router),
+                true,
+            );
         }
 
         /// This node's [`KeyPartition`] among the sorted voter ids of the live
@@ -309,11 +344,16 @@ pub(crate) mod raft_impl {
                 exchange_router: Some(Arc::clone(&self.exchange_router)),
                 app_db: Arc::clone(&self.app_db),
                 change_timeout: self.membership_change_timeout,
+                removal_notice_window: self.removal_notice_window,
             }
         }
 
         /// Add (or upgrade) a peer in Raft cluster membership, forwarding the
         /// request to the leader if this node is a follower.
+        ///
+        /// While the cluster has no leader, or the leader cannot be reached,
+        /// the request is tried again until
+        /// [`ArrowRaftDriverConfig::membership_change_timeout`] has passed.
         ///
         /// # Errors
         ///
@@ -325,24 +365,12 @@ pub(crate) mod raft_impl {
             addr: impl Into<String>,
             voter: bool,
         ) -> Result<ClusterMembershipWire, MembershipError> {
-            let addr = addr.into();
-            match apply_local_join(&self.membership_ctx(), node_id, addr.clone(), voter).await {
-                Err(MembershipError::NotLeader { leader_addr }) => {
-                    let leader_addr = leader_addr
-                        .or_else(|| self.resolve_leader_addr())
-                        .ok_or(MembershipError::NoLeader)?;
-                    let wire = after_forward(
-                        request_cluster_join(&leader_addr, node_id, addr, voter, true).await,
-                    )?;
-                    self.apply_membership_wire(&wire);
-                    Ok(wire)
-                }
-                other => other,
-            }
+            join_through_leader(&self.membership_ctx(), node_id, addr.into(), voter, false).await
         }
 
         /// Remove a peer from Raft cluster membership, forwarding the request
-        /// to the leader if this node is a follower.
+        /// to the leader if this node is a follower, with the same retries as
+        /// [`Self::join_member`].
         ///
         /// # Errors
         ///
@@ -352,38 +380,7 @@ pub(crate) mod raft_impl {
             &self,
             node_id: u64,
         ) -> Result<ClusterMembershipWire, MembershipError> {
-            match apply_local_leave(&self.membership_ctx(), node_id).await {
-                Err(MembershipError::NotLeader { leader_addr }) => {
-                    let leader_addr = leader_addr
-                        .or_else(|| self.resolve_leader_addr())
-                        .ok_or(MembershipError::NoLeader)?;
-                    let wire =
-                        after_forward(request_cluster_leave(&leader_addr, node_id, true).await)?;
-                    self.apply_membership_wire(&wire);
-                    Ok(wire)
-                }
-                other => other,
-            }
-        }
-
-        fn resolve_leader_addr(&self) -> Option<String> {
-            let wire = self.membership();
-            let leader_id = wire.leader_id?;
-            if let Some(addr) = self
-                .shared_peers
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&leader_id)
-                .cloned()
-            {
-                return Some(addr);
-            }
-            wire.voters
-                .iter()
-                .chain(wire.learners.iter())
-                .find(|(id, _)| *id == leader_id)
-                .map(|(_, addr)| addr.clone())
-                .filter(|a| !a.is_empty())
+            leave_through_leader(&self.membership_ctx(), node_id, false).await
         }
 
         /// Bootstrap the Raft cluster with the given initial membership.
@@ -447,7 +444,8 @@ pub(crate) mod raft_impl {
                     .map_err(|e| SaciError::configuration(format!("openraft config: {e}")))?,
             );
 
-            let mut log_store = ArrowRedbLogStore::open(&log_db_path)?;
+            let (mut log_store, log_closed) =
+                ArrowRedbLogStore::open_signalling_close(&log_db_path)?;
             let app_db = Arc::new(std::sync::Mutex::new(
                 redb::Database::create(&app_db_path)
                     .map_err(|e| SaciError::store(format!("open app_db: {e}")))?,
@@ -532,12 +530,20 @@ pub(crate) mod raft_impl {
                 exchange_router,
                 evicted: Arc::new(AtomicBool::new(false)),
                 membership_change_timeout: config.membership_change_timeout,
+                removal_notice_window: config.removal_notice_window,
             };
 
             let raft_clone = raft.clone();
             let peers_for_loop = Arc::clone(&shared_peers);
             let join = tokio::spawn(async move {
-                run_loop(raft_clone, peers_for_loop, proposal_rx, shutdown_rx).await
+                run_loop(
+                    raft_clone,
+                    peers_for_loop,
+                    proposal_rx,
+                    shutdown_rx,
+                    log_closed,
+                )
+                .await
             });
 
             Ok((handle, join))
@@ -580,11 +586,14 @@ pub(crate) mod raft_impl {
     ///
     /// An address no member uses any more also loses its pooled forwarding
     /// and exchange connections, so a stale stream to a departed node is
-    /// not reused when another node later takes its address.
+    /// not reused when another node later takes its address. With `pin` the
+    /// ring is pinned to `wire`'s voters ([`ExchangeRouter::pin_members`]),
+    /// which an evicted node needs; without it a pinned ring stays as it is.
     pub(crate) fn sync_membership_caches(
         wire: &ClusterMembershipWire,
         shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
         exchange_router: Option<&Arc<ExchangeRouter>>,
+        pin: bool,
     ) {
         let active_ids: std::collections::HashSet<u64> = wire
             .voters
@@ -641,7 +650,11 @@ pub(crate) mod raft_impl {
                 }
             }
             if !btree.is_empty() {
-                router.set_members(btree);
+                if pin {
+                    router.pin_members(btree);
+                } else {
+                    router.set_members(btree);
+                }
             }
         }
     }
@@ -653,8 +666,8 @@ pub(crate) mod raft_impl {
     const NOTICE_RETRY_START: Duration = Duration::from_millis(250);
     /// Longest pause between those attempts.
     const NOTICE_RETRY_CAP: Duration = Duration::from_secs(5);
-    /// How long the leader keeps trying to reach a removed node. A node down
-    /// for longer learns of its removal from the eviction probe of the
+    /// Default of [`ArrowRaftDriverConfig::removal_notice_window`]. A node
+    /// down for longer learns of its removal from the eviction probe of the
     /// membership watcher once it restarts.
     const NOTICE_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
@@ -669,6 +682,8 @@ pub(crate) mod raft_impl {
         pub app_db: Arc<std::sync::Mutex<redb::Database>>,
         /// How long the caller waits for the change to commit.
         pub change_timeout: Duration,
+        /// [`ArrowRaftDriverConfig::removal_notice_window`].
+        pub removal_notice_window: Duration,
     }
 
     /// Why a membership change was refused or did not complete.
@@ -789,17 +804,23 @@ pub(crate) mod raft_impl {
             .filter(|addr| !addr.is_empty())
     }
 
+    type MembershipWriteError = openraft::error::RaftError<
+        SaciTypeConfig,
+        openraft::error::ClientWriteError<SaciTypeConfig>,
+    >;
+
     /// Map a `client_write`-family error from `op` to a [`MembershipError`].
+    ///
+    /// Another membership change still committing when the caller's deadline
+    /// came is a [`MembershipError::Timeout`]: the change was not applied,
+    /// and a retry succeeds once the other one is done.
     fn membership_write_error(
         raft: &ArrowSaciRaft,
         shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
         op: &str,
-        e: openraft::error::RaftError<
-            SaciTypeConfig,
-            openraft::error::ClientWriteError<SaciTypeConfig>,
-        >,
+        e: MembershipWriteError,
     ) -> MembershipError {
-        use openraft::error::{ClientWriteError, RaftError};
+        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
         match e {
             RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => match fwd.leader_id {
                 Some(id) => MembershipError::NotLeader {
@@ -807,35 +828,63 @@ pub(crate) mod raft_impl {
                 },
                 None => MembershipError::NoLeader,
             },
+            RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::InProgress(_)
+                | ChangeMembershipError::UncommittedLeaderLog(_),
+            )) => MembershipError::Timeout(format!(
+                "{op}: another membership change is still committing; retry once \
+                 'cluster members' shows it done"
+            )),
             e => MembershipError::Raft(format!("{op}: {e}")),
         }
     }
 
-    type MembershipWriteError = openraft::error::RaftError<
-        SaciTypeConfig,
-        openraft::error::ClientWriteError<SaciTypeConfig>,
-    >;
+    /// Whether `fwd` is a leader refusing a write because its quorum lease
+    /// lapsed. It names no other leader and accepts writes again once a
+    /// quorum acknowledges it, or a new leader is elected.
+    fn lease_lapsed(fwd: &openraft::error::ForwardToLeader<SaciTypeConfig>) -> bool {
+        fwd.leader_id.is_none() && fwd.reason == openraft::error::ForwardReason::LeaseExpired
+    }
 
-    /// Run `op` until openraft stops refusing it for a reason that clears by
-    /// itself: the leader has not yet committed the blank entry of its term,
-    /// which it does within a heartbeat or two of its election, or another
+    /// Whether openraft refused a membership write for a reason that clears
+    /// by itself: the leader has not yet committed the blank entry of its
+    /// term, which it does within a heartbeat or two of its election, another
     /// membership change is still committing, as when two joins arrive
-    /// together. Runs until openraft accepts or refuses the change for any
-    /// other reason; the caller stops waiting after
-    /// [`MembershipCtx::change_timeout`], and the change goes on without it.
+    /// together, or the leader's quorum lease lapsed.
+    fn clears_by_itself(e: &MembershipWriteError) -> bool {
+        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+        match e {
+            RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::UncommittedLeaderLog(_)
+                | ChangeMembershipError::InProgress(_),
+            )) => true,
+            RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => lease_lapsed(fwd),
+            _ => false,
+        }
+    }
+
+    /// Pause between writes refused for a reason that clears by itself.
+    const WRITE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+    /// Run `op` until openraft accepts it or refuses it for a reason that
+    /// does not [clear by itself](clears_by_itself). A refusal that would
+    /// still stand at `give_up_at` is returned, so no attempt starts after
+    /// the caller's deadline.
     async fn retry_until_leader_commits<T, Fut>(
+        give_up_at: tokio::time::Instant,
         mut op: impl FnMut() -> Fut,
     ) -> Result<T, MembershipWriteError>
     where
         Fut: Future<Output = Result<T, MembershipWriteError>>,
     {
-        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
         loop {
             match op().await {
-                Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                    ChangeMembershipError::UncommittedLeaderLog(_)
-                    | ChangeMembershipError::InProgress(_),
-                ))) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(e) if clears_by_itself(&e) => {
+                    if tokio::time::Instant::now() + WRITE_RETRY_INTERVAL >= give_up_at {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(WRITE_RETRY_INTERVAL).await;
+                }
                 result => return result,
             }
         }
@@ -853,38 +902,207 @@ pub(crate) mod raft_impl {
         }
     }
 
-    /// Wait up to `timeout` for the detached membership change `change`.
+    /// The answer to a caller whose membership change is still running at
+    /// its deadline, `change_timeout` after it asked.
+    fn still_in_progress(change_timeout: Duration) -> MembershipError {
+        MembershipError::Timeout(format!(
+            "membership change still in progress after {change_timeout:?}; it completes in the \
+             background, check 'cluster members'"
+        ))
+    }
+
+    /// Wait until `give_up_at` for the detached `op` (`"join"` or `"leave"`)
+    /// of `node_id`. A change still running then answers
+    /// [`MembershipError::Timeout`] naming `change_timeout`, and goes on in
+    /// the background; if it then fails, the failure is logged on
+    /// [`CLUSTER_LOG_TARGET`](crate::distributed::CLUSTER_LOG_TARGET), since
+    /// no caller is left to see it.
     async fn await_membership_change(
-        timeout: Duration,
-        change: tokio::task::JoinHandle<Result<ClusterMembershipWire, MembershipError>>,
+        change_timeout: Duration,
+        give_up_at: tokio::time::Instant,
+        node_id: u64,
+        op: &'static str,
+        mut change: tokio::task::JoinHandle<Result<ClusterMembershipWire, MembershipError>>,
     ) -> Result<ClusterMembershipWire, MembershipError> {
-        match tokio::time::timeout(timeout, change).await {
+        match tokio::time::timeout_at(give_up_at, &mut change).await {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => Err(MembershipError::Raft(format!(
                 "membership task failed: {e}"
             ))),
-            Err(_) => Err(MembershipError::Timeout(format!(
-                "membership change still in progress after {timeout:?}; it completes in the \
-                 background, check 'cluster members'"
-            ))),
+            Err(_) => {
+                tokio::spawn(async move {
+                    let failure = match change.await {
+                        Ok(Ok(_)) => return,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(e) => format!("membership task failed: {e}"),
+                    };
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        node = node_id,
+                        op,
+                        error = %failure,
+                        "membership change failed after its caller timed out"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    eprintln!(
+                        "[saci cluster] {op} of node {node_id}: membership change failed after \
+                         its caller timed out: {failure}"
+                    );
+                });
+                Err(still_in_progress(change_timeout))
+            }
         }
+    }
+
+    /// The ids a leave removed, which a join never reuses.
+    fn removed_members(
+        ctx: &MembershipCtx,
+    ) -> Result<std::collections::BTreeSet<u64>, MembershipError> {
+        let db = ctx
+            .app_db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::distributed::consensus::state_machine::read_removed_members(&db)
+            .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))
+    }
+
+    /// Pause between attempts of a membership change that found no leader or
+    /// could not reach it.
+    const LEADER_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+    /// Run `attempt` against one deadline, `budget` from now, which every
+    /// attempt receives. An attempt answering [`MembershipError::NoLeader`]
+    /// or [`MembershipError::Transport`] runs again after
+    /// [`LEADER_RETRY_INTERVAL`], as long as that pause ends before the
+    /// deadline; any other answer is returned.
+    pub(crate) async fn change_with_leader_retry<F, Fut>(
+        budget: Duration,
+        mut attempt: F,
+    ) -> Result<ClusterMembershipWire, MembershipError>
+    where
+        F: FnMut(tokio::time::Instant) -> Fut,
+        Fut: Future<Output = Result<ClusterMembershipWire, MembershipError>>,
+    {
+        let give_up_at = tokio::time::Instant::now() + budget;
+        loop {
+            match attempt(give_up_at).await {
+                Err(MembershipError::NoLeader | MembershipError::Transport(_))
+                    if tokio::time::Instant::now() + LEADER_RETRY_INTERVAL < give_up_at =>
+                {
+                    tokio::time::sleep(LEADER_RETRY_INTERVAL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Await `request`, a change forwarded to the leader, until `give_up_at`,
+    /// and point the local caches at the membership it answers.
+    async fn forward_change(
+        ctx: &MembershipCtx,
+        give_up_at: tokio::time::Instant,
+        request: impl Future<Output = Result<ClusterMembershipWire, MembershipError>>,
+    ) -> Result<ClusterMembershipWire, MembershipError> {
+        let wire = match tokio::time::timeout_at(give_up_at, request).await {
+            Ok(result) => after_forward(result)?,
+            Err(_) => return Err(still_in_progress(ctx.change_timeout)),
+        };
+        sync_membership_caches(
+            &wire,
+            ctx.shared_peers.as_ref(),
+            ctx.exchange_router.as_ref(),
+            false,
+        );
+        Ok(wire)
+    }
+
+    /// Add `node_id` as a learner and, when `voter`, promote it: on this node
+    /// if it leads, else forwarded to the leader.
+    ///
+    /// A request another node `forwarded` here gets one attempt and is not
+    /// passed on. Any other request runs through
+    /// [`change_with_leader_retry`] with [`MembershipCtx::change_timeout`],
+    /// so a cluster electing a leader, or a leader that cannot be reached for
+    /// a moment, is waited out inside that one deadline.
+    pub(crate) async fn join_through_leader(
+        ctx: &MembershipCtx,
+        node_id: u64,
+        addr: String,
+        voter: bool,
+        forwarded: bool,
+    ) -> Result<ClusterMembershipWire, MembershipError> {
+        if forwarded {
+            let give_up_at = tokio::time::Instant::now() + ctx.change_timeout;
+            return apply_local_join(ctx, node_id, addr, voter, give_up_at).await;
+        }
+        change_with_leader_retry(ctx.change_timeout, |give_up_at| {
+            let addr = addr.clone();
+            async move {
+                match apply_local_join(ctx, node_id, addr.clone(), voter, give_up_at).await {
+                    Err(MembershipError::NotLeader {
+                        leader_addr: Some(leader),
+                    }) => {
+                        let request = request_cluster_join(&leader, node_id, addr, voter, true);
+                        forward_change(ctx, give_up_at, request).await
+                    }
+                    Err(MembershipError::NotLeader { leader_addr: None }) => {
+                        Err(MembershipError::NoLeader)
+                    }
+                    other => other,
+                }
+            }
+        })
+        .await
+    }
+
+    /// Remove `node_id` from membership: on this node if it leads, else
+    /// forwarded to the leader, with the retries of [`join_through_leader`].
+    pub(crate) async fn leave_through_leader(
+        ctx: &MembershipCtx,
+        node_id: u64,
+        forwarded: bool,
+    ) -> Result<ClusterMembershipWire, MembershipError> {
+        if forwarded {
+            let give_up_at = tokio::time::Instant::now() + ctx.change_timeout;
+            return apply_local_leave(ctx, node_id, give_up_at).await;
+        }
+        change_with_leader_retry(ctx.change_timeout, |give_up_at| async move {
+            match apply_local_leave(ctx, node_id, give_up_at).await {
+                Err(MembershipError::NotLeader {
+                    leader_addr: Some(leader),
+                }) => {
+                    let request = request_cluster_leave(&leader, node_id, true);
+                    forward_change(ctx, give_up_at, request).await
+                }
+                Err(MembershipError::NotLeader { leader_addr: None }) => {
+                    Err(MembershipError::NoLeader)
+                }
+                other => other,
+            }
+        })
+        .await
     }
 
     /// Add `node_id` as a learner and, when `voter`, promote it, on this node
     /// if it leads.
     ///
-    /// The refusals are checked here: a known id at another address, a
-    /// learner request for a voter, and an id a leave removed, since node ids
-    /// are never reused. The change itself runs in a task of its own, so it
-    /// completes even when the caller gives up after
-    /// [`MembershipCtx::change_timeout`]; dropping an `add_learner` or
-    /// `change_membership` future part way can leave a joint configuration
-    /// nobody finishes.
+    /// The refusals are checked here: a known id at another address, an
+    /// address another id holds, a learner request for a voter, and an id a
+    /// leave removed, since node ids are never reused. A node that already
+    /// is what the request asks for gets the current membership back with
+    /// no change. The change itself runs in a task of its own, so it
+    /// completes even when the caller gives up at `give_up_at`; dropping an
+    /// `add_learner` or `change_membership` future part way can leave a
+    /// joint configuration nobody finishes. A step that fails while the
+    /// membership already lists the node as requested, as when an identical
+    /// join committed first, answers that membership.
     pub(crate) async fn apply_local_join(
         ctx: &MembershipCtx,
         node_id: u64,
         addr: String,
         voter: bool,
+        give_up_at: tokio::time::Instant,
     ) -> Result<ClusterMembershipWire, MembershipError> {
         let current = snapshot_membership(&ctx.raft);
         let as_voter = current.voters.iter().find(|(id, _)| *id == node_id);
@@ -902,21 +1120,27 @@ pub(crate) mod raft_impl {
             }
             Some(_) => {}
             None => {
-                let removed = {
-                    let db = ctx
-                        .app_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    crate::distributed::consensus::state_machine::read_removed_members(&db)
-                }
-                .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))?;
-                if removed.contains(&node_id) {
+                if removed_members(ctx)?.contains(&node_id) {
                     return Err(MembershipError::Conflict(format!(
                         "node {node_id} was removed from this cluster; node ids are never \
                          reused, start it with a new node.id"
                     )));
                 }
             }
+        }
+        if let Some((other, _)) = current
+            .voters
+            .iter()
+            .chain(current.learners.iter())
+            .find(|(id, existing)| *id != node_id && *existing == addr)
+        {
+            return Err(MembershipError::Conflict(format!(
+                "addr {addr:?} is already node {other}'s address; each member needs its own \
+                 address"
+            )));
+        }
+        if as_voter.is_some() || (as_learner.is_some() && !voter) {
+            return Ok(current);
         }
 
         let task = ctx.clone();
@@ -927,28 +1151,60 @@ pub(crate) mod raft_impl {
                 exchange_router,
                 ..
             } = task;
-            retry_until_leader_commits(|| {
+            let finish = |wire: ClusterMembershipWire| {
+                sync_membership_caches(
+                    &wire,
+                    shared_peers.as_ref(),
+                    exchange_router.as_ref(),
+                    false,
+                );
+                Ok::<_, MembershipError>(wire)
+            };
+            // The membership already holding the node as asked, if it does.
+            let admitted = |raft: &ArrowSaciRaft| {
+                let wire = snapshot_membership(raft);
+                let listed = |members: &[(u64, String)]| {
+                    members.iter().any(|(id, a)| *id == node_id && *a == addr)
+                };
+                (listed(&wire.voters) || (!voter && listed(&wire.learners))).then_some(wire)
+            };
+            if let Err(e) = retry_until_leader_commits(give_up_at, || {
                 raft.add_learner(node_id, BasicNode { addr: addr.clone() }, true)
             })
             .await
-            .map_err(|e| membership_write_error(&raft, shared_peers.as_ref(), "add_learner", e))?;
-            if voter {
-                retry_until_leader_commits(|| {
+            {
+                return match admitted(&raft) {
+                    Some(wire) => finish(wire),
+                    None => Err(membership_write_error(
+                        &raft,
+                        shared_peers.as_ref(),
+                        "add_learner",
+                        e,
+                    )),
+                };
+            }
+            if voter
+                && let Err(e) = retry_until_leader_commits(give_up_at, || {
                     raft.change_membership(
                         ChangeMembers::AddVoterIds(BTreeSet::from([node_id])),
                         false,
                     )
                 })
                 .await
-                .map_err(|e| {
-                    membership_write_error(&raft, shared_peers.as_ref(), "change_membership", e)
-                })?;
+            {
+                return match admitted(&raft) {
+                    Some(wire) => finish(wire),
+                    None => Err(membership_write_error(
+                        &raft,
+                        shared_peers.as_ref(),
+                        "change_membership",
+                        e,
+                    )),
+                };
             }
-            let wire = snapshot_membership(&raft);
-            sync_membership_caches(&wire, shared_peers.as_ref(), exchange_router.as_ref());
-            Ok(wire)
+            finish(snapshot_membership(&raft))
         });
-        await_membership_change(ctx.change_timeout, change).await
+        await_membership_change(ctx.change_timeout, give_up_at, node_id, "join", change).await
     }
 
     /// Remove `node_id` from membership on this node if it leads, then tell
@@ -956,14 +1212,16 @@ pub(crate) mod raft_impl {
     ///
     /// The removal is first recorded with `MemberRemoved`, so the id is
     /// refused by every later join; a failure to record it leaves the
-    /// membership unchanged. The change runs in a task of its own, as in
-    /// [`apply_local_join`]. Once it commits, the leader sends the removed
-    /// node a `MembershipNotice` until it acknowledges, for up to
-    /// [`NOTICE_RETRY_WINDOW`], because a removed node is not guaranteed to
-    /// receive the log entry that removes it.
+    /// membership unchanged. A node already removed gets the current
+    /// membership back with no change. The change runs in a task of its own,
+    /// as in [`apply_local_join`]. Once it commits, the leader sends the
+    /// removed node a `MembershipNotice` until it acknowledges, for up to
+    /// [`MembershipCtx::removal_notice_window`], because a removed node is not
+    /// guaranteed to receive the log entry that removes it.
     pub(crate) async fn apply_local_leave(
         ctx: &MembershipCtx,
         node_id: u64,
+        give_up_at: tokio::time::Instant,
     ) -> Result<ClusterMembershipWire, MembershipError> {
         use openraft::async_runtime::WatchReceiver;
 
@@ -984,6 +1242,9 @@ pub(crate) mod raft_impl {
         let voter_addr = current.voters.iter().find(|(id, _)| *id == node_id);
         let learner_addr = current.learners.iter().find(|(id, _)| *id == node_id);
         let Some((_, removed_addr)) = voter_addr.or(learner_addr).cloned() else {
+            if removed_members(ctx)?.contains(&node_id) {
+                return Ok(current);
+            }
             return Err(MembershipError::NotMember(node_id));
         };
         let is_voter = voter_addr.is_some();
@@ -997,21 +1258,23 @@ pub(crate) mod raft_impl {
                 raft,
                 shared_peers,
                 exchange_router,
+                removal_notice_window,
                 ..
             } = task;
             let op = format!("record removal of node {node_id}");
-            match raft
-                .client_write(SmConsensusCommand::MemberRemoved { node_id })
-                .await
-                .map_err(|e| membership_write_error(&raft, shared_peers.as_ref(), &op, e))?
-                .data
+            match retry_until_leader_commits(give_up_at, || {
+                raft.client_write(SmConsensusCommand::MemberRemoved { node_id })
+            })
+            .await
+            .map_err(|e| membership_write_error(&raft, shared_peers.as_ref(), &op, e))?
+            .data
             {
                 ConsensusResponse::MemberRemoved { .. } => {}
                 other => return Err(MembershipError::Raft(format!("{op}: {other:?}"))),
             }
 
             let ids = BTreeSet::from([node_id]);
-            retry_until_leader_commits(|| {
+            retry_until_leader_commits(give_up_at, || {
                 let members = if is_voter {
                     ChangeMembers::RemoveVoters(ids.clone())
                 } else {
@@ -1025,27 +1288,50 @@ pub(crate) mod raft_impl {
             })?;
 
             let wire = snapshot_membership(&raft);
-            sync_membership_caches(&wire, shared_peers.as_ref(), exchange_router.as_ref());
+            sync_membership_caches(
+                &wire,
+                shared_peers.as_ref(),
+                exchange_router.as_ref(),
+                false,
+            );
             if !removed_addr.is_empty() {
-                spawn_removal_notice(removed_addr, node_id, wire.clone());
+                spawn_removal_notice(removed_addr, node_id, wire.clone(), removal_notice_window);
             }
             Ok(wire)
         });
-        await_membership_change(ctx.change_timeout, change).await
+        await_membership_change(ctx.change_timeout, give_up_at, node_id, "leave", change).await
     }
 
     /// Send `wire` to the removed node at `addr` until it acknowledges,
     /// pausing [`NOTICE_RETRY_START`] doubling to [`NOTICE_RETRY_CAP`], for at
-    /// most [`NOTICE_RETRY_WINDOW`].
-    fn spawn_removal_notice(addr: String, removed_node_id: u64, wire: ClusterMembershipWire) {
+    /// most `window`. A node never reached is logged at `warn`.
+    fn spawn_removal_notice(
+        addr: String,
+        removed_node_id: u64,
+        wire: ClusterMembershipWire,
+        window: Duration,
+    ) {
         tokio::spawn(async move {
-            let give_up = tokio::time::Instant::now() + NOTICE_RETRY_WINDOW;
+            let give_up = tokio::time::Instant::now() + window;
             let mut pause = NOTICE_RETRY_START;
             while send_membership_notice(&addr, removed_node_id, wire.clone())
                 .await
                 .is_err()
             {
                 if tokio::time::Instant::now() + pause >= give_up {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        node = removed_node_id,
+                        addr = %addr,
+                        "removal notice unanswered; the removed node finds out when it next \
+                         asks a voter"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    eprintln!(
+                        "[saci cluster] removal notice to node {removed_node_id} at {addr} \
+                         unanswered; the removed node finds out when it next asks a voter"
+                    );
                     break;
                 }
                 tokio::time::sleep(pause).await;
@@ -1054,6 +1340,18 @@ pub(crate) mod raft_impl {
         });
     }
 
+    /// Longest the drive loop waits, after the Raft core stopped, for
+    /// openraft's background tasks to drop their clones of the log store.
+    const LOG_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Serve proposals until `shutdown_rx` fires, then stop Raft and return
+    /// once `raft-log.redb` is closed.
+    ///
+    /// `Raft::shutdown` joins only the core task; a replication or log I/O
+    /// task can still hold a log reader for a moment on another worker. The
+    /// loop waits for `log_closed`, which completes once the last clone of
+    /// the log store dropped and the file is closed, so a restart in the same
+    /// process can open it again.
     async fn run_loop(
         raft: ArrowSaciRaft,
         peers: Arc<RwLock<HashMap<u64, String>>>,
@@ -1062,6 +1360,7 @@ pub(crate) mod raft_impl {
             oneshot::Sender<SaciResult<ConsensusResponse>>,
         )>,
         mut shutdown_rx: oneshot::Receiver<()>,
+        log_closed: oneshot::Receiver<()>,
     ) -> SaciResult<()> {
         loop {
             tokio::select! {
@@ -1088,9 +1387,29 @@ pub(crate) mod raft_impl {
         raft.shutdown()
             .await
             .map_err(|e| SaciError::generic(format!("raft shutdown: {e}")))?;
+        drop(raft);
+        if tokio::time::timeout(LOG_CLOSE_TIMEOUT, log_closed)
+            .await
+            .is_err()
+        {
+            return Err(SaciError::store(format!(
+                "raft-log.redb is still held by a raft task {}s after shutdown",
+                LOG_CLOSE_TIMEOUT.as_secs()
+            )));
+        }
         Ok(())
     }
 
+    /// Longest a proposal waits for a leader whose quorum lease lapsed to
+    /// regain it, or for another leader to be elected.
+    const LEASE_RETRY: Duration = Duration::from_secs(5);
+
+    /// Propose `cmd`: on this node if it leads, else forwarded to the leader.
+    ///
+    /// A leader whose quorum lease lapsed refuses the write naming no
+    /// leader; it is asked again every [`WRITE_RETRY_INTERVAL`] for up to
+    /// [`LEASE_RETRY`], since the refusal clears once a quorum acknowledges
+    /// it or a new leader is elected.
     async fn write_command(
         raft: &ArrowSaciRaft,
         peers: &Arc<RwLock<HashMap<u64, String>>>,
@@ -1099,7 +1418,16 @@ pub(crate) mod raft_impl {
         // `D = ConsensusCommand`, `R = ConsensusResponse` on `SaciTypeConfig`.
         // The state machine returns a `ConsensusResponse` via the responder.
         use openraft::error::{ClientWriteError, RaftError};
-        match raft.client_write(cmd.clone()).await {
+        let give_up_at = tokio::time::Instant::now() + LEASE_RETRY;
+        let mut result = raft.client_write(cmd.clone()).await;
+        while let Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) = &result
+            && lease_lapsed(fwd)
+            && tokio::time::Instant::now() + WRITE_RETRY_INTERVAL < give_up_at
+        {
+            tokio::time::sleep(WRITE_RETRY_INTERVAL).await;
+            result = raft.client_write(cmd.clone()).await;
+        }
+        match result {
             Ok(r) => Ok(r.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
                 // This node is a follower; locate the leader and forward.
@@ -1169,6 +1497,7 @@ pub(crate) mod raft_impl {
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+                removal_notice_window: NOTICE_RETRY_WINDOW,
             };
 
             let (handle, task) = ArrowRaftDriver::start(
@@ -1201,6 +1530,7 @@ pub(crate) mod raft_impl {
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+                removal_notice_window: NOTICE_RETRY_WINDOW,
             };
             let (handle, task) = ArrowRaftDriver::start(
                 config,
@@ -1258,6 +1588,7 @@ pub(crate) mod raft_impl {
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+                removal_notice_window: NOTICE_RETRY_WINDOW,
             };
 
             let err = ArrowRaftDriver::start(config, &log_path, &app_path)
@@ -1329,11 +1660,27 @@ pub(crate) mod raft_impl {
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+                removal_notice_window: NOTICE_RETRY_WINDOW,
             };
-            let (handle, task) =
-                ArrowRaftDriver::start(config, dir.join("log.redb"), dir.join("app.redb"))
-                    .await
-                    .unwrap();
+            // A restart waits for the connection tasks of the previous run,
+            // which hold the last references to its redb files, to finish.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let (handle, task) = loop {
+                match ArrowRaftDriver::start(
+                    config.clone(),
+                    dir.join("log.redb"),
+                    dir.join("app.redb"),
+                )
+                .await
+                {
+                    Ok(started) => break started,
+                    Err(e) if tokio::time::Instant::now() < deadline => {
+                        assert!(e.to_string().contains("already open"), "{e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(e) => panic!("node {node_id} did not start: {e}"),
+                }
+            };
             let server = handle.spawn_tcp_server_with_listener(listener).unwrap();
             (handle, task, server)
         }
@@ -1389,6 +1736,298 @@ pub(crate) mod raft_impl {
             h2.shutdown().await;
             let _ = tokio::time::timeout(Duration::from_secs(3), t1).await;
             let _ = tokio::time::timeout(Duration::from_secs(3), t2).await;
+        }
+
+        fn wire_of(voters: &[u64]) -> ClusterMembershipWire {
+            ClusterMembershipWire {
+                voters: voters
+                    .iter()
+                    .map(|id| (*id, format!("127.0.0.1:{id}")))
+                    .collect(),
+                learners: Vec::new(),
+                leader_id: Some(1),
+                term: 1,
+            }
+        }
+
+        fn in_progress() -> MembershipWriteError {
+            use openraft::error::{ChangeMembershipError, ClientWriteError, InProgress, RaftError};
+            RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::InProgress(InProgress {
+                    committed: None,
+                    membership_log_id: None,
+                }),
+            ))
+        }
+
+        /// A cluster without a leader is waited out inside one deadline,
+        /// which every attempt receives.
+        #[tokio::test(start_paused = true)]
+        async fn leader_retry_rides_out_no_leader() {
+            let attempts = std::cell::Cell::new(0u32);
+            let result = change_with_leader_retry(Duration::from_secs(5), |_| {
+                attempts.set(attempts.get() + 1);
+                let attempt = attempts.get();
+                async move {
+                    if attempt < 3 {
+                        Err(MembershipError::NoLeader)
+                    } else {
+                        Ok(wire_of(&[1]))
+                    }
+                }
+            })
+            .await;
+            assert_eq!(result, Ok(wire_of(&[1])));
+            assert_eq!(attempts.get(), 3);
+
+            let start = tokio::time::Instant::now();
+            let budget = Duration::from_millis(500);
+            let deadlines = std::cell::RefCell::new(Vec::new());
+            let result = change_with_leader_retry(budget, |give_up_at| {
+                deadlines.borrow_mut().push(give_up_at);
+                async { Err(MembershipError::NoLeader) }
+            })
+            .await;
+            assert_eq!(result, Err(MembershipError::NoLeader));
+            assert!(start.elapsed() <= budget, "{:?}", start.elapsed());
+            let deadlines = deadlines.into_inner();
+            assert!(deadlines.len() >= 2, "{deadlines:?}");
+            assert!(
+                deadlines.iter().all(|d| *d == start + budget),
+                "{deadlines:?}"
+            );
+        }
+
+        #[test]
+        fn lease_expired_refusal_clears_by_itself() {
+            use openraft::error::{
+                ChangeMembershipError, ClientWriteError, ForwardReason, ForwardToLeader, RaftError,
+                UncommittedLeaderLog,
+            };
+            use openraft::vote::RaftLeaderId;
+            let forward = |f: ForwardToLeader<SaciTypeConfig>| -> MembershipWriteError {
+                RaftError::APIError(ClientWriteError::ForwardToLeader(f))
+            };
+            assert!(clears_by_itself(&forward(
+                ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired)
+            )));
+            assert!(clears_by_itself(&in_progress()));
+            let uncommitted: MembershipWriteError =
+                RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                    ChangeMembershipError::UncommittedLeaderLog(UncommittedLeaderLog {
+                        committed: None,
+                        leader_log_id: openraft::LogId::new(
+                            openraft::impls::leader_id_adv::LeaderId::new(1u64, 1u64),
+                            1,
+                        ),
+                    }),
+                ));
+            assert!(clears_by_itself(&uncommitted));
+            let leader = BasicNode {
+                addr: "127.0.0.1:2".to_string(),
+            };
+            assert!(!clears_by_itself(&forward(
+                ForwardToLeader::new(2, leader).with_reason(ForwardReason::LeaseExpired)
+            )));
+            assert!(!clears_by_itself(&forward(ForwardToLeader::empty())));
+        }
+
+        /// A change refused because another one is still committing is not
+        /// retried past the caller's deadline, and answers a timeout.
+        #[tokio::test(start_paused = true)]
+        async fn retry_stops_at_the_deadline_while_refused() {
+            let start = tokio::time::Instant::now();
+            let give_up_at = start + Duration::from_millis(500);
+            let attempts = std::cell::Cell::new(0u32);
+            let result: Result<(), _> = retry_until_leader_commits(give_up_at, || {
+                attempts.set(attempts.get() + 1);
+                async { Err(in_progress()) }
+            })
+            .await;
+            let now = tokio::time::Instant::now();
+            assert!(now <= give_up_at, "{:?}", now - start);
+            assert!(
+                now + WRITE_RETRY_INTERVAL >= give_up_at,
+                "{:?}",
+                now - start
+            );
+            assert!(attempts.get() > 1);
+
+            let dir = TempDir::new().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (handle, task, server) =
+                start_serving(1, dir.path(), listener, HashMap::new()).await;
+            let error = membership_write_error(
+                handle.raft(),
+                None,
+                "change_membership",
+                result.unwrap_err(),
+            );
+            match error {
+                MembershipError::Timeout(msg) => assert!(msg.contains("still committing"), "{msg}"),
+                other => panic!("expected a timeout, got {other:?}"),
+            }
+            server.abort();
+            handle.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+
+        /// A change that fails after its caller stopped waiting is logged,
+        /// since nobody else learns of it.
+        #[cfg(feature = "tracing")]
+        #[tokio::test]
+        async fn background_failure_is_logged() {
+            let (logs, _guard) = crate::distributed::exchange::LogCapture::install();
+            let change = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(MembershipError::Raft(
+                    "change_membership: refused".to_string(),
+                ))
+            });
+            let timeout = Duration::from_millis(20);
+            let result = await_membership_change(
+                timeout,
+                tokio::time::Instant::now() + timeout,
+                7,
+                "leave",
+                change,
+            )
+            .await;
+            match result {
+                Err(MembershipError::Timeout(msg)) => assert!(msg.contains("20ms"), "{msg}"),
+                other => panic!("expected a timeout, got {other:?}"),
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let line = loop {
+                if let Some(line) = logs
+                    .cluster_lines("ERROR")
+                    .into_iter()
+                    .find(|l| l.contains("after its caller timed out"))
+                {
+                    break line;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the late failure was never logged"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert!(line.contains("refused"), "{line}");
+            assert!(line.contains("leave"), "{line}");
+        }
+
+        type Node = (
+            ArrowRaftDriverHandle,
+            tokio::task::JoinHandle<SaciResult<()>>,
+            tokio::task::JoinHandle<std::io::Result<()>>,
+        );
+
+        async fn stop(node: Node) {
+            let (handle, task, server) = node;
+            server.abort();
+            handle.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+
+        async fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !holds() {
+                assert!(tokio::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// Node 1 leading two voters while node 2 is stopped, for longer
+        /// than node 1's quorum lease (`election_timeout_max_ms`, 200 ms).
+        /// Answers node 1, the directories, node 2's address and its peers.
+        async fn leader_with_lapsed_lease() -> (Node, TempDir, TempDir, String, HashMap<u64, String>)
+        {
+            let dir1 = TempDir::new().unwrap();
+            let dir2 = TempDir::new().unwrap();
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap().to_string();
+            let a2 = l2.local_addr().unwrap().to_string();
+            let n1 = start_serving(1, dir1.path(), l1, HashMap::new()).await;
+            wait_until("node 1 never led", || {
+                n1.0.metrics().current_leader == Some(1)
+            })
+            .await;
+            let peers2 = HashMap::from([(1, a1)]);
+            let n2 = start_serving(2, dir2.path(), l2, peers2.clone()).await;
+            n1.0.join_member(2, a2.clone(), true).await.unwrap();
+            stop(n2).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                n1.0.metrics().current_leader,
+                Some(1),
+                "a leader keeps its office without a quorum"
+            );
+            (n1, dir1, dir2, a2, peers2)
+        }
+
+        /// Restart node 2 from `dir` on `addr` after `delay`.
+        fn restart_node_2(
+            delay: Duration,
+            dir: std::path::PathBuf,
+            addr: String,
+            peers: HashMap<u64, String>,
+        ) -> tokio::task::JoinHandle<Node> {
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+                start_serving(2, &dir, listener, peers).await
+            })
+        }
+
+        /// A proposal to a leader whose quorum lease lapsed commits once the
+        /// quorum is back, instead of answering that no leader is known.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn write_command_retries_a_lapsed_lease() {
+            let (n1, _dir1, dir2, a2, peers2) = leader_with_lapsed_lease().await;
+            let restart = restart_node_2(
+                Duration::from_millis(500),
+                dir2.path().to_path_buf(),
+                a2,
+                peers2,
+            );
+            let response =
+                n1.0.propose(SmConsensusCommand::MemberRemoved { node_id: 99 })
+                    .await;
+            assert!(
+                matches!(response, Ok(ConsensusResponse::MemberRemoved { .. })),
+                "{response:?}"
+            );
+            stop(restart.await.unwrap()).await;
+            stop(n1).await;
+        }
+
+        /// A membership change on a leader whose quorum lease lapsed waits
+        /// for the quorum to come back inside the caller's deadline.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn membership_change_waits_out_a_lapsed_lease() {
+            let (n1, _dir1, dir2, a2, peers2) = leader_with_lapsed_lease().await;
+            let dir3 = TempDir::new().unwrap();
+            let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a3 = l3.local_addr().unwrap().to_string();
+            let n3 = start_serving(3, dir3.path(), l3, peers2.clone()).await;
+            let restart = restart_node_2(
+                Duration::from_millis(500),
+                dir2.path().to_path_buf(),
+                a2,
+                peers2,
+            );
+            let result = n1.0.join_member(3, a3, false).await;
+            assert!(
+                result
+                    .as_ref()
+                    .is_ok_and(|w| w.learners.iter().any(|(id, _)| *id == 3)),
+                "{result:?}"
+            );
+            stop(restart.await.unwrap()).await;
+            stop(n3).await;
+            stop(n1).await;
         }
     }
 }

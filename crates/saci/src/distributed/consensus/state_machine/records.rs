@@ -45,6 +45,9 @@ pub(crate) const KEY_SM_LAST_MEMBERSHIP: &str = "sm_last_membership";
 /// SM metadata key for the node ids removed from the cluster: a JSON sorted
 /// `Vec<u64>`, written by `MemberRemoved`.
 pub(crate) const KEY_SM_REMOVED_MEMBERS: &str = "sm_removed_members";
+/// SM metadata key for the batch ids `PoisonBatch` disqualified: a JSON sorted
+/// `Vec<u64>`.
+pub(crate) const KEY_SM_POISONED_BATCHES: &str = "sm_poisoned_batches";
 /// SM metadata key for the partition width of the last applied
 /// `RebalancePartitions`: a JSON `u32`.
 pub(crate) const KEY_SM_REBALANCED_WIDTH: &str = "sm_rebalanced_width";
@@ -61,8 +64,8 @@ pub enum BatchStatus {
     Active,
     /// Batch has been permanently disqualified by a runner-side release-cap
     /// trip. `claim_next_batch` will never return this batch again. Operators
-    /// can observe poisoned batches via `/status` and must re-register a new
-    /// batch if they want to retry the same data.
+    /// see poisoned batches in `GET /api/cluster/members` and must register a
+    /// new batch to retry the same data.
     Poisoned,
 }
 

@@ -345,7 +345,12 @@ instead: [Embedding saci-service](@/library/service/_index.md).
 | `to` | string | required | the downstream `operator`, `wasm`, `plugin` or `sink` node id |
 | `branch` | string | none | labels the edge, so the upstream processor or router can choose it per batch or row |
 | `schema_evolution` | string or block | inherits workflow `schema_evolution` | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
-| `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. Every voter reads the workflow's sources, so give each voter a disjoint share of the input, such as a per-node path through `${SACI_NODE_ID}`; a source every voter reads in full delivers each row once per voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
+| `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. A link between two processors carries exactly one component when it sets `partition_by`. Every voter reads the workflow's sources, so give each voter a disjoint share of the input, such as a per-node path through `${SACI_NODE_ID}`; a source every voter reads in full delivers each row once per voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
+
+In a cluster DAG workflow a processor that no link targets runs on every pass of
+a voter, with no input rows, and its output goes down its links. A processor
+that generates its own rows needs no source in front of it. A run that writes
+nothing leaves the node idle until the next pass.
 
 ### retry
 
@@ -379,6 +384,7 @@ is the workflow id in the message, and the quoted node ids are yours.
 | `workflow 'orders': links contain a cycle` | Remove one edge; the graph has to be acyclic. |
 | `workflow 'orders': source 'orders_in' has no outbound link` | Add a `link` out of that source, or delete it. |
 | `workflow 'orders': sink 'orders_out' has no inbound link` | Add a `link` into that sink, or delete it. |
+| `workflow 'orders': link 'enrich' -> 'score': partition_by carries 2 components (Order, Customer); a partitioned link between processors must carry exactly one component` | Declare one component shared by the two processors, or route each component through its own processors. |
 | `workflow 'orders': link 'enrich' -> 'orders_out' branch 'bad/branch' is invalid; branches must match ^[A-Za-z0-9][A-Za-z0-9_-]*$ and be at most 64 bytes` | Rename the branch to the same charset as an id. |
 | `workflow 'orders' source 'orders_in': retry.max_attempts must be at least 1` | Set `max_attempts` to 1 or more; `1` is how you disable retrying. |
 | `workflow id 'orders' is declared twice` | Rename one of the two `workflow` blocks. |

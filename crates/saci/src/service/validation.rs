@@ -122,6 +122,7 @@ pub fn validate_workflow_graph(workflow_id: &str, nodes: &[BuiltNode]) -> SaciRe
                 evolution,
             )?;
             validate_edge_partition_keys(workflow_id, nodes, &declared, &templates, i, edge)?;
+            validate_partitioned_edge_components(workflow_id, nodes, &declared, i, edge)?;
         }
     }
 
@@ -512,17 +513,9 @@ fn validate_edge_partition_keys(
             candidate_schemas.push((component.to_string(), fields));
         }
         (BuiltNodeKind::Processor { .. }, BuiltNodeKind::Processor { .. }) => {
-            let up = declared[from].as_deref().unwrap_or(&[]);
-            let down = declared[to].as_deref().unwrap_or(&[]);
             let up_template = templates[from].as_ref();
             let down_template = templates[to].as_ref();
-            let components: Vec<&String> = if !up.is_empty() && !down.is_empty() {
-                down.iter().filter(|c| up.contains(c)).collect()
-            } else if !up.is_empty() {
-                up.iter().collect()
-            } else {
-                down.iter().collect()
-            };
+            let components = processor_link_components(declared, from, to);
             for component in components {
                 let fields = up_template
                     .and_then(|t| output_fields_of(t, component))
@@ -556,6 +549,59 @@ fn validate_edge_partition_keys(
         }
     }
 
+    Ok(())
+}
+
+/// The components a link between two processors carries: what both declare,
+/// or what the one that declares any declares.
+fn processor_link_components(
+    declared: &[Option<Vec<String>>],
+    from: usize,
+    to: usize,
+) -> Vec<&String> {
+    let up = declared[from].as_deref().unwrap_or(&[]);
+    let down = declared[to].as_deref().unwrap_or(&[]);
+    if !up.is_empty() && !down.is_empty() {
+        down.iter().filter(|c| up.contains(c)).collect()
+    } else if !up.is_empty() {
+        up.iter().collect()
+    } else {
+        down.iter().collect()
+    }
+}
+
+/// A `partition_by` link between two processors carries exactly one
+/// component: each component is routed and delivered on its own, so a second
+/// one would reach the receiver paired with rows of other entities.
+fn validate_partitioned_edge_components(
+    workflow_id: &str,
+    nodes: &[BuiltNode],
+    declared: &[Option<Vec<String>>],
+    from: usize,
+    edge: &super::builder::BuiltEdge,
+) -> SaciResult<()> {
+    let (from_node, to_node) = (&nodes[from], &nodes[edge.node]);
+    if edge.partition_by.is_none()
+        || !matches!(from_node.kind, BuiltNodeKind::Processor { .. })
+        || !matches!(to_node.kind, BuiltNodeKind::Processor { .. })
+    {
+        return Ok(());
+    }
+    let components = processor_link_components(declared, from, edge.node);
+    if components.len() > 1 {
+        let list = components
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SaciError::configuration(format!(
+            "workflow '{workflow_id}': link '{}' -> '{}': partition_by carries {} components \
+             ({list}); a partitioned link between processors must carry exactly one component",
+            from_node.id,
+            to_node.id,
+            components.len()
+        )));
+    }
     Ok(())
 }
 
@@ -1467,5 +1513,41 @@ mod tests {
         let q_sink = sink_node("bad_out", "Order", in_schema);
         validate_workflow_graph("w", &[dq, q_sink])
             .expect("a quarantine edge may be keyed on a diagnostic column");
+    }
+
+    /// Each component of a partitioned link is routed on its own, so a link
+    /// between processors that carries two would pair rows of different
+    /// entities at the receiver; any partition mode is refused.
+    #[test]
+    fn partition_by_between_processors_refuses_two_components() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let pipeline = |name: &str| {
+            let mut p = Pipeline::new(name);
+            p.data_mut().register_schema("A", schema.clone()).unwrap();
+            p.data_mut().register_schema("B", schema.clone()).unwrap();
+            p
+        };
+        for mode in [
+            hash_on("id"),
+            Some(crate::partition::PartitionMode::RoundRobin),
+        ] {
+            let mut up_node = processor_node("up", pipeline("up"));
+            up_node.downstream.push(BuiltEdge {
+                node: 1,
+                branch: None,
+                partition_by: mode,
+            });
+            let down_node = processor_node("down", pipeline("down"));
+            let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("link 'up' -> 'down': partition_by carries 2 components (")
+                    && (msg.contains("(A, B)") || msg.contains("(B, A)"))
+                    && msg.contains(
+                        "a partitioned link between processors must carry exactly one component"
+                    ),
+                "{msg}"
+            );
+        }
     }
 }

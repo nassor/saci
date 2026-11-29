@@ -31,6 +31,9 @@
 //! | `saci_watchdog_ticks_total`, `saci_ready`, `saci_uptime_seconds` | the HTTP watchdog task |
 //! | `saci_raft_commit_index`, `saci_raft_term`, `saci_raft_leader_id` | the cluster runner's gauge task |
 //! | `saci_exchange_outbox_entries` | the same task, from the node's exchange router: chunks queued for a peer and not yet acknowledged |
+//! | `saci_raft_voters` | the same task, from the node's membership view: how many voters it counts |
+//! | `saci_exchange_send_failures_total` | the exchange router, per send of a queued chunk to a peer that failed |
+//! | `saci_workflow_batches_poisoned_total` | the registered-batch runner, per batch it poisoned after too many releases |
 //! | `saci_processor_*` | the wasm host, from the WIT `run-metrics` record and `host-io::metric` |
 //! | `saci_window_watermark_seconds` | the standalone and stream runners, per windowed processor node |
 //! | `saci_window_late_arrivals_total` | the same two runners, per arrival such a node dropped whole |
@@ -68,7 +71,7 @@
 ///
 /// Processor-chosen names are unbounded input, and every new attribute value
 /// adds a permanent entry to the SDK's aggregation store.
-// The instrument set is unconditional: `/metrics` exposes all thirty-three series
+// The instrument set is unconditional: `/metrics` exposes all thirty-six series
 // with help text before any value is recorded, whichever writers the build
 // compiles in. A `service`-only build has no Raft or processor writer, so those
 // members are legitimately unread there.
@@ -94,6 +97,9 @@ pub(crate) struct Instruments {
     raft_term: opentelemetry::metrics::Gauge<f64>,
     raft_leader_id: opentelemetry::metrics::Gauge<f64>,
     exchange_outbox_entries: opentelemetry::metrics::Gauge<f64>,
+    raft_voters: opentelemetry::metrics::Gauge<f64>,
+    exchange_send_failures: opentelemetry::metrics::Counter<u64>,
+    workflow_batches_poisoned: opentelemetry::metrics::Counter<u64>,
     processor_batch_duration: opentelemetry::metrics::Histogram<f64>,
     processor_rows_in: opentelemetry::metrics::Counter<u64>,
     processor_rows_out: opentelemetry::metrics::Counter<u64>,
@@ -248,6 +254,20 @@ impl Instruments {
                 .f64_gauge("saci_exchange_outbox_entries")
                 .with_description("Exchange chunks queued for a peer and not yet acknowledged")
                 .build(),
+            raft_voters: meter
+                .f64_gauge("saci_raft_voters")
+                .with_description("Voters in this node's view of the cluster membership")
+                .build(),
+            exchange_send_failures: meter
+                .u64_counter("saci_exchange_send_failures_total")
+                .with_description("Exchange chunk sends to a peer that failed and stay queued")
+                .build(),
+            workflow_batches_poisoned: meter
+                .u64_counter("saci_workflow_batches_poisoned_total")
+                .with_description(
+                    "Registered batches poisoned after reaching the claim release limit",
+                )
+                .build(),
             processor_batch_duration: meter
                 .f64_histogram("saci_processor_batch_duration_seconds")
                 .with_description("Processor run-batch wall time in seconds")
@@ -398,6 +418,16 @@ impl Instruments {
         self.exchange_outbox_entries.record(entries as f64, &[]);
     }
 
+    /// Latest count of voters in this node's membership view.
+    pub(crate) fn raft_voters(&self, voters: u64) {
+        self.raft_voters.record(voters as f64, &[]);
+    }
+
+    /// One exchange chunk send to a peer that failed; the chunk stays queued.
+    pub(crate) fn exchange_send_failure(&self) {
+        self.exchange_send_failures.add(1, &[]);
+    }
+
     /// Whether processor-chosen metric `name` may be recorded.
     ///
     /// Names are processor-chosen, so distinct names are capped at
@@ -477,6 +507,14 @@ impl WorkflowMetrics {
     /// into one series makes it unalertable.
     pub(crate) fn pass_error(&self) {
         self.instruments.workflow_pass_errors.add(1, &self.attrs);
+    }
+
+    /// One registered batch this workflow's runner poisoned, so no node
+    /// claims it again.
+    pub(crate) fn batch_poisoned(&self) {
+        self.instruments
+            .workflow_batches_poisoned
+            .add(1, &self.attrs);
     }
 
     /// How many letters the workflow's dead letter queue currently holds.
@@ -733,6 +771,10 @@ impl Instruments {
     pub(crate) fn raft(&self, _commit_index: u64, _term: u64, _leader_id: Option<u64>) {}
     #[inline]
     pub(crate) fn exchange_outbox(&self, _entries: u64) {}
+    #[inline]
+    pub(crate) fn raft_voters(&self, _voters: u64) {}
+    #[inline]
+    pub(crate) fn exchange_send_failure(&self) {}
 }
 
 /// Zero-sized stand-in for the workflow handle when `metrics` is off.
@@ -747,6 +789,8 @@ impl WorkflowMetrics {
     pub(crate) fn pass(&self) {}
     #[inline]
     pub(crate) fn pass_error(&self) {}
+    #[inline]
+    pub(crate) fn batch_poisoned(&self) {}
     #[inline]
     pub(crate) fn dlq_pending(&self, _letters: u64) {}
 }
@@ -901,11 +945,13 @@ mod tests {
         workflow.pass();
         workflow.pass();
         workflow.pass_error();
+        workflow.batch_poisoned();
         let text = scrape();
 
         for series in [
             "saci_workflow_passes_total",
             "saci_workflow_pass_errors_total",
+            "saci_workflow_batches_poisoned_total",
         ] {
             let lines = lines_for(&text, series);
             assert!(

@@ -39,8 +39,14 @@ cluster {
     // 30000 >= 3 * 1500 = 4500, so this holds.
     lease_ttl_ms 30000          // 30 s
     election_timeout_ms 1500    // 1.5 s
-    heartbeat_interval_ms 300   // 300 ms, must be < election_timeout_ms
+    // openraft refuses to start unless the heartbeat is below
+    // election_timeout_ms; `validate` does not check it, `serve` does.
+    heartbeat_interval_ms 300   // 300 ms
     snapshot_log_interval 10000 // snapshot every 10 000 committed log entries
+
+    // The leader re-shards WindowAccumulator checkpoints when the voter count
+    // changes. Every node resyncs its exchange ring whatever this says.
+    auto_rebalance #true
 
     // All cluster members, including this node. IDs must match node id values,
     // and each addr is the Raft transport address, not the HTTP control-plane
@@ -48,25 +54,67 @@ cluster {
     peer id=1 addr="10.0.0.1:9000"
     peer id=2 addr="10.0.0.2:9000"
     peer id=3 addr="10.0.0.3:9000"
+
+    // A node joining later is not in the list above: it sets its own routable
+    // ip:port here, keeps bootstrap false, and lists one or more existing
+    // members as seed peers.
+    // listen_addr "10.0.0.4:9000"
 }
 
 // id is a u64; the quoted form accepts the substituted digits.
 // SACI_NODE_ID is 1, 2, or 3, set per instance via env var.
 node id="${SACI_NODE_ID}" name="saci-node-${SACI_NODE_ID}" data_dir="${SACI_DATA_DIR:-/tmp/saci-cluster}"
 
-// Cluster mode runs one registered-batch processor pipeline (a workflow of
-// exactly one wasm or plugin node) beside any number of multi-node
-// `source -> operator/processor -> sink` workflow DAGs, whose
-// `link ... partition_by="..."` edges shuffle rows peer to peer. This minimal
-// fixture declares the registered-batch processor pipeline, so `validate` can
-// parse-check it without external broker fixtures. Build the module with
-// `cargo build --release --target wasm32-wasip3`.
+// Cluster mode runs at most one registered-batch workflow (a workflow of
+// exactly one wasm or plugin node) beside any number of cluster DAG workflows.
+// Build the module with `cargo build --release --target wasm32-wasip3`.
 workflow "events" {
     wasm "process_events" path="pipelines/events.wasm"
 }
 
-// HTTP control plane; each node binds its own port.
-http bind="0.0.0.0:8080" enabled=#true
+// A cluster DAG workflow: every voter reads its own share of the input, and
+// the partitioned link sends each row to the voter that owns its `status`, so
+// every row with one status is filtered and written on one node. Delivery is
+// at-least-once, so the sink must tolerate a row written twice.
+workflow "orders" {
+    codec "csv_fmt" format="csv" {
+        config has_headers=#true
+    }
+
+    // Each node reads its own directory, node-<id> under SACI_INPUT_DIR: a
+    // path every voter shared would deliver each row once per voter. The
+    // source must reach EOF.
+    source "orders_in" connector="file" component="orders" codec="csv_fmt" {
+        config {
+            path "${SACI_INPUT_DIR:-/tmp/saci-cluster-in}"
+            glob "node-${SACI_NODE_ID}/*.csv"
+            field "id" type="int64" nullable=#false
+            field "amount" type="float64" nullable=#true
+            field "status" type="utf8" nullable=#true
+        }
+    }
+
+    operator "confirmed" kind="filter" component="orders" {
+        config where="status = 'confirmed'"
+    }
+
+    sink "orders_out" connector="file" component="orders" codec="csv_fmt" {
+        config {
+            path "/tmp/saci-cluster-out-${SACI_NODE_ID}.csv"
+            field "id" type="int64" nullable=#false
+            field "amount" type="float64" nullable=#true
+            field "status" type="utf8" nullable=#true
+        }
+    }
+
+    link from="orders_in" to="confirmed" partition_by="status"
+    link from="confirmed" to="orders_out"
+}
+
+// HTTP control plane; each node binds its own port. The membership POST routes
+// carry no authentication, so bind a private address, or set `control #false`
+// to leave only GET /api/cluster/members.
+http bind="${SACI_HTTP_BIND:-127.0.0.1:8080}" enabled=#true
 
 // JSON output suits structured log aggregators. Kept at a 50% grade: a
 // production Raft cluster's own span volume (append entries, elections,

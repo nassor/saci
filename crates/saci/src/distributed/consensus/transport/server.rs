@@ -420,42 +420,28 @@ async fn handle_envelope(
             voter,
             forwarded,
         } => {
-            use crate::distributed::consensus::driver::MembershipError;
-            use crate::distributed::consensus::driver::raft_impl::{
-                after_forward, apply_local_join,
-            };
             let Some(ctx) = membership else {
                 return membership_unconfigured();
             };
-            let result = match apply_local_join(ctx, node_id, addr.clone(), voter).await {
-                // One hop to the leader at most: a forwarded request that
-                // lands on a non-leader reports it rather than bouncing.
-                Err(MembershipError::NotLeader {
-                    leader_addr: Some(leader),
-                }) if !forwarded => after_forward(
-                    super::request_cluster_join(&leader, node_id, addr, voter, true).await,
-                ),
-                other => other,
-            };
-            membership_response(result)
+            // One hop to the leader at most: a forwarded request that lands
+            // on a non-leader reports it rather than bouncing.
+            membership_response(
+                crate::distributed::consensus::driver::raft_impl::join_through_leader(
+                    ctx, node_id, addr, voter, forwarded,
+                )
+                .await,
+            )
         }
         RpcEnvelope::ClusterLeave { node_id, forwarded } => {
-            use crate::distributed::consensus::driver::MembershipError;
-            use crate::distributed::consensus::driver::raft_impl::{
-                after_forward, apply_local_leave,
-            };
             let Some(ctx) = membership else {
                 return membership_unconfigured();
             };
-            let result = match apply_local_leave(ctx, node_id).await {
-                Err(MembershipError::NotLeader {
-                    leader_addr: Some(leader),
-                }) if !forwarded => {
-                    after_forward(super::request_cluster_leave(&leader, node_id, true).await)
-                }
-                other => other,
-            };
-            membership_response(result)
+            membership_response(
+                crate::distributed::consensus::driver::raft_impl::leave_through_leader(
+                    ctx, node_id, forwarded,
+                )
+                .await,
+            )
         }
         RpcEnvelope::MembershipNotice {
             wire,
@@ -474,11 +460,13 @@ async fn handle_envelope(
             {
                 // Re-partition under the survivors' ring before the flag
                 // starts the drain, so the outbox goes to the nodes that
-                // own the rows now.
+                // own the rows now; pinned, so this node's own lagging view
+                // cannot move it back.
                 crate::distributed::consensus::driver::raft_impl::sync_membership_caches(
                     &wire,
                     shared_peers,
                     exchange_router,
+                    true,
                 );
                 flag.store(true, Ordering::SeqCst);
             }
@@ -645,25 +633,32 @@ mod tests {
     }
 
     /// A notice stops only the node it names, and only when the membership it
-    /// carries no longer lists that node.
+    /// carries no longer lists that node; the one that does pins the exchange
+    /// ring to the survivors.
     #[tokio::test]
     async fn membership_notice_evicts_only_its_target() {
         let dir = tempfile::TempDir::new().unwrap();
         let (handle, task) = single_node(&dir).await;
         let flag = AtomicBool::new(false);
+        let addr = |id: &u64| (*id, format!("127.0.0.1:{id}"));
+        let router = Arc::new(ExchangeRouter::new(1, [1, 2, 3].iter().map(addr).collect()));
         let wire = |ids: &[u64]| super::super::ClusterMembershipWire {
-            voters: ids
-                .iter()
-                .map(|id| (*id, format!("127.0.0.1:{id}")))
-                .collect(),
+            voters: ids.iter().map(addr).collect(),
             learners: Vec::new(),
             leader_id: Some(2),
             term: 3,
         };
+        let ring = || {
+            router
+                .members_snapshot()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
         let notice = async |removed_node_id: u64, ids: &[u64]| {
             let resp = handle_envelope(
                 handle.raft(),
-                None,
+                Some(&router),
                 None,
                 Some(&flag),
                 None,
@@ -687,8 +682,16 @@ mod tests {
             !flag.load(Ordering::SeqCst),
             "a membership still listing this node evicts nothing"
         );
+        assert_eq!(
+            ring(),
+            vec![1, 2, 3],
+            "a notice that evicts nothing keeps the ring"
+        );
         notice(1, &[2, 3]).await;
         assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(ring(), vec![2, 3]);
+        router.set_members([1, 2, 3].iter().map(addr).collect());
+        assert_eq!(ring(), vec![2, 3], "the evicted node's ring is pinned");
 
         handle.shutdown().await;
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;

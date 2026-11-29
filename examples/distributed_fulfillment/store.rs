@@ -154,6 +154,10 @@ impl PartitionSource for FulfillmentStore {
     async fn release_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
         self.inner.release_claim(claim_id, instance_id).await
     }
+
+    async fn poison_batch(&self, batch_id: u64) -> SaciResult<()> {
+        self.inner.poison_batch(batch_id).await
+    }
 }
 
 #[async_trait]

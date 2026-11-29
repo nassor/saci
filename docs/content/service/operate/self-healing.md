@@ -228,7 +228,7 @@ got 3`.
 | `heal: jitter must be within 0.0..=1.0, got 3` | Use a fraction, not a percentage. |
 | `heal: max_delay_ms (10) must be at least base_delay_ms (100)` | Raise the ceiling, or lower the base. |
 | ``workflow 'w' sink 'out': heal is not available for connector 's3': rows accepted but not yet uploaded live in the open object and survive a failed upload; a second build would discard them, and every upload already opens its own connection`` | Delete the node's `heal` block. The connector already recovers on its own, and replacing it would lose rows. |
-| ``mode "cluster" does not take a `heal` block: a cluster workflow declares no source or sink node, so there is no connector to rebuild`` | Delete the block; a cluster node ingests through claims, not connectors. |
+| ``mode "cluster" does not take a `heal` block when every workflow is a registered-batch workflow: a registered-batch workflow declares no source or sink node, so there is no connector to rebuild`` | Delete the block, or add a cluster DAG workflow, one with a `source`. |
 
 A node with no `heal` block of its own is never refused: a connector that
 cannot be rebuilt is left alone under the inherited policy. The refusal exists

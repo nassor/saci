@@ -9,7 +9,10 @@ use crate::distributed::consensus::types::ConsensusResponse;
 use crate::distributed::partition::MAX_LOG_ENTRY_BYTES;
 
 use super::super::keys::{dec, enc};
-use super::super::records::{BatchStatus, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES};
+use super::super::records::{
+    BatchStatus, KEY_SM_POISONED_BATCHES, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES,
+    SM_META_TABLE,
+};
 
 pub(crate) fn apply_register_master_batch(
     db: &Database,
@@ -126,6 +129,8 @@ pub(crate) fn apply_poison_batch(
                 pending_table.remove(batch_id).map_err(|e| {
                     SaciError::generic(format!("remove pending_batches (poison): {e}"))
                 })?;
+                drop(pending_table);
+                record_poisoned_batch(&txn, batch_id)?;
                 ConsensusResponse::BatchPoisoned {
                     batch_id,
                     poisoned_at: now_at_propose,
@@ -136,6 +141,28 @@ pub(crate) fn apply_poison_batch(
     txn.commit()
         .map_err(|e| SaciError::generic(format!("commit (poison): {e}")))?;
     Ok(response)
+}
+
+/// Add `batch_id` to the sorted poisoned-batch list in `arrow_sm_meta`, inside
+/// `txn`. An id already listed changes nothing.
+fn record_poisoned_batch(txn: &redb::WriteTransaction, batch_id: u64) -> SaciResult<()> {
+    let mut table = txn
+        .open_table(SM_META_TABLE)
+        .map_err(|e| SaciError::generic(format!("open sm_meta (poison): {e}")))?;
+    let mut poisoned: Vec<u64> = table
+        .get(KEY_SM_POISONED_BATCHES)
+        .map_err(|e| SaciError::generic(format!("get poisoned batches: {e}")))?
+        .map(|g| dec(g.value()))
+        .transpose()?
+        .unwrap_or_default();
+    if let Err(at) = poisoned.binary_search(&batch_id) {
+        poisoned.insert(at, batch_id);
+        let bytes = enc(&poisoned)?;
+        table
+            .insert(KEY_SM_POISONED_BATCHES, bytes.as_slice())
+            .map_err(|e| SaciError::generic(format!("write poisoned batches: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Increment `MasterBatchRecord.release_attempts` in the given write transaction.

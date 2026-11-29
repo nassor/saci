@@ -18,7 +18,7 @@ use super::super::keys::{
     decode_claims_by_batch_value, enc,
 };
 use super::super::records::{
-    CLAIMS, CLAIMS_BY_BATCH, ClaimRecord, INSTANCES, InstanceRecord, MASTER_BATCHES,
+    BatchStatus, CLAIMS, CLAIMS_BY_BATCH, ClaimRecord, INSTANCES, InstanceRecord, MASTER_BATCHES,
     MasterBatchRecord, PENDING_BATCHES,
 };
 
@@ -61,6 +61,13 @@ where
         }
     }
     Ok(false)
+}
+
+/// The answer to a claim on a batch `PoisonBatch` disqualified.
+fn poisoned_batch_refusal(batch_id: u64) -> ConsensusResponse {
+    ConsensusResponse::Error {
+        message: format!("batch_id {batch_id} is poisoned"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // one-shot internal apply handler; all args come from a single ConsensusCommand::ClaimRowRange variant
@@ -177,6 +184,9 @@ pub(crate) fn apply_claim_row_range(
                 message: format!("batch_id {batch_id} not found"),
             }),
             Some(batch) => {
+                if batch.status == BatchStatus::Poisoned {
+                    return Ok(poisoned_batch_refusal(batch_id));
+                }
                 if row_range_end > batch.total_rows {
                     return Ok(ConsensusResponse::Error {
                         message: format!(
@@ -245,6 +255,22 @@ pub(crate) fn apply_claim_row_range(
                 "row_range [{row_range_start}, {row_range_end}) overlaps an existing active claim"
             ),
         });
+    }
+
+    // A poison applied since the precheck read the batch disqualifies it too.
+    let poisoned_under_lock = {
+        let batch_table = txn
+            .open_table(MASTER_BATCHES)
+            .map_err(|e| SaciError::generic(format!("open master_batches (write): {e}")))?;
+        batch_table
+            .get(batch_id)
+            .map_err(|e| SaciError::generic(format!("get master_batch (write): {e}")))?
+            .map(|g| dec::<MasterBatchRecord>(g.value()))
+            .transpose()?
+            .is_some_and(|b| b.status == BatchStatus::Poisoned)
+    };
+    if poisoned_under_lock {
+        return Ok(poisoned_batch_refusal(batch_id));
     }
 
     let lease_expires_at = now_at_propose + lease_ttl_millis;
@@ -703,10 +729,12 @@ fn partition_claimed(
 }
 
 /// Every accumulator checkpoint key to replace, plus the batches to re-shard:
-/// the newest checkpoint per owning instance in instance order, then
-/// checkpoints with no owner (earlier rebalance shards, and claims released
-/// back to the pool) in key order. A fixed order matters because the f64 merge
-/// is not associative and every replica must write the same bytes.
+/// every owned checkpoint in (instance, `created_at`, batch id, claim id)
+/// order, then checkpoints with no owner (earlier rebalance shards, and claims
+/// released back to the pool) in key order. A save deletes the checkpoint it
+/// supersedes in the same apply, so each owned checkpoint is the head of its
+/// own chain, and one instance can hold several. A fixed order matters because
+/// the f64 merge is not associative and every replica must write the same bytes.
 ///
 /// A checkpoint whose payload does not decode as a window accumulator stays
 /// where it is and joins no merge, so one bad payload cannot halt every
@@ -721,7 +749,7 @@ fn collect_accumulators(
     use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
     use crate::windows::WindowAccumulator;
 
-    type Newest = ((u64, u64, [u8; 16]), arrow_array::RecordBatch);
+    type OwnedKey = ([u8; 16], u64, u64, [u8; 16]);
 
     let claims_table = match rtxn.open_table(CLAIMS) {
         Ok(t) => Some(t),
@@ -740,7 +768,7 @@ fn collect_accumulators(
 
     let sentinel_be = ACCUMULATOR_STAGE_SENTINEL.to_be_bytes();
     let mut old_cp_keys = Vec::new();
-    let mut newest_by_instance: BTreeMap<[u8; 16], Newest> = BTreeMap::new();
+    let mut owned: BTreeMap<OwnedKey, arrow_array::RecordBatch> = BTreeMap::new();
     let mut orphans = Vec::new();
     for item in cp_table
         .iter()
@@ -780,18 +808,9 @@ fn collect_accumulators(
             orphans.push(batch);
             continue;
         };
-        let order_key = (cp.created_at, cp.batch_id, claim_bytes);
-        match newest_by_instance.get(&instance) {
-            Some((current, _)) if *current >= order_key => {}
-            _ => {
-                newest_by_instance.insert(instance, (order_key, batch));
-            }
-        }
+        owned.insert((instance, cp.created_at, cp.batch_id, claim_bytes), batch);
     }
-    let mut batches: Vec<_> = newest_by_instance
-        .into_values()
-        .map(|(_, batch)| batch)
-        .collect();
+    let mut batches: Vec<_> = owned.into_values().collect();
     batches.extend(orphans);
     Ok((old_cp_keys, batches))
 }
@@ -2003,7 +2022,7 @@ mod tests {
     /// remains, and the next save consumes the shard it loaded.
     #[cfg(feature = "windows")]
     #[test]
-    fn test_save_accumulator_supersedes_and_rebalance_shards_the_newest() {
+    fn test_save_accumulator_supersedes_and_rebalance_shards_the_chain_head() {
         use crate::component::Component as _;
         use crate::distributed::accumulator_store::{
             decode_accumulator_ipc, partition_accumulator_claim_id,
@@ -2074,6 +2093,108 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "the consumed shard goes in the same apply"
+        );
+    }
+
+    /// One instance can hold two chains (a claim saved with no predecessor
+    /// starts its own), and a rebalance merges both heads.
+    #[cfg(feature = "windows")]
+    #[test]
+    fn rebalance_merges_every_chain_head_of_an_instance() {
+        use crate::component::Component as _;
+        use crate::distributed::accumulator_store::{
+            decode_accumulator_ipc, partition_accumulator_claim_id,
+        };
+        use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+        use crate::distributed::consensus::state_machine::read_checkpoint;
+        use crate::distributed::consensus::state_machine::tests::{
+            acc_ipc, rebalance, register_and_claim, save_acc,
+        };
+        use crate::windows::WindowAccumulator;
+
+        let (db, _path) = temp_db();
+        let inst = uuid::Uuid::now_v7();
+        let claim1 = register_and_claim(&db, 1, inst, 100);
+        save_acc(
+            &db,
+            claim1,
+            acc_ipc("Orders", &[(1, 1, 1.0)]),
+            None,
+            None,
+            110,
+        );
+        let claim2 = register_and_claim(&db, 2, inst, 200);
+        save_acc(
+            &db,
+            claim2,
+            acc_ipc("Orders", &[(2, 1, 2.0)]),
+            None,
+            None,
+            210,
+        );
+
+        let rebal = rebalance(&db, 1, Vec::new(), 300);
+        assert!(
+            matches!(rebal, ConsensusResponse::PartitionsRebalanced { .. }),
+            "{rebal:?}"
+        );
+        let shard = read_checkpoint(
+            &db,
+            partition_accumulator_claim_id(0),
+            ACCUMULATOR_STAGE_SENTINEL,
+        )
+        .unwrap()
+        .expect("shard 0 written");
+        let mut keys: Vec<i64> = WindowAccumulator::from_record_batch(
+            &decode_accumulator_ipc(&shard.ipc_bytes).unwrap().unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.key_hash)
+        .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![1, 2], "both chain heads reach the shard");
+    }
+
+    #[test]
+    fn claim_on_poisoned_batch_is_refused() {
+        let (db, _path) = temp_db();
+        apply(
+            &db,
+            ConsensusCommand::RegisterMasterBatch {
+                batch_id: 1,
+                component: "items".to_string(),
+                schema_id: 1,
+                ipc_bytes: small_ipc(),
+                total_rows: 10,
+                now_at_propose: 0,
+            },
+        )
+        .unwrap();
+        apply(
+            &db,
+            ConsensusCommand::PoisonBatch {
+                batch_id: 1,
+                now_at_propose: 0,
+            },
+        )
+        .unwrap();
+        let resp = apply(
+            &db,
+            ConsensusCommand::ClaimRowRange {
+                batch_id: 1,
+                row_range_start: 0,
+                row_range_end: 10,
+                claim_id: uuid::Uuid::now_v7(),
+                instance_id: uuid::Uuid::now_v7(),
+                lease_ttl_millis: 30_000,
+                now_at_propose: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&resp, ConsensusResponse::Error { message } if message.contains("is poisoned")),
+            "{resp:?}"
         );
     }
 

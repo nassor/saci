@@ -196,31 +196,47 @@ impl ExchangeSystem {
             )?
         };
         // A peer's batch may order its columns differently; align each by
-        // name before the positional concat, refusing any other difference.
+        // name before the positional concat. A batch that differs otherwise
+        // is dropped alone: the rows this stage drained were already
+        // acknowledged to their senders, so failing the stage would lose
+        // every one of them.
         let policy = crate::schema::EvolutionPolicy {
             drop_extra_columns: true,
             ..crate::schema::EvolutionPolicy::strict()
         };
-        let received = received
-            .into_iter()
-            .map(|b| {
-                if b.num_columns() != schema.fields().len() {
-                    return Err(SaciError::configuration(format!(
-                        "{} columns where this node has {}",
-                        b.num_columns(),
-                        schema.fields().len()
-                    )));
-                }
+        let mut aligned = Vec::with_capacity(received.len());
+        for b in received {
+            let result = if b.num_columns() == schema.fields().len() {
                 crate::schema::evolve_batch(&b, &schema, policy)
-            })
-            .collect::<SaciResult<Vec<_>>>()
-            .map_err(|e| {
-                SaciError::configuration(format!(
-                    "exchange stage '{}' received a '{}' batch whose schema differs from this node's: {e}",
-                    self.stage_id, self.source_component
-                ))
-            })?;
-        data.put_batch_named(self.target_component, concat_or_empty(&schema, received)?)
+            } else {
+                Err(SaciError::configuration(format!(
+                    "{} columns where this node has {}",
+                    b.num_columns(),
+                    schema.fields().len()
+                )))
+            };
+            match result {
+                Ok(batch) => aligned.push(batch),
+                Err(_e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        workflow = %ctx.workflow_id,
+                        stage = %self.stage_id,
+                        component = self.source_component,
+                        rows = b.num_rows(),
+                        error = %_e,
+                        "exchange stage dropped a peer batch whose schema differs from this node's"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = &_e;
+                    crate::metrics::instruments()
+                        .workflow(&ctx.workflow_id)
+                        .pass_error();
+                }
+            }
+        }
+        data.put_batch_named(self.target_component, concat_or_empty(&schema, aligned)?)
     }
 }
 
@@ -411,13 +427,14 @@ mod tests {
     }
 
     /// A peer batch whose columns come in another order is aligned by name;
-    /// one missing a column is refused instead of panicking the concat.
-    #[cfg(feature = "distributed")]
+    /// one missing a column is dropped alone and logged, and the stage keeps
+    /// every other row it drained.
+    #[cfg(all(feature = "distributed", feature = "tracing"))]
     #[test]
-    fn distributed_exchange_aligns_peer_batches_by_name() {
+    fn distributed_exchange_mismatch_keeps_aligned_rows() {
         use std::collections::BTreeMap;
 
-        use crate::distributed::exchange::InMemoryExchangeMesh;
+        use crate::distributed::exchange::{InMemoryExchangeMesh, LogCapture};
 
         let mesh = InMemoryExchangeMesh::new();
         let r1 = mesh.add_router(1, BTreeMap::from([(1, "127.0.0.1:9301".to_string())]));
@@ -429,17 +446,6 @@ mod tests {
         )
         .unwrap()
         .with_stage_id("ex_node");
-        let run = |local: RecordBatch| {
-            let mut ds = Dataset::new();
-            ds.insert_resource(DistributedExchangeResource {
-                router: Arc::clone(&r1),
-                workflow_id: "wf".to_string(),
-            });
-            ds.register_schema("Item", sample_schema()).unwrap();
-            ds.append_record_batch("Item", local).unwrap();
-            let result = sys.run_sync(&mut ds).expect("runs synchronously");
-            result.map(|()| ds.batch_named("Item").unwrap().clone())
-        };
 
         let swapped = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -452,9 +458,29 @@ mod tests {
             ],
         )
         .unwrap();
-        r1.inbox("wf", "ex_node", "Item").try_push(swapped).unwrap();
-        let out = run(sample_batch(&[("local", 1)])).unwrap();
-        assert_eq!(out.num_rows(), 2);
+        let narrow = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec!["narrow"; 2])) as ArrayRef],
+        )
+        .unwrap();
+        let inbox = r1.inbox("wf", "ex_node", "Item");
+        inbox.try_push(swapped).unwrap();
+        inbox.try_push(narrow).unwrap();
+
+        let (logs, _guard) = LogCapture::install();
+        let mut ds = Dataset::new();
+        ds.insert_resource(DistributedExchangeResource {
+            router: Arc::clone(&r1),
+            workflow_id: "wf".to_string(),
+        });
+        ds.register_schema("Item", sample_schema()).unwrap();
+        ds.append_record_batch("Item", sample_batch(&[("local", 1)]))
+            .unwrap();
+        sys.run_sync(&mut ds)
+            .expect("runs synchronously")
+            .expect("a mismatched peer batch does not fail the stage");
+
+        let out = ds.batch_named("Item").unwrap();
         let mut keys: Vec<&str> = out
             .column_by_name("k")
             .unwrap()
@@ -466,15 +492,13 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["local", "peer"]);
-
-        let narrow = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)])),
-            vec![Arc::new(StringArray::from(vec!["peer"])) as ArrayRef],
-        )
-        .unwrap();
-        r1.inbox("wf", "ex_node", "Item").try_push(narrow).unwrap();
-        let err = run(sample_batch(&[("local", 1)])).unwrap_err();
-        assert!(err.to_string().contains("schema differs"), "{err}");
+        let errors = logs.cluster_lines("ERROR");
+        assert!(
+            errors
+                .iter()
+                .any(|l| l.contains("dropped a peer batch") && l.contains("rows=2")),
+            "{errors:?}"
+        );
     }
 
     /// One process holds every partition, so broadcasting to them must not

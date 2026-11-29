@@ -223,8 +223,9 @@ pub struct PeerSpec {
 }
 
 /// Check that `addr` is one a peer can dial: `host:port` with no leading or
-/// trailing whitespace, a non-empty host, a port from 1 to 65535, and a host
-/// that is not an unspecified IP (`0.0.0.0`, `::`), which binds every
+/// trailing whitespace, a non-empty host, a port from 1 to 65535, an IPv6
+/// host written in closed brackets around a valid address (`[::1]:9000`), and
+/// a host that is not an unspecified IP (`0.0.0.0`, `::`), which binds every
 /// interface but reaches none.
 ///
 /// # Errors
@@ -237,10 +238,18 @@ pub(crate) fn validate_peer_addr(addr: &str) -> Result<(), String> {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return Err(format!("{addr:?} has no port; expected host:port"));
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = match host.strip_prefix('[') {
+        Some(inner) => match inner.strip_suffix(']') {
+            Some(ip) if ip.parse::<std::net::Ipv6Addr>().is_ok() => ip,
+            _ => return Err(format!("{addr:?} has an unclosed or invalid IPv6 bracket")),
+        },
+        None if host.contains(':') => {
+            return Err(format!(
+                "{addr:?}: an IPv6 host must be bracketed, e.g. [::1]:9000"
+            ));
+        }
+        None => host,
+    };
     if host.is_empty() {
         return Err(format!("{addr:?} has an empty host; expected host:port"));
     }
@@ -637,12 +646,23 @@ cluster {{
             "[::]:9000",
             " h:1",
             "h:1 ",
+            "[::1:9000",
+            "::1:9000",
+            "[node]:9000",
         ] {
             assert!(validate_peer_addr(addr).is_err(), "{addr:?} is refused");
         }
         assert_eq!(
             validate_peer_addr(" h:1").unwrap_err(),
             "\" h:1\" has leading or trailing whitespace"
+        );
+        assert_eq!(
+            validate_peer_addr("[::1:9000").unwrap_err(),
+            "\"[::1:9000\" has an unclosed or invalid IPv6 bracket"
+        );
+        assert_eq!(
+            validate_peer_addr("::1:9000").unwrap_err(),
+            "\"::1:9000\": an IPv6 host must be bracketed, e.g. [::1]:9000"
         );
         for addr in ["[::1]:9000", "node-1:9000"] {
             assert_eq!(validate_peer_addr(addr), Ok(()), "{addr:?} is accepted");

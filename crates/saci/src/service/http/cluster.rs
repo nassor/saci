@@ -78,6 +78,8 @@ fn build_members_response_from_wire(
         instance_id: Some(ctrl.instance_id().to_string()),
         voters,
         learners,
+        // An unreadable replica lists nothing rather than failing the answer.
+        poisoned_batches: ctrl.store().poisoned_batches().unwrap_or_default(),
     }
 }
 
@@ -433,5 +435,70 @@ mod tests {
         let (_, control) = get(&serve(state(ServiceModeLabel::Cluster, true)).await, "/").await;
         assert!(control.contains("POST /api/cluster/join"), "{control}");
         assert!(control.contains("POST /api/cluster/rebalance"), "{control}");
+    }
+
+    /// POST `body` to `path` as is, with `content_type` when given.
+    async fn post_raw(
+        base: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &'static str,
+    ) -> (u16, String) {
+        let mut request = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .body(body);
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.expect("body"))
+    }
+
+    #[tokio::test]
+    async fn join_without_content_type_is_415() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post_raw(
+            &base,
+            "/api/cluster/join",
+            None,
+            r#"{"node_id": 4, "addr": "10.0.0.4:9000"}"#,
+        )
+        .await;
+        assert_eq!(status, 415, "{body}");
+    }
+
+    #[tokio::test]
+    async fn leave_rejects_malformed_body_with_422() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post(
+            &base,
+            "/api/cluster/leave",
+            serde_json::json!({"nodeid": 4}),
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+    }
+
+    #[tokio::test]
+    async fn leave_rejects_malformed_json_with_400() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post_raw(
+            &base,
+            "/api/cluster/leave",
+            Some("application/json"),
+            r#"{"node_id":"#,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+    }
+
+    /// A rebalance needs no body: an empty POST reaches the controller check.
+    #[tokio::test]
+    async fn rebalance_body_is_optional() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post_raw(&base, "/api/cluster/rebalance", None, "").await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("not initialised"), "{body}");
     }
 }

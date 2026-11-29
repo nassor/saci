@@ -603,7 +603,9 @@ async fn send_pooled_rpc(
 /// # Errors
 ///
 /// Returns a [`SaciError`] if the connection fails, the write/read times out,
-/// or the leader returns an error response.
+/// or the leader returns an error response. A node that answers it is no
+/// longer the leader returns [`SaciError::Distributed`], a retryable error,
+/// because leadership moved while the proposal was in flight.
 #[cfg(feature = "distributed-raft")]
 pub(crate) async fn forward_proposal(
     addr: &str,
@@ -623,6 +625,11 @@ pub(crate) async fn forward_proposal(
         RpcResponse::ProposalResult {
             ok: Some(result), ..
         } => Ok(result),
+        RpcResponse::ProposalResult { err: Some(msg), .. } if msg == "not leader" => {
+            Err(SaciError::distributed(
+                "forward_proposal: leadership moved while the proposal was forwarded",
+            ))
+        }
         RpcResponse::ProposalResult { err: Some(msg), .. } => Err(SaciError::generic(format!(
             "forward_proposal: leader returned error: {msg}"
         ))),
@@ -1146,14 +1153,8 @@ mod tests {
         );
     }
 
-    /// `forward_proposal` returns an error when the leader returns
-    /// `ProposalResult { err }`.
-    #[tokio::test]
-    async fn test_forward_proposal_leader_error_response() {
-        use tokio::net::TcpListener;
-        use uuid::Uuid;
-
-        let addr = free_addr();
+    /// Spawn a TCP server answering every `ProposalForward` with `err`.
+    fn spawn_refusing_node(addr: SocketAddr, err: &'static str) {
         tokio::spawn(async move {
             let listener = TcpListener::bind(addr).await.unwrap();
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -1161,7 +1162,7 @@ mod tests {
                     while let Ok(Some(_raw)) = read_frame(&mut stream).await {
                         let reply = RpcResponse::ProposalResult {
                             ok: None,
-                            err: Some("not leader".to_string()),
+                            err: Some(err.to_string()),
                         };
                         let bytes = serde_json::to_vec(&reply).unwrap();
                         let _ = write_frame(&mut stream, &bytes).await;
@@ -1169,19 +1170,47 @@ mod tests {
                 });
             }
         });
+    }
+
+    fn ack_claim() -> ConsensusCommand {
+        ConsensusCommand::AckClaim {
+            claim_id: uuid::Uuid::now_v7(),
+            instance_id: uuid::Uuid::now_v7(),
+        }
+    }
+
+    /// `forward_proposal` returns the leader's refusal when it answers
+    /// `ProposalResult { err }`.
+    #[tokio::test]
+    async fn test_forward_proposal_leader_error_response() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "state machine refused");
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        let cmd = ConsensusCommand::AckClaim {
-            claim_id: Uuid::now_v7(),
-            instance_id: Uuid::now_v7(),
-        };
-        let result = forward_proposal(&addr.to_string(), cmd).await;
-        assert!(result.is_err(), "expected error from leader error response");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("not leader"),
-            "error message should contain 'not leader': {msg}"
-        );
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Generic(msg)) => {
+                assert!(msg.contains("state machine refused"), "{msg}");
+            }
+            other => panic!("expected the leader's refusal, got {other:?}"),
+        }
+    }
+
+    /// A node that is no longer the leader answers `not leader`; the caller
+    /// sees a retryable distributed error, not a refusal of the command.
+    #[tokio::test]
+    async fn forward_proposal_to_a_follower_is_distributed() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "not leader");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("leadership moved"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
     }
 
     /// `forward_proposal` returns a connect error when the address is unreachable.

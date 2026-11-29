@@ -201,7 +201,11 @@
 <p>
     The same is true after the run. If the checkpoint write fails, or the accumulator save
     fails, or the state blob save fails, the runner calls <code>release_claim</code> and
-    skips the ack. Nothing is acknowledged that could not be made durable.
+    skips the ack. Nothing is acknowledged that could not be made durable. Every such release,
+    and a processor error, counts against the batch; after
+    <code>RunnerConfig::max_claim_releases</code> (8) in a row the runner poisons it, and a
+    poisoned batch is never claimed again. State over the checkpoint cap is released without
+    counting: the batch is retried, not poisoned, and an <code>error</code> line says so.
 </p>
 
 <p>
@@ -611,6 +615,7 @@ let (handle, _driver_task) = ArrowRaftDriver::start(
         heartbeat_interval_ms: 300,
         election_timeout_min_ms: 1_500,
         election_timeout_max_ms: 3_000,
+        ..ArrowRaftDriverConfig::default()
     },
     data_dir.join("raft-log.redb"),      // this node's log
     data_dir.join("cluster-app.redb"),   // this node's copy of the state
@@ -777,12 +782,14 @@ fn build() -&gt; Pipeline {
 </div>
 
 <p>
-    The pointer to the newest blob is a chain, not a fixed key. The blob is written under the
-    claim that produced it and read back under the id of the claim that wrote the previous
-    one. The state machine resolves a checkpoint's <code>batch_id</code> through the
-    claims table, and rejects a write whose uuid names no claim. Reads survive the ack,
-    so the chain holds for as long as the runner loop does. A runner that restarts hands the
-    runtime <code>None</code>, so the processor starts cold and rebuilds its state.
+    The blob is written under the claim that produced it, and the runner keeps a copy of the
+    last one it saved in memory. The next batch gets that copy, not a read from the store: on a
+    follower, a save forwarded to the leader returns before the follower's own replica applies
+    it, so a read there could miss it. The state machine resolves a checkpoint's
+    <code>batch_id</code> through the claims table, and rejects a write whose uuid names no
+    claim. The copy lives as long as the runner does, across the idle pauses between queue
+    polls. A runner that restarts hands the runtime <code>None</code>, so the processor starts
+    cold and rebuilds its state.
 </p>
 
 <h2 id="next">Next</h2>

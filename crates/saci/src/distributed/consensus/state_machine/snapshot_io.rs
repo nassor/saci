@@ -4,8 +4,8 @@
 //! serialization; `restore_state` replaces the current state with a dump and
 //! rebuilds the `arrow_claims_by_batch` secondary index, optionally writing the
 //! openraft watermarks in the same commit. The `arrow_sm_meta` entries other
-//! than the two watermarks (the removed-member set and the rebalanced width)
-//! travel with the tables.
+//! than the two watermarks (the removed-member set, the poisoned-batch list and
+//! the rebalanced width) travel with the tables.
 
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -14,8 +14,8 @@ use crate::SaciResult;
 
 use super::keys::{claims_by_batch_key, claims_by_batch_value, dec, enc};
 use super::records::{
-    CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord, INSTANCES, InstanceRecord,
-    KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, MASTER_BATCHES, MasterBatchRecord,
+    BatchStatus, CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord, INSTANCES,
+    InstanceRecord, KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, MASTER_BATCHES, MasterBatchRecord,
     PENDING_BATCHES, SM_META_TABLE,
 };
 
@@ -191,12 +191,15 @@ pub fn restore_state(
             batch_table
                 .insert(record.batch_id, bytes.as_slice())
                 .map_err(|e| SaciError::generic(format!("insert batch: {e}")))?;
-            // All registered batches start as pending; acks will remove them.
-            pending_table
-                .insert(record.batch_id, [].as_slice())
-                .map_err(|e| {
-                    SaciError::generic(format!("insert pending_batches (restore): {e}"))
-                })?;
+            // An active batch starts as pending and its ack removes it; a
+            // poisoned batch is never claimable again.
+            if record.status == BatchStatus::Active {
+                pending_table
+                    .insert(record.batch_id, [].as_slice())
+                    .map_err(|e| {
+                        SaciError::generic(format!("insert pending_batches (restore): {e}"))
+                    })?;
+            }
         }
 
         // Stale pending_table entries are harmless: find_first_pending_batch
@@ -534,5 +537,63 @@ mod tests {
             read_claim(&db2, c4).unwrap().is_none(),
             "old claim c4 must be purged by snapshot install"
         );
+    }
+
+    #[test]
+    fn restore_keeps_a_poisoned_batch_out_of_the_queue() {
+        use crate::distributed::consensus::state_machine::{
+            find_first_pending_batch, read_poisoned_batches,
+        };
+
+        let (db, _path) = temp_db();
+        for batch_id in [1, 2] {
+            apply(
+                &db,
+                ConsensusCommand::RegisterMasterBatch {
+                    batch_id,
+                    component: "orders".to_string(),
+                    schema_id: 1,
+                    ipc_bytes: small_ipc(),
+                    total_rows: 10,
+                    now_at_propose: 0,
+                },
+            )
+            .unwrap();
+        }
+        let poisoned = apply(
+            &db,
+            ConsensusCommand::PoisonBatch {
+                batch_id: 1,
+                now_at_propose: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                poisoned,
+                ConsensusResponse::BatchPoisoned { batch_id: 1, .. }
+            ),
+            "{poisoned:?}"
+        );
+
+        let (batches, claims, checkpoints, instances, meta) = dump_state(&db).unwrap();
+        let (fresh, _fresh_path) = temp_db();
+        restore_state(&fresh, batches, claims, checkpoints, instances, None, meta).unwrap();
+
+        let pending: Vec<u64> = {
+            let txn = fresh.begin_read().unwrap();
+            let table = txn.open_table(PENDING_BATCHES).unwrap();
+            table
+                .iter()
+                .unwrap()
+                .map(|item| item.unwrap().0.value())
+                .collect()
+        };
+        assert_eq!(pending, vec![2], "only the active batch is pending");
+        assert_eq!(
+            find_first_pending_batch(&fresh).unwrap(),
+            Some((2, (0, 10)))
+        );
+        assert_eq!(read_poisoned_batches(&fresh).unwrap(), vec![1]);
     }
 }

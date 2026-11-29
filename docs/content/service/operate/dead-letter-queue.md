@@ -420,7 +420,7 @@ schema, and a declared `field` is replaced.
 |---|---|
 | `workflow 'orders': dlq store 'mongodb' is not one of redb, kafka, nats` | Name one of the three stores. |
 | `workflow 'orders': source 'orders_in' sets on_corrupt="dlq" without a workflow 'dlq' block` | Declare a workflow `dlq` block, or switch the source's `on_corrupt` policy to `"drop"` or `"fail"`. |
-| `` mode "cluster" does not take a `dlq` block (workflow 'w'): a cluster workflow declares no sink node, so there is nothing to dead-letter `` | Delete the block. A cluster node writes through claims and checkpoints, not sinks. |
+| `workflow 'w': a registered-batch workflow declares no sink node, so there is nothing to dead-letter` | Delete the block, or add a `source` and a `sink` to make the workflow a cluster DAG, which takes a `dlq` block. |
 | `workflow 'orders' dlq "nats": source needs a mode block` | Add `source { mode kind="jetstream" ... }`. The NATS connector needs a mode named. |
 | `workflow 'orders' dlq "nats": source mode kind must be "jetstream"; core NATS is at-most-once and drops a letter published with no subscriber` | Use JetStream on both halves, or pick another store. |
 | `` no connector named 'redb' is registered (required by source 'orders/dlq'): that is a built-in connector this binary was built without, so rebuild or reinstall with `--features connector-redb`, or register your own connector under that name `` | Build with the connector the store needs. Both halves are built when the workflow is, so the message names whichever one is missing. |

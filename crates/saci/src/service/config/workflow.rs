@@ -972,17 +972,17 @@ impl WorkflowSpec {
         if matches!(mode, ServiceMode::Cluster { .. }) && self.is_registered_batch() {
             if let Some(w) = self.wasm.iter().find(|w| w.window.is_some()) {
                 return Err(SaciError::configuration(format!(
-                    "workflow '{wf}': cluster mode cannot honour wasm node '{}' window \
-                     block; cluster-mode windowing lives in the processor's own pipeline \
-                     (WindowedSystem + WindowAccumulator)",
+                    "workflow '{wf}': a registered-batch workflow cannot honour wasm node '{}' \
+                     window block; add a source and links to run it as a cluster DAG, or window \
+                     inside the processor's pipeline (WindowedSystem + WindowAccumulator)",
                     w.id
                 )));
             }
             if let Some(p) = self.plugin.iter().find(|p| p.window.is_some()) {
                 return Err(SaciError::configuration(format!(
-                    "workflow '{wf}': cluster mode cannot honour plugin node '{}' window \
-                     block; cluster-mode windowing lives in the processor's own pipeline \
-                     (WindowedSystem + WindowAccumulator)",
+                    "workflow '{wf}': a registered-batch workflow cannot honour plugin node '{}' \
+                     window block; add a source and links to run it as a cluster DAG, or window \
+                     inside the processor's pipeline (WindowedSystem + WindowAccumulator)",
                     p.id
                 )));
             }
@@ -1031,8 +1031,8 @@ impl WorkflowSpec {
             return Err(SaciError::configuration(
                 if matches!(mode, ServiceMode::Cluster { .. }) {
                     format!(
-                        "source connector '{}' never reaches EOF; mode \"cluster\" runs every \
-                         workflow continuously and cannot host it",
+                        "source connector '{}' never reaches EOF; mode \"cluster\" does not \
+                         host a live source",
                         live.connector
                     )
                 } else {

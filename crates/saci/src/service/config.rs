@@ -737,14 +737,16 @@ impl ServiceConfig {
         {
             if self.flow_control != FlowControlConfig::default() {
                 return Err(SaciError::configuration(
-                    "mode \"cluster\" does not take a `flow_control` block: a cluster workflow \
-                     declares no source node, so there is no admission to govern",
+                    "mode \"cluster\" does not take a `flow_control` block when every workflow \
+                     is a registered-batch workflow: a registered-batch workflow declares no \
+                     source node, so there is no admission to govern",
                 ));
             }
             if self.heal != HealConfig::default() {
                 return Err(SaciError::configuration(
-                    "mode \"cluster\" does not take a `heal` block: a cluster workflow \
-                     declares no source or sink node, so there is no connector to rebuild",
+                    "mode \"cluster\" does not take a `heal` block when every workflow is a \
+                     registered-batch workflow: a registered-batch workflow declares no source \
+                     or sink node, so there is no connector to rebuild",
                 ));
             }
         }
@@ -1874,6 +1876,40 @@ workflow "w" {
 
     #[cfg(feature = "wasm-host")]
     #[test]
+    fn flow_control_refusal_names_registered_batch() {
+        let err = cluster_doc(
+            "flow_control { start_rows 8192 }\n",
+            "workflow \"w\" {\n    wasm \"p\" path=\"p.wasm\"\n}\n",
+        )
+        .validate()
+        .expect_err("a registered-batch-only cluster must refuse a flow_control block")
+        .to_string();
+        assert!(
+            err.contains("when every workflow is a registered-batch workflow"),
+            "the refusal must say which workflows leave the block idle: {err}"
+        );
+    }
+
+    #[cfg(feature = "connector-tcp")]
+    #[test]
+    fn a_cluster_dag_with_a_live_source_is_rejected() {
+        let err = cluster_doc(
+            "",
+            "workflow \"d\" {\n    source \"ticks\" connector=\"tcp\" component=\"X\"\n    \
+             sink \"out\" connector=\"noop\" component=\"X\"\n    \
+             link from=\"ticks\" to=\"out\"\n}\n",
+        )
+        .validate()
+        .expect_err("mode cluster must refuse a live source")
+        .to_string();
+        assert!(
+            err.contains("mode \"cluster\" does not host a live source"),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(feature = "wasm-host")]
+    #[test]
     fn a_cluster_config_with_a_dlq_block_is_rejected() {
         let raw = r#"
 mode "cluster"
@@ -2629,5 +2665,40 @@ workflow "w" {
 }
 "#;
         assert!(parse(ok_dynamic).unwrap().validate().is_ok());
+
+        // KDL parsing already demands a `peer` node, so a programmatically
+        // built config is the only way to reach this refusal.
+        let mut no_peer = parse(ok_dynamic).unwrap();
+        if let ServiceMode::Cluster { config } = &mut no_peer.mode {
+            config.peers.clear();
+        }
+        let err = no_peer.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("cluster mode requires at least one peer"),
+            "{err}"
+        );
+
+        let unlisted_without_listen = r#"
+mode "cluster"
+node id=3 data_dir="/tmp/saci-3"
+cluster {
+    bootstrap #false
+    peer id=1 addr="127.0.0.1:9001"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        let err = parse(unlisted_without_listen)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "node id 3 is not listed in cluster.peers and cluster.listen_addr is not set"
+            ),
+            "{err}"
+        );
     }
 }

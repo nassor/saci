@@ -159,15 +159,19 @@ pub trait PartitionSource: Send + Sync {
     ///
     /// [`DistributedRunner`](crate::distributed::runner::DistributedRunner)
     /// calls it after `RunnerConfig::max_claim_releases` consecutive releases
-    /// of the batch's claims. The default implementation does nothing, which
-    /// suits a source with no poison state; the runner still backs off between
-    /// releases.
+    /// of the batch's claims. The default implementation cannot poison and
+    /// returns an error, which the runner logs; the batch stays claimable and
+    /// the runner keeps backing off between releases. A source that keeps
+    /// batches overrides it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the store cannot record the poisoning.
+    /// Returns an error when the store cannot record the poisoning, and always
+    /// from the default implementation.
     async fn poison_batch(&self, _batch_id: u64) -> SaciResult<()> {
-        Ok(())
+        Err(crate::SaciError::configuration(
+            "this partition source cannot poison batches",
+        ))
     }
 
     /// Load the rows `claim` covers from the master batch this store holds.

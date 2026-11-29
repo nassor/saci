@@ -40,6 +40,7 @@ use crate::distributed::consensus::state_machine::{
     MasterBatchRecord, apply as sm_apply,
     find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id, find_first_pending_batch,
     read_checkpoint as sm_read_checkpoint, read_master_batch as sm_read_master_batch,
+    read_poisoned_batches as sm_read_poisoned_batches,
     read_rebalanced_width as sm_read_rebalanced_width,
 };
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse};
@@ -480,6 +481,27 @@ impl RedbSharedStore {
         }
     }
 
+    /// The batch ids `PoisonBatch` disqualified, read from this node's replica,
+    /// in ascending order. One short blocking read of a metadata key, so a
+    /// synchronous caller can take it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local replica cannot be read.
+    pub fn poisoned_batches(&self) -> SaciResult<Vec<u64>> {
+        match self {
+            Self::SingleNode(s) => sm_read_poisoned_batches(&s.db),
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => {
+                let db = m
+                    .read_db
+                    .lock()
+                    .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+                sm_read_poisoned_batches(&db)
+            }
+        }
+    }
+
     /// Lease, in milliseconds, that this store grants a claim it hands out.
     ///
     /// Set by [`with_lease_ttl_millis`](Self::with_lease_ttl_millis), otherwise
@@ -593,6 +615,11 @@ impl PartitionSource for RedbSharedStore {
                         let delay = Duration::from_millis(base_ms + jitter_ms);
                         tokio::time::sleep(delay).await;
                         continue;
+                    }
+                    // A lagging replica offered a batch the leader has
+                    // poisoned; the runner idles and asks again.
+                    if message.ends_with("is poisoned") {
+                        return Ok(None);
                     }
                     return Err(SaciError::generic(format!(
                         "claim_next_batch hard failure: {message}"

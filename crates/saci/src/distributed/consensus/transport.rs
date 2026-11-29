@@ -336,4 +336,31 @@ mod tests {
             "encode error must map to Unreachable, got: {rpc_err:?}"
         );
     }
+
+    /// The largest payload the exchange routes, carried by an envelope with
+    /// 256-byte ids and every number at its widest, still fits one frame.
+    #[cfg(feature = "distributed-raft")]
+    #[test]
+    fn max_exchange_payload_fits_one_frame() {
+        use crate::distributed::exchange::{ExchangeEnvelope, MAX_EXCHANGE_IPC_BYTES};
+
+        let id = "x".repeat(256);
+        let env = ExchangeEnvelope {
+            workflow_id: id.clone(),
+            stage_id: id.clone(),
+            component: id,
+            source_node_id: u64::MAX,
+            sender_epoch: u64::MAX,
+            ring_hash: u64::MAX,
+            target_ordinal: u32::MAX,
+            sequence: u64::MAX,
+            ipc_bytes: std::sync::Arc::new(vec![0xff; MAX_EXCHANGE_IPC_BYTES]),
+        };
+        let frame = serde_json::to_vec(&super::wire::RpcEnvelope::ExchangeBatch(env)).unwrap();
+        assert!(
+            frame.len() <= MAX_FRAME_BYTES,
+            "{} > {MAX_FRAME_BYTES}",
+            frame.len()
+        );
+    }
 }
