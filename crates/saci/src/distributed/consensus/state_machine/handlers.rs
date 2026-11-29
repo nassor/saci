@@ -14,6 +14,6 @@ pub(super) mod claim;
 pub(super) use batch::{apply_poison_batch, apply_register_master_batch};
 pub(super) use checkpoint::apply_checkpoint;
 pub(super) use claim::{
-    apply_ack_claim, apply_claim_row_range, apply_heartbeat, apply_reclaim_expired,
-    apply_release_claim, apply_renew_claim,
+    apply_ack_claim, apply_claim_row_range, apply_heartbeat, apply_rebalance_partitions,
+    apply_reclaim_expired, apply_release_claim, apply_renew_claim,
 };

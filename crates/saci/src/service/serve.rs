@@ -254,6 +254,11 @@ pub async fn serve(
         .collect();
     let lifecycle = control_enabled.then(|| Arc::new(lifecycle_builder.build()));
 
+    #[cfg(feature = "service-cluster")]
+    let cluster_controller_slot: Arc<
+        std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>,
+    > = Arc::default();
+
     let state = ServiceState {
         node_id: config.node.id,
         node_name: config.node.name.clone(),
@@ -271,6 +276,8 @@ pub async fn serve(
             (!dlq_registry.is_empty()).then_some(dlq_registry.clone())
         },
         lineage: Some(lineage.clone()),
+        #[cfg(feature = "service-cluster")]
+        cluster: cluster_controller_slot.clone(),
     };
 
     let watchdog_handle = spawn_watchdog(state.clone(), coord.child());
@@ -371,13 +378,19 @@ pub async fn serve(
             #[cfg(feature = "service-cluster")]
             ServiceMode::Cluster { .. } => {
                 drop(lineage);
-                let (b, cancel_child, _channels) = items
-                    .into_iter()
-                    .next()
-                    .expect("cluster mode config validation guarantees exactly one workflow");
-                crate::service::run_cluster(b, &initial_config, cancel_child)
-                    .await
-                    .map(|_| ())
+                let cluster_cancel = items
+                    .first()
+                    .map(|(_, cancel_child, _)| cancel_child.clone())
+                    .unwrap_or_else(|| coord_root.child_token());
+                let workflows: Vec<_> = items.into_iter().map(|(b, _, _)| b).collect();
+                crate::service::run_cluster_workflows(
+                    workflows,
+                    &initial_config,
+                    cluster_cancel,
+                    Some(cluster_controller_slot),
+                )
+                .await
+                .map(|_| ())
             }
             // `service`-only build: the config parses, so the refusal names
             // the feature instead of reporting `mode` as an unknown value.

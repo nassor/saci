@@ -124,7 +124,7 @@ pub use builder::{
     ServiceBuilder, WorkflowFactory, rebuild_blocker,
 };
 #[cfg(feature = "service-cluster")]
-pub use cluster::{ClusterStats, run_cluster};
+pub use cluster::{ClusterController, ClusterStats, run_cluster, run_cluster_workflows};
 #[cfg(feature = "service")]
 pub use config::{
     ClusterConfig, CodecEncryptionConfig, CodecSpec, CorruptRecordPolicy, CronSchedule,

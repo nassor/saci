@@ -11,10 +11,10 @@ use crate::dataset::intern_component_name;
 use crate::error::{SaciError, SaciResult};
 use crate::operators::{
     AggregateOp, AggregateSpec, BranchRule, DataQualityState, DataQualitySystem, DeduplicateState,
-    DeduplicateSystem, FilterSystem, GroupBySystem, IntervalJoinState, IntervalJoinSystem, JoinKey,
-    JoinKind, JoinSystem, KeepPolicy, LookupJoinState, LookupJoinSystem, ProjectSystem,
-    QualityFailureAction, QualityRule, RouteMode, RouteSystem, SortKey, SortSystem, SqlSystem,
-    TopNSystem, UnnestSystem,
+    DeduplicateSystem, ExchangeSystem, FilterSystem, GroupBySystem, IntervalJoinState,
+    IntervalJoinSystem, JoinKey, JoinKind, JoinSystem, KeepPolicy, LookupJoinState,
+    LookupJoinSystem, ProjectSystem, QualityFailureAction, QualityRule, RouteMode, RouteSystem,
+    SortKey, SortSystem, SqlSystem, TopNSystem, UnnestSystem,
 };
 #[cfg(feature = "windows")]
 use crate::operators::{WindowAggregateState, WindowAggregateSystem, WindowColumns};
@@ -423,6 +423,60 @@ fn build_operator_pipeline(
                     } else {
                         pipeline.data_mut().set_output_schema(dst, out_schema);
                     }
+                }
+            }
+            pipeline = pipeline.system(sys);
+        }
+        "exchange" | "repartition" | "shuffle" => {
+            check_allowed_keys(cfg, &["mode", "keys", "partitions", "target_ordinal"], &ctx)?;
+            let src = req_endpoint(spec.component.as_deref(), "component", &ctx)?;
+            let dst = spec.into.as_deref().unwrap_or(src);
+            let keys = opt_ident_list(cfg, "keys");
+            let default_mode = if keys.is_empty() {
+                "round_robin"
+            } else {
+                "hash"
+            };
+            let mode_raw = opt_str(cfg, "mode").unwrap_or_else(|| default_mode.to_string());
+            let partition_mode = match mode_raw.to_ascii_lowercase().as_str() {
+                "hash" => crate::partition::PartitionMode::Hash { keys },
+                "round_robin" | "round-robin" => crate::partition::PartitionMode::RoundRobin,
+                "broadcast" => crate::partition::PartitionMode::Broadcast,
+                "gather" => {
+                    let target_ordinal = opt_usize(cfg, "target_ordinal", &ctx)?
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            SaciError::configuration(format!(
+                                "{ctx}: 'target_ordinal' exceeds u32::MAX"
+                            ))
+                        })?
+                        .unwrap_or(0);
+                    crate::partition::PartitionMode::Gather { target_ordinal }
+                }
+                other => {
+                    return Err(SaciError::configuration(format!(
+                        "{ctx}: invalid exchange mode '{other}' (expected hash, round_robin, broadcast, or gather)"
+                    )));
+                }
+            };
+            let mut sys =
+                ExchangeSystem::new(src, dst, partition_mode)?.with_stage_id(spec.id.clone());
+            if let Some(parts) = opt_usize(cfg, "partitions", &ctx)? {
+                let width = u32::try_from(parts).map_err(|_| {
+                    SaciError::configuration(format!("{ctx}: 'partitions' exceeds u32::MAX"))
+                })?;
+                if width == 0 {
+                    return Err(SaciError::configuration(format!(
+                        "{ctx}: 'partitions' must be >= 1"
+                    )));
+                }
+                sys = sys.with_partitions(width);
+            }
+            if let Some(in_schema) = schemas.and_then(|m| m.get(src)) {
+                register_if_absent(&mut pipeline, src, in_schema.clone())?;
+                if dst != src {
+                    register_if_absent(&mut pipeline, dst, in_schema.clone())?;
                 }
             }
             pipeline = pipeline.system(sys);

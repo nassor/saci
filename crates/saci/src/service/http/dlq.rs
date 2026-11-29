@@ -230,6 +230,8 @@ workflow "plain" {
             lifecycle: None,
             dlq,
             lineage: None,
+            #[cfg(feature = "service-cluster")]
+            cluster: Arc::default(),
         }
     }
 

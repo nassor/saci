@@ -239,6 +239,12 @@ fn default_lease_ttl() -> u64 {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+fn is_true(value: &bool) -> bool {
+    *value
+}
+fn default_auto_rebalance() -> bool {
+    true
+}
 fn is_default_election_timeout(value: &u64) -> bool {
     *value == default_election_timeout()
 }
@@ -301,6 +307,18 @@ pub struct ClusterConfig {
         skip_serializing_if = "is_default_snapshot_log_interval"
     )]
     pub snapshot_log_interval: u64,
+    /// Optional Raft listen socket address for nodes joining an existing
+    /// cluster dynamically when not listed in the initial `peer` table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// Automatically rebalance partition claims and window accumulator shards
+    /// when Raft membership changes (defaults to `true`).
+    #[serde(
+        default = "default_auto_rebalance",
+        deserialize_with = "de_bool_flexible",
+        skip_serializing_if = "is_true"
+    )]
+    pub auto_rebalance: bool,
 }
 
 /// Which runtime mode the service runs in.

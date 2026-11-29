@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "distributed-raft")]
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse, SaciTypeConfig};
+#[cfg(feature = "distributed-raft")]
+use crate::distributed::exchange::ExchangeEnvelope;
 
 use super::MAX_FRAME_BYTES;
 
@@ -43,6 +45,30 @@ pub(crate) enum RpcEnvelope {
     ///
     /// Sits at the end of the enum to keep wire-format compatibility with older nodes.
     ProposalForward { command: ConsensusCommand },
+    /// Direct peer-to-peer Arrow IPC exchange batch (bypasses Raft log).
+    ExchangeBatch(ExchangeEnvelope),
+    /// Dynamic cluster join request sent to a node (forwarded to leader if needed).
+    ClusterJoin {
+        node_id: u64,
+        addr: String,
+        voter: bool,
+    },
+    /// Dynamic cluster leave request sent to a node (forwarded to leader if needed).
+    ClusterLeave { node_id: u64 },
+}
+
+/// Wire snapshot of live Raft cluster membership returned by join/leave RPCs.
+#[cfg(feature = "distributed-raft")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMembershipWire {
+    /// Active voting members `(node_id, addr)`.
+    pub voters: Vec<(u64, String)>,
+    /// Active learner members `(node_id, addr)`.
+    pub learners: Vec<(u64, String)>,
+    /// Current leader node ID, if known.
+    pub leader_id: Option<u64>,
+    /// Current Raft term.
+    pub term: u64,
 }
 
 /// A single data chunk within a snapshot transfer.
@@ -95,6 +121,16 @@ pub(crate) enum RpcResponse {
     /// Exactly one of `ok` and `err` is `Some`.
     ProposalResult {
         ok: Option<ConsensusResponse>,
+        err: Option<String>,
+    },
+    /// Acknowledgement for a direct peer-to-peer [`RpcEnvelope::ExchangeBatch`].
+    ExchangeAck {
+        rows_ingested: u32,
+        err: Option<String>,
+    },
+    /// Result of [`RpcEnvelope::ClusterJoin`] / [`RpcEnvelope::ClusterLeave`].
+    ClusterMembershipResult {
+        ok: Option<ClusterMembershipWire>,
         err: Option<String>,
     },
 }

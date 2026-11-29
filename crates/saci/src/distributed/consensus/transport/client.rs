@@ -12,10 +12,11 @@ use std::collections::VecDeque;
 use std::io;
 #[cfg(feature = "distributed-raft")]
 use std::io::Cursor;
+use std::sync::Arc;
+#[cfg(feature = "distributed-raft")]
+use std::sync::LazyLock;
 #[cfg(feature = "distributed-raft")]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "distributed-raft")]
-use std::sync::{Arc, LazyLock};
 #[cfg(feature = "distributed-raft")]
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse, 
 use crate::{SaciError, SaciResult};
 
 #[cfg(feature = "distributed-raft")]
-use super::wire::{read_frame, write_frame};
+use super::wire::{ClusterMembershipWire, read_frame, write_frame};
 #[cfg(feature = "distributed-raft")]
 use super::{
     CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES,
@@ -47,6 +48,8 @@ use super::{
     RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse, SNAPSHOT_CHUNK_BYTES, SnapshotChunkMsg,
     SnapshotFinalMsg, TransportError,
 };
+#[cfg(feature = "distributed-raft")]
+use crate::distributed::exchange::ExchangeEnvelope;
 
 // ── Per-peer connection pool ───────────────────────────────────────────────────
 
@@ -519,41 +522,63 @@ async fn get_forward_pool(addr: &str) -> Arc<PeerPool> {
 /// Returns a [`SaciError`] if the connection fails, the write/read times out,
 /// or the leader returns an error response.
 #[cfg(feature = "distributed-raft")]
-pub(crate) async fn forward_proposal(
+async fn send_pooled_rpc(
     addr: &str,
-    cmd: ConsensusCommand,
-) -> SaciResult<ConsensusResponse> {
+    envelope: &RpcEnvelope,
+    read_timeout: Duration,
+    label: &str,
+) -> SaciResult<RpcResponse> {
     let pool = get_forward_pool(addr).await;
 
     let mut stream = pool
         .acquire()
         .await
-        .map_err(|e| SaciError::generic(format!("forward_proposal: connect to {addr}: {e:?}")))?;
+        .map_err(|e| SaciError::generic(format!("{label}: connect to {addr}: {e:?}")))?;
 
-    let envelope = RpcEnvelope::ProposalForward { command: cmd };
-    let bytes = serde_json::to_vec(&envelope)
-        .map_err(|e| SaciError::generic(format!("forward_proposal: serialize envelope: {e}")))?;
+    let bytes = serde_json::to_vec(envelope)
+        .map_err(|e| SaciError::generic(format!("{label}: serialize envelope: {e}")))?;
 
     tokio::time::timeout(RPC_WRITE_TIMEOUT, write_frame(&mut stream, &bytes))
         .await
-        .map_err(|_| SaciError::generic(format!("forward_proposal: write timeout to {addr}")))?
-        .map_err(|e| SaciError::generic(format!("forward_proposal: write frame: {e}")))?;
+        .map_err(|_| SaciError::generic(format!("{label}: write timeout to {addr}")))?
+        .map_err(|e| SaciError::generic(format!("{label}: write frame: {e}")))?;
 
-    let raw = tokio::time::timeout(PROPOSAL_FORWARD_READ_TIMEOUT, read_frame(&mut stream))
+    let raw = tokio::time::timeout(read_timeout, read_frame(&mut stream))
         .await
-        .map_err(|_| SaciError::generic(format!("forward_proposal: read timeout from {addr}")))?
-        .map_err(|e| SaciError::generic(format!("forward_proposal: read frame: {e}")))?
-        .ok_or_else(|| {
-            SaciError::generic(format!("forward_proposal: connection reset by {addr}"))
-        })?;
+        .map_err(|_| SaciError::generic(format!("{label}: read timeout from {addr}")))?
+        .map_err(|e| SaciError::generic(format!("{label}: read frame: {e}")))?
+        .ok_or_else(|| SaciError::generic(format!("{label}: connection reset by {addr}")))?;
 
     // Return the stream to the pool on success path.
     pool.release(stream).await;
 
-    let resp: RpcResponse = serde_json::from_slice(&raw)
-        .map_err(|e| SaciError::generic(format!("forward_proposal: response decode: {e}")))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| SaciError::generic(format!("{label}: response decode: {e}")))
+}
 
-    match resp {
+/// Forward a [`ConsensusCommand`] to the leader at `addr` (`"host:port"`).
+///
+/// Uses [`CONNECT_TIMEOUT`] for the TCP connect, [`RPC_WRITE_TIMEOUT`] for
+/// the frame write, and [`PROPOSAL_FORWARD_READ_TIMEOUT`] for the response read.
+///
+/// # Errors
+///
+/// Returns a [`SaciError`] if the connection fails, the write/read times out,
+/// or the leader returns an error response.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn forward_proposal(
+    addr: &str,
+    cmd: ConsensusCommand,
+) -> SaciResult<ConsensusResponse> {
+    let envelope = RpcEnvelope::ProposalForward { command: cmd };
+    match send_pooled_rpc(
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        "forward_proposal",
+    )
+    .await?
+    {
         RpcResponse::ProposalResult {
             ok: Some(result), ..
         } => Ok(result),
@@ -572,7 +597,98 @@ pub(crate) async fn forward_proposal(
     }
 }
 
-/// Factory that creates [`TcpNetwork`] instances for each cluster peer.
+/// Send one peer-to-peer Arrow IPC exchange batch directly to `addr`.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn send_exchange_batch(addr: &str, env: ExchangeEnvelope) -> SaciResult<u32> {
+    let envelope = RpcEnvelope::ExchangeBatch(env);
+    match send_pooled_rpc(
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        "send_exchange_batch",
+    )
+    .await?
+    {
+        RpcResponse::ExchangeAck {
+            rows_ingested,
+            err: None,
+        } => Ok(rows_ingested),
+        RpcResponse::ExchangeAck { err: Some(msg), .. } => Err(SaciError::generic(format!(
+            "send_exchange_batch: peer error: {msg}"
+        ))),
+        RpcResponse::Error(msg) => Err(SaciError::generic(format!(
+            "send_exchange_batch: server error: {msg}"
+        ))),
+        other => Err(SaciError::generic(format!(
+            "send_exchange_batch: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Request a remote leader at `addr` to add `(node_id, peer_addr)` to Raft membership.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn request_cluster_join(
+    addr: &str,
+    node_id: u64,
+    peer_addr: String,
+    voter: bool,
+) -> SaciResult<ClusterMembershipWire> {
+    let envelope = RpcEnvelope::ClusterJoin {
+        node_id,
+        addr: peer_addr,
+        voter,
+    };
+    match send_pooled_rpc(
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        "request_cluster_join",
+    )
+    .await?
+    {
+        RpcResponse::ClusterMembershipResult { ok: Some(wire), .. } => Ok(wire),
+        RpcResponse::ClusterMembershipResult { err: Some(msg), .. } => Err(SaciError::generic(
+            format!("request_cluster_join: leader returned error: {msg}"),
+        )),
+        RpcResponse::Error(msg) => Err(SaciError::generic(format!(
+            "request_cluster_join: server error: {msg}"
+        ))),
+        other => Err(SaciError::generic(format!(
+            "request_cluster_join: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Request a remote leader at `addr` to remove `node_id` from Raft membership.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn request_cluster_leave(
+    addr: &str,
+    node_id: u64,
+) -> SaciResult<ClusterMembershipWire> {
+    let envelope = RpcEnvelope::ClusterLeave { node_id };
+    match send_pooled_rpc(
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        "request_cluster_leave",
+    )
+    .await?
+    {
+        RpcResponse::ClusterMembershipResult { ok: Some(wire), .. } => Ok(wire),
+        RpcResponse::ClusterMembershipResult { err: Some(msg), .. } => Err(SaciError::generic(
+            format!("request_cluster_leave: leader returned error: {msg}"),
+        )),
+        RpcResponse::Error(msg) => Err(SaciError::generic(format!(
+            "request_cluster_leave: server error: {msg}"
+        ))),
+        other => Err(SaciError::generic(format!(
+            "request_cluster_leave: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Factory that creates [`TcpNetwork`] instances for each cluster peer, backed
+/// by a shared dynamic `node_id -> addr` lookup table.
 ///
 /// Peer addresses are stored as `"host:port"` strings and resolved via DNS lazily at
 /// connection time. Docker Compose service names such as `"node2:9002"` are therefore
@@ -580,7 +696,7 @@ pub(crate) async fn forward_proposal(
 #[cfg_attr(not(feature = "distributed-raft"), allow(dead_code))]
 pub struct TcpNetworkFactory {
     /// Peer addresses as `"host:port"` strings (may be hostnames or IPs).
-    peers: HashMap<u64, String>,
+    peers: Arc<std::sync::RwLock<HashMap<u64, String>>>,
     /// Per-RPC read-response timeout. Defaults to [`RPC_READ_TIMEOUT`].
     #[cfg(feature = "distributed-raft")]
     pub rpc_read_timeout: Duration,
@@ -588,11 +704,7 @@ pub struct TcpNetworkFactory {
 
 impl TcpNetworkFactory {
     pub fn new(peers: HashMap<u64, String>) -> Self {
-        Self {
-            peers,
-            #[cfg(feature = "distributed-raft")]
-            rpc_read_timeout: RPC_READ_TIMEOUT,
-        }
+        Self::with_shared_peers(Arc::new(std::sync::RwLock::new(peers)))
     }
 
     #[cfg(feature = "distributed-raft")]
@@ -601,10 +713,38 @@ impl TcpNetworkFactory {
             .iter()
             .map(|(id, node)| (*id, node.addr.clone()))
             .collect();
+        Self::new(peers)
+    }
+
+    /// Construct a network factory backed by a shared dynamic peer address map.
+    pub fn with_shared_peers(peers: Arc<std::sync::RwLock<HashMap<u64, String>>>) -> Self {
         Self {
             peers,
+            #[cfg(feature = "distributed-raft")]
             rpc_read_timeout: RPC_READ_TIMEOUT,
         }
+    }
+
+    /// Return the shared dynamic peer address table.
+    #[must_use]
+    pub fn shared_peers(&self) -> Arc<std::sync::RwLock<HashMap<u64, String>>> {
+        Arc::clone(&self.peers)
+    }
+
+    /// Insert or update a peer's address in the shared lookup table.
+    pub fn upsert_peer(&self, node_id: u64, addr: String) {
+        self.peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node_id, addr);
+    }
+
+    /// Remove a peer from the shared lookup table.
+    pub fn remove_peer(&self, node_id: u64) {
+        self.peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&node_id);
     }
 }
 
@@ -613,10 +753,12 @@ impl RaftNetworkFactory<SaciTypeConfig> for TcpNetworkFactory {
     type Network = TcpNetwork;
 
     async fn new_client(&mut self, target: u64, node: &BasicNode) -> TcpNetwork {
-        // Use the pre-stored address (from factory config) if available;
+        // Use the pre-stored address (from factory config / live join) if available;
         // fall back to the address advertised in the Raft BasicNode.
         let addr = self
             .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&target)
             .cloned()
             .unwrap_or_else(|| node.addr.clone());

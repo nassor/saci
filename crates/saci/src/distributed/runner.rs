@@ -21,6 +21,8 @@
 //! native pipeline, `processor.batch` for a processor component or a native
 //! plugin.
 
+#[cfg(feature = "windows")]
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio_util::sync::CancellationToken;
@@ -42,7 +44,7 @@ use crate::pipeline::Pipeline;
 pub use crate::partition::KeyPartition;
 
 /// Configuration for an [`DistributedRunner`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunnerConfig {
     /// Unique identifier for this runner instance.
     pub instance_id: Uuid,
@@ -68,6 +70,30 @@ pub struct RunnerConfig {
     /// every runner process every row.
     #[cfg(feature = "windows")]
     pub partition_mask: Option<KeyPartition>,
+    /// Optional dynamic partition provider evaluated per claimed batch so
+    /// membership changes immediately re-shard accumulator ownership.
+    #[cfg(feature = "windows")]
+    pub dynamic_partition: Option<Arc<dyn Fn() -> KeyPartition + Send + Sync>>,
+}
+
+impl std::fmt::Debug for RunnerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RunnerConfig");
+        s.field("instance_id", &self.instance_id)
+            .field("checkpoint_strategy", &self.checkpoint_strategy)
+            .field("schema_id", &self.schema_id)
+            .field("max_batches", &self.max_batches)
+            .field(
+                "lease_renewal_check_interval_millis",
+                &self.lease_renewal_check_interval_millis,
+            )
+            .field("workflow_id", &self.workflow_id)
+            .field("processor_id", &self.processor_id);
+        #[cfg(feature = "windows")]
+        s.field("partition_mask", &self.partition_mask)
+            .field("dynamic_partition", &self.dynamic_partition.is_some());
+        s.finish()
+    }
 }
 
 impl Default for RunnerConfig {
@@ -82,6 +108,8 @@ impl Default for RunnerConfig {
             processor_id: String::new(),
             #[cfg(feature = "windows")]
             partition_mask: None,
+            #[cfg(feature = "windows")]
+            dynamic_partition: None,
         }
     }
 }
@@ -230,56 +258,101 @@ where
 
             let mut partition_data = world_factory();
 
+            // Auto-hydrate claimed row-range payloads from the backing store
+            // when the caller's world factory provides an empty shell Dataset.
+            if partition_data.rows() == 0
+                && let Ok(Some((_, claimed_batch))) =
+                    self.store.load_claimed_batch(claim.claim_id).await
+            {
+                let _ = partition_data.register_schema(&claim.component, claimed_batch.schema());
+                let _ = partition_data.set_batch_named(&claim.component, claimed_batch);
+            }
+
             #[cfg(all(feature = "windows", feature = "distributed"))]
             {
-                if let Some(kp) = self.config.partition_mask {
+                let active_kp = self
+                    .config
+                    .dynamic_partition
+                    .as_ref()
+                    .map(|f| f())
+                    .or(self.config.partition_mask);
+                if let Some(kp) = active_kp {
                     partition_data.insert_resource(kp);
                 }
 
                 use crate::component::Component as _;
-                use crate::distributed::accumulator_store::load_accumulator_state;
+                use crate::distributed::accumulator_store::{
+                    load_accumulator_state, partition_accumulator_claim_id,
+                };
                 use crate::windows::WindowAccumulator;
 
                 // Load under the claim that last wrote an accumulator
-                // checkpoint, mirroring the processor-state chain; a fresh
-                // claim starts cold: its own id has no checkpoint yet.
-                match accumulator_claim_id {
-                    None => {}
+                // checkpoint, mirroring the processor-state chain; if no prior
+                // claim exists (or none matched yet after a rebalance), fall back
+                // to the partition's deterministic rebalanced shard checkpoint.
+                let loaded_acc = match accumulator_claim_id {
+                    None => {
+                        if let Some(kp) = active_kp {
+                            load_accumulator_state(
+                                &self.store,
+                                partition_accumulator_claim_id(kp.instance_ordinal),
+                            )
+                            .await
+                        } else {
+                            Ok(None)
+                        }
+                    }
                     Some(prior_id) => match load_accumulator_state(&self.store, prior_id).await {
-                        Ok(Some(batch)) => {
-                            if partition_data
-                                .batch_named(WindowAccumulator::name())
-                                .is_ok()
-                            {
-                                let rows =
-                                    WindowAccumulator::from_record_batch(&batch).map_err(|e| {
-                                        SaciError::generic(format!(
-                                            "DistributedRunner: failed to decode accumulator: {e}"
-                                        ))
-                                    })?;
-                                partition_data
-                                        .append::<WindowAccumulator>(&rows)
-                                        .map_err(|e| {
-                                            SaciError::generic(format!(
-                                                "DistributedRunner: failed to restore accumulator rows: {e}"
-                                            ))
-                                        })?;
+                        Ok(Some(batch)) => Ok(Some(batch)),
+                        Ok(None) => {
+                            if let Some(kp) = active_kp {
+                                load_accumulator_state(
+                                    &self.store,
+                                    partition_accumulator_claim_id(kp.instance_ordinal),
+                                )
+                                .await
+                            } else {
+                                Ok(None)
                             }
                         }
-                        Ok(None) => {}
-                        Err(_e) => {
-                            #[cfg(feature = "tracing")]
-                            tracing::error!(
-                                parent: &batch_span,
-                                workflow = %self.config.workflow_id,
-                                claim_id = %claim.claim_id,
-                                error = %_e,
-                                "accumulator load failed; releasing claim for retry"
-                            );
-                            Self::release_with_log(&self.store, &claim).await;
-                            continue;
-                        }
+                        Err(e) => Err(e),
                     },
+                };
+
+                match loaded_acc {
+                    Ok(Some(batch)) => {
+                        if partition_data
+                            .batch_named(WindowAccumulator::name())
+                            .is_ok()
+                        {
+                            let rows =
+                                WindowAccumulator::from_record_batch(&batch).map_err(|e| {
+                                    SaciError::generic(format!(
+                                        "DistributedRunner: failed to decode accumulator: {e}"
+                                    ))
+                                })?;
+                            partition_data
+                                .append::<WindowAccumulator>(&rows)
+                                .map_err(|e| {
+                                    SaciError::generic(format!(
+                                        "DistributedRunner: failed to restore accumulator rows: {e}"
+                                    ))
+                                })?;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_e) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            parent: &batch_span,
+                            workflow = %self.config.workflow_id,
+                            claim_id = %claim.claim_id,
+                            error = %_e,
+                            "accumulator load failed; releasing claim for retry"
+                        );
+                        Self::release_with_log(&self.store, &claim).await;
+                        continue;
+                    }
                 }
             }
 

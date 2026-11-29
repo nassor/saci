@@ -271,15 +271,22 @@ Key types:
   unreplicated store the standalone and stream runners persist through. `mode "cluster"` rejects
   a `store` block, because a cluster node's state is the raft-replicated `cluster-app.redb` under
   `node.data_dir`
-- `WorkflowSpec`: one declared workflow (standalone may declare several; cluster mode takes
-  exactly one). Declares `codec`, `source` (with optional `on_corrupt` and `schema_evolution`), `wasm`,
+- `ClusterConfig` (`mode.rs`): `peer` entries, `bootstrap`, `lease_ttl_ms`, `election_timeout_ms`,
+  `heartbeat_interval_ms`, `snapshot_log_interval`, optional `listen_addr` (allows dynamic
+  joiners omitted from the initial `peer` table), and `auto_rebalance` (defaults to `true`,
+  triggering automatic accumulator re-sharding when voter membership changes).
+- `WorkflowSpec`: one or more declared workflows (both standalone and cluster mode allow multiple
+  workflows). Declares `codec`, `source` (with optional `on_corrupt` and `schema_evolution`), `wasm`,
   `plugin`, `operator` (`OperatorSpec`), and `sink` nodes (each with a mandatory id and an optional
-  name), plus `link` nodes carrying `from`, `to`, optional `branch`, and optional `schema_evolution`
+  name), plus `link` nodes carrying `from`, `to`, optional `branch`, optional `schema_evolution`,
+  and optional `partition_by` (`PartitionBySpec`: shorthand string or structured `{ mode, keys, target_ordinal }`
+  resolved to `BuiltEdge::partition_by: Option<PartitionMode>`)
   (`workflow.schema_evolution` sets the workflow-wide default `EvolutionPolicy`: `strict`,
   `additive`, `compatible`). `operator` nodes run native Arrow operators (`sql`, `filter`,
   `project`, `group_by`, `window`, `route` / `branch`, `quality` / `assert` with optional
   `on_violation`, `quarantine_into`, `diagnostics`, and bounded `max_keys` on stateful `unique`,
-  `sort`, `top_n`, `unnest`, `join`, `interval_join`, `lookup_join`, `deduplicate`) built by
+  `sort`, `top_n`, `unnest`, `join`, `interval_join`, `lookup_join`, `deduplicate`, and
+  `exchange` / `repartition` / `shuffle` backed by `ExchangeSystem`) built by
   `src/service/operator_builder.rs` (`connector = "operator:<kind>"`) with automatic in-memory
   state carry in standalone runs for stateful kinds and per-branch `BranchPayloads` row-split
   delivery via `RuntimeOutput`. Source-side corrupt records drained under `on_corrupt="dlq"` are
@@ -301,12 +308,13 @@ Key types:
   file. `WorkflowSpec::validate` enforces the load-time graph rules: unique/charset-valid ids,
   every `link` naming a declared node, the graph is acyclic, every source has an outbound link
   and every sink an inbound one, a processor may be fed by any mix of sources and processors
-  (the fan-in merge that windowing processors rely on), cluster mode declares exactly one
-  processor and no source/sink/link, `run "stream"` declares at least one source
+  (the fan-in merge that windowing processors rely on), `run "stream"` declares at least one source
   (pulled round-robin), no source outside stream mode is one that never reaches EOF, and every
-  `window` block is geometrically sane. Rule 17 and the cluster-mode window refusal in rule 10
-  run whether or not this build carries the node's host or the windowing engine, since a bad
-  geometry, and a window block cluster mode cannot honour, are defects in the file either way.
+  `window` block is geometrically sane. Rule 17 runs whether or not this build carries the node's
+  host or the windowing engine, since a bad geometry is a defect in the file either way. Cluster
+  mode validates both legacy single-processor configs and full multi-node source ->
+  operator/processor -> sink DAGs across one or more workflows (still refusing per-workflow `run`
+  nodes and the top-level `store` block).
   The check that a window's time field is carried by every component delivered to the node is
   a builder-time gate in `src/service/validation.rs`.
 - `ServiceBuilder`, `BuiltWorkflow` and `BuiltNode`: `ServiceBuilder::new()` registers every
@@ -424,7 +432,7 @@ Key types:
   field-for-field identical Arrow schemas at both ends), and `validate_schema_fingerprint`: a
   cluster node refuses to start when the runtime's Arrow schema fingerprint differs from the one
   its persisted checkpoints were written with.
-- `BuiltWorkflow::run`, `RunOptions` and `run_cluster`: runner entry points. `run(self, options:
+- `BuiltWorkflow::run`, `RunOptions`, `ClusterController`, `run_cluster` and `run_cluster_workflows`: runner entry points. `run(self, options:
   impl Into<RunOptions>) -> SaciResult<WorkflowStats>` dispatches on the workflow's own run mode:
   `RunMode::Stream` to the stream runner, everything else to the standalone runner
   (`standalone::run` and `stream::run` are `pub(crate)` and read `flow`, `batch_resume` and the
@@ -439,13 +447,18 @@ Key types:
   what sizes a chunk. `WorkflowStats` and `NodeStats { id: Arc<str>, kind: &'static str, .. }` are
   the result and the per-node counters; the vector of node stats is cloned into a live handle
   only when the throttled publish fires, and into the result at each exit.
-  `run_cluster` validates `node.data_dir`, whose only four files are `bootstrap.lock`,
-  `raft-log.redb`, `cluster-app.redb` and `node-id`, starts the `ArrowRaftDriver`, binds its
-  peer listener through `spawn_tcp_server` (eagerly, so a taken address fails at startup rather
-  than leaving a member no peer can reach), builds a `RedbSharedStore::multi_node` over the
-  driver's own application database with the configured `lease_ttl_ms`, waits for raft to
-  settle, then re-enters the `DistributedRunner` loop until cancellation: `run` returns on an
-  empty work pool, and a node that exited there would drop its vote before an operator
+  `run_cluster` / `run_cluster_workflows` validate `node.data_dir`, whose four files are `bootstrap.lock`,
+  `raft-log.redb`, `cluster-app.redb` and `node-id`, start `ArrowRaftDriver`, bind the
+  peer listener (which also ingests `RpcEnvelope::ExchangeBatch`, `ClusterJoin`, and
+  `ClusterLeave`), auto-join seed peers when `listen_addr` is not in initial `peers`, expose
+  `ClusterController` (`members`, `join`, `leave`, `rebalance`, `exchange_router`), spawn the
+  optional `auto_rebalance` membership watcher, and execute either legacy single-processor
+  `DistributedRunner` (with `dynamic_partition` + `load_claimed_batch` hydration) or multi-node
+  DAG workflows (using `ExchangeRouter` peer-to-peer Arrow IPC shuffle on `partition_by` links
+  and `DistributedExchangeResource` in `ExchangeSystem`, bypassing Raft's 1 MiB cap). Cluster
+  HTTP control routes (`src/service/http/cluster.rs`: `GET /api/cluster/members`, `POST
+  /api/cluster/{join,leave,rebalance}`) merge when `service-cluster` is enabled and `mode ==
+  Cluster`, keeping `/status` JSON free of any `cluster` object.erator
   registered anything. `bootstrap.lock` and `node-id` are written on **every** node once it
   first reports a leader, which is what makes a follower's own restart pass
   `validate_data_dir`. Shutdown aborts the listener, signals the driver and awaits its task,
@@ -539,9 +552,7 @@ Key types:
   weight, or `SinkBacklog` with the newest backlog. That is what the runners turn into a
   `saci::inspector_wire::FlowDecision`; `flow.rs` itself stays pure arithmetic and formats no
   string.
-  `ServiceConfig::validate` refuses a `flow_control` block in cluster mode outright, the way it
-  refuses a `store` block: a cluster workflow declares no source node, so there is no admission
-  to govern. `RunMode::Once`
+  `ServiceConfig::validate` allows `flow_control` in both standalone and cluster DAG modes; `RunMode::Once`
   engages no controller, because a single pass must drain every source by definition.
   `flow_control { enabled #false }` restores drain-to-EOF iterations; `flow_control { rows N }`
   pins a fixed size and disables the search entirely. `Source::request_batch_rows` is the
@@ -595,8 +606,7 @@ Key types:
   (`workflow 'w' sink 's': heal is not available for connector 'T': <reason>`); the same answer under
   an inherited policy silently skips the node, because a channel half appears in most
   multi-workflow configs and an inherited policy is not a request by name.
-  `ServiceConfig::validate` refuses a `heal` block in cluster mode outright, the way it refuses
-  `flow_control`. Log lines ride `sampling::HEAL_TARGET` (`saci::heal`), one of four always-on
+  `ServiceConfig::validate` allows `heal` in both standalone and cluster DAG modes. Log lines ride `sampling::HEAL_TARGET` (`saci::heal`), one of four always-on
   `EnvFilter` directives at `warn` beside `saci::flow_control`, `saci::windowing` and
   `saci::dlq`, and are
   never sampled. `Healer` also carries a `recovered: Arc<AtomicBool>`, latched in `success()`'s
@@ -762,7 +772,8 @@ Key types:
   `ServiceState::lineage`.
 
 CLI subcommands (`src/service/cli.rs`, command modules in `src/service/cli/commands/`): `serve`, `validate`, `status`, `cluster init`,
-`cluster status`, `backfill` (`--start`, `--end`, `--time-field`, `--param KEY=VALUE`, `--reset-state`, `--url`, `--local`),
+`cluster status`, `cluster members`, `cluster join`, `cluster leave`, `cluster rebalance`,
+`backfill` (`--start`, `--end`, `--time-field`, `--param KEY=VALUE`, `--reset-state`, `--url`, `--local`),
 `cursor list`, `cursor reset` (`--source`, `--to`, `--to-unix-ms`, `--items-processed`, `--keep-priors`), and `reload` (`--file`, `--url`). `--config`/`-c` (env `SACI_CONFIG`) is the only global option and defaults to `saci.kdl`, so `saci-service serve`
 needs no flags; a missing file surfaces as
 `error: Configuration error: reading config file saci.kdl: <os error>` with exit code 1. `serve` takes

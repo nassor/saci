@@ -305,6 +305,8 @@ impl Harness {
             lifecycle: config.http.control.then_some(registry),
             dlq: None,
             lineage: None,
+            #[cfg(feature = "service-cluster")]
+            cluster: Arc::default(),
         };
 
         let cancel = CancellationToken::new();

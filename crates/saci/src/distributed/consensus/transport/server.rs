@@ -27,6 +27,8 @@ use super::{
     IDLE_READ_TIMEOUT, MAX_ACCEPTED_CONNECTIONS, RpcEnvelope, RpcResponse,
     SNAPSHOT_MAX_CONCURRENT_TRANSFERS, SNAPSHOT_MAX_TRANSFER_BYTES, SNAPSHOT_TRANSFER_IDLE_TIMEOUT,
 };
+#[cfg(feature = "distributed-raft")]
+use crate::distributed::exchange::ExchangeRouter;
 
 /// In-flight snapshot transfer state on the server side.
 #[cfg(feature = "distributed-raft")]
@@ -46,6 +48,8 @@ pub struct RaftTcpServer {
     listen_addr: SocketAddr,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    exchange_router: Option<Arc<ExchangeRouter>>,
+    shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
 }
 
 #[cfg(feature = "distributed-raft")]
@@ -61,7 +65,28 @@ impl RaftTcpServer {
             listen_addr,
             shutdown_tx,
             shutdown_rx,
+            exchange_router: None,
+            shared_peers: None,
         }
+    }
+
+    /// Attach an [`ExchangeRouter`] so incoming `ExchangeBatch`
+    /// frames are ingested directly into local workflow inboxes.
+    #[must_use]
+    pub fn with_exchange_router(mut self, router: Arc<ExchangeRouter>) -> Self {
+        self.exchange_router = Some(router);
+        self
+    }
+
+    /// Attach a shared dynamic peer lookup table updated on membership joins
+    /// and leaves.
+    #[must_use]
+    pub fn with_shared_peers(
+        mut self,
+        peers: Arc<std::sync::RwLock<HashMap<u64, String>>>,
+    ) -> Self {
+        self.shared_peers = Some(peers);
+        self
     }
 
     /// Signal the accept loop to stop.
@@ -128,9 +153,11 @@ impl RaftTcpServer {
                     };
 
                     let raft = self.raft.clone();
+                    let exchange_router = self.exchange_router.clone();
+                    let shared_peers = self.shared_peers.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_connection(raft, stream).await;
+                        handle_connection(raft, exchange_router, shared_peers, stream).await;
                         #[cfg(feature = "tracing")]
                         tracing::debug!(peer = %_peer_addr, "RaftTcpServer: connection closed");
                     });
@@ -153,6 +180,8 @@ impl RaftTcpServer {
 #[cfg(feature = "distributed-raft")]
 async fn handle_connection(
     raft: crate::distributed::consensus::driver::raft_impl::ArrowSaciRaft,
+    exchange_router: Option<Arc<ExchangeRouter>>,
+    shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
     mut stream: TcpStream,
 ) {
     // Per-connection reassembly state for snapshot transfers.
@@ -186,7 +215,14 @@ async fn handle_connection(
             }
         };
 
-        let response = handle_envelope(&raft, envelope, &mut snapshot_transfers).await;
+        let response = handle_envelope(
+            &raft,
+            exchange_router.as_ref(),
+            shared_peers.as_ref(),
+            envelope,
+            &mut snapshot_transfers,
+        )
+        .await;
 
         let resp_bytes = match serde_json::to_vec(&response) {
             Ok(b) => b,
@@ -207,6 +243,8 @@ async fn handle_connection(
 #[cfg(feature = "distributed-raft")]
 async fn handle_envelope(
     raft: &crate::distributed::consensus::driver::raft_impl::ArrowSaciRaft,
+    exchange_router: Option<&Arc<ExchangeRouter>>,
+    shared_peers: Option<&Arc<std::sync::RwLock<HashMap<u64, String>>>>,
     envelope: RpcEnvelope,
     snapshot_transfers: &mut HashMap<u64, InFlightSnapshot>,
 ) -> RpcResponse {
@@ -317,6 +355,66 @@ async fn handle_envelope(
                 Err(_elapsed) => RpcResponse::ProposalResult {
                     ok: None,
                     err: Some("server-side client_write timeout".to_string()),
+                },
+            }
+        }
+        RpcEnvelope::ExchangeBatch(env) => match exchange_router {
+            Some(router) => match router.ingest_envelope(env) {
+                Ok(rows_ingested) => RpcResponse::ExchangeAck {
+                    rows_ingested,
+                    err: None,
+                },
+                Err(e) => RpcResponse::ExchangeAck {
+                    rows_ingested: 0,
+                    err: Some(e.to_string()),
+                },
+            },
+            None => RpcResponse::ExchangeAck {
+                rows_ingested: 0,
+                err: Some("exchange router not configured on server".to_string()),
+            },
+        },
+        RpcEnvelope::ClusterJoin {
+            node_id,
+            addr,
+            voter,
+        } => {
+            match crate::distributed::consensus::driver::raft_impl::apply_local_join(
+                raft,
+                shared_peers,
+                exchange_router,
+                node_id,
+                addr,
+                voter,
+            )
+            .await
+            {
+                Ok(wire) => RpcResponse::ClusterMembershipResult {
+                    ok: Some(wire),
+                    err: None,
+                },
+                Err(err) => RpcResponse::ClusterMembershipResult {
+                    ok: None,
+                    err: Some(err),
+                },
+            }
+        }
+        RpcEnvelope::ClusterLeave { node_id } => {
+            match crate::distributed::consensus::driver::raft_impl::apply_local_leave(
+                raft,
+                shared_peers,
+                exchange_router,
+                node_id,
+            )
+            .await
+            {
+                Ok(wire) => RpcResponse::ClusterMembershipResult {
+                    ok: Some(wire),
+                    err: None,
+                },
+                Err(err) => RpcResponse::ClusterMembershipResult {
+                    ok: None,
+                    err: Some(err),
                 },
             }
         }

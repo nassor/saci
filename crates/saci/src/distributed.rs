@@ -30,6 +30,7 @@
 pub mod accumulator_store;
 pub mod checkpoint;
 pub mod consensus;
+pub mod exchange;
 pub mod partition;
 pub mod processor_state_store;
 pub mod runner;
@@ -39,6 +40,10 @@ pub use checkpoint::{
     ACCUMULATOR_STAGE_SENTINEL, Checkpoint, CheckpointStore, PROCESSOR_STATE_STAGE_SENTINEL,
 };
 pub use consensus::RedbSharedStore;
+pub use exchange::{
+    DEFAULT_EXCHANGE_CHUNK_BYTES, ExchangeEnvelope, ExchangeInbox, ExchangeKey, ExchangePeerSender,
+    ExchangeRouter, ExchangeStatsSnapshot, InMemoryExchangeMesh, TcpExchangeSender,
+};
 pub use partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
 pub use runner::{DistributedRunner, KeyPartition, RunnerConfig};
 pub use strategy::CheckpointStrategy;

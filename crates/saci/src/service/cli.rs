@@ -242,6 +242,45 @@ pub enum ClusterCmd {
         #[arg(long, env = "SACI_URL")]
         url: Option<String>,
     },
+    /// Show live Raft voters, learners, leader, and partition layout.
+    Members {
+        /// Base URL of the node (defaults to `http://{http.bind}` from `--config`).
+        #[arg(long, env = "SACI_URL")]
+        url: Option<String>,
+    },
+    /// Add or promote a peer node via the running node's HTTP API.
+    Join {
+        /// Raft node ID of the peer to add.
+        #[arg(long)]
+        node_id: u64,
+        /// Reachable `"host:port"` Raft/exchange address of the peer.
+        #[arg(long)]
+        addr: String,
+        /// Add as a non-voting learner rather than promoting to voter.
+        #[arg(long, default_value_t = false)]
+        learner: bool,
+        /// Base URL of the node (defaults to `http://{http.bind}` from `--config`).
+        #[arg(long, env = "SACI_URL")]
+        url: Option<String>,
+    },
+    /// Remove a peer node from Raft membership via the running node's HTTP API.
+    Leave {
+        /// Raft node ID of the peer to remove.
+        #[arg(long)]
+        node_id: u64,
+        /// Base URL of the node (defaults to `http://{http.bind}` from `--config`).
+        #[arg(long, env = "SACI_URL")]
+        url: Option<String>,
+    },
+    /// Trigger partition claim release and accumulator shard rebalancing.
+    Rebalance {
+        /// Departed runner instance UUIDs whose active claims should be released immediately.
+        #[arg(long = "removed-instance")]
+        removed_instances: Vec<String>,
+        /// Base URL of the node (defaults to `http://{http.bind}` from `--config`).
+        #[arg(long, env = "SACI_URL")]
+        url: Option<String>,
+    },
 }
 
 /// Log format selection for CLI override.

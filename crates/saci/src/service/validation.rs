@@ -748,6 +748,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", order_schema());
         validate_workflow_graph("w", &[src, sink]).expect("matching schemas");
@@ -761,6 +762,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", other_schema);
         let err = validate_workflow_graph("w", &[src, sink]).unwrap_err();
@@ -778,6 +780,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -793,6 +796,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         validate_workflow_graph("w", &[src, proc]).expect("matching component and schema");
@@ -807,6 +811,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -824,6 +829,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let down_node = processor_node("down", downstream);
         validate_workflow_graph("w", &[up_node, down_node]).expect("identical single component");
@@ -853,6 +859,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let down_node = processor_node("down", downstream);
         let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
@@ -868,6 +875,7 @@ mod tests {
         proc.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", order_schema());
         validate_workflow_graph("w", &[proc, sink]).expect("matching component and schema");
@@ -882,6 +890,7 @@ mod tests {
         proc.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Invoice", order_schema());
         let err = validate_workflow_graph("w", &[proc, sink]).unwrap_err();
@@ -917,6 +926,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -939,6 +949,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         validate_workflow_graph("w", &[src, proc])
@@ -1003,11 +1014,13 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.downstream.push(BuiltEdge {
             node: 2,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "WindowTotal", window_total_schema());
         validate_workflow_graph("w", &[src, proc, sink])
@@ -1033,6 +1046,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -1074,6 +1088,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.window = Some(window());
@@ -1097,6 +1112,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.window = Some(window());
@@ -1122,6 +1138,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut down_node = processor_node("down", down);
         down_node.window = Some(window());
@@ -1140,6 +1157,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut down_node = processor_node("down", down);
         down_node.window = Some(window());
@@ -1201,6 +1219,7 @@ mod tests {
         strict_src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let strict_sink = sink_node("out", "Order", evolved_sink_schema.clone());
         assert!(
@@ -1212,6 +1231,7 @@ mod tests {
         compat_src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         compat_src.edge_evolutions = vec![crate::schema::EvolutionPolicy::compatible()];
         let compat_sink = sink_node("out", "Order", evolved_sink_schema);
@@ -1244,10 +1264,12 @@ mod tests {
         dq.downstream.push(BuiltEdge {
             node: 1,
             branch: Some("valid".to_string()),
+            partition_by: None,
         });
         dq.downstream.push(BuiltEdge {
             node: 2,
             branch: Some("quarantine".to_string()),
+            partition_by: None,
         });
         let valid_sink = sink_node("valid_out", "Order", in_schema);
         let q_sink = sink_node("bad_out", "Order", q_diag_schema);

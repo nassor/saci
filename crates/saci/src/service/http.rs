@@ -55,6 +55,8 @@
 //!         lifecycle: None,
 //!         dlq: None,
 //!         lineage: None,
+//!         #[cfg(feature = "service-cluster")]
+//!         cluster: std::sync::Arc::default(),
 //!     };
 //!
 //!     let cancel = CancellationToken::new();
@@ -91,6 +93,8 @@ use crate::error::{SaciError, SaciResult};
 use crate::service::config::HttpConfig;
 use crate::service::standalone::WorkflowStats;
 
+#[cfg(feature = "service-cluster")]
+mod cluster;
 mod dlq;
 mod inspector;
 mod lifecycle;
@@ -171,6 +175,10 @@ pub struct ServiceState {
     /// OpenLineage dispatcher and dataset/column lineage graphs for
     /// `/api/lineage` and `/api/workflows/{id}/lineage`.
     pub lineage: Option<Arc<crate::service::lineage::LineageDispatcher>>,
+    /// Live cluster membership / rebalance controller populated when running
+    /// in `mode "cluster"`.
+    #[cfg(feature = "service-cluster")]
+    pub cluster: Arc<std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>>,
 }
 
 /// Build the axum [`Router`] with the origin and the five control-plane
@@ -213,6 +221,11 @@ pub fn build_router(state: ServiceState) -> Router {
 
     if state.lineage.is_some() {
         router = router.merge(lineage::routes());
+    }
+
+    #[cfg(feature = "service-cluster")]
+    if matches!(state.mode, ServiceModeLabel::Cluster) {
+        router = router.merge(cluster::routes());
     }
 
     router
@@ -563,6 +576,8 @@ mod tests {
             lifecycle: None,
             dlq: None,
             lineage: None,
+            #[cfg(feature = "service-cluster")]
+            cluster: Arc::default(),
         }
     }
 

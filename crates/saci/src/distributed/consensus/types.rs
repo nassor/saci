@@ -140,6 +140,20 @@ pub enum ConsensusCommand {
         /// `MasterBatchRecord::poisoned_at` so apply is deterministic.
         now_at_propose: u64,
     },
+    /// Deterministic partition rebalance triggered when cluster membership changes.
+    ///
+    /// Releases any active claims held by `removed_instance_ids` back to
+    /// `Pending` and re-shards persisted `WindowAccumulator` checkpoints across
+    /// `0..new_num_instances` by `key_hash.rem_euclid(new_num_instances)`.
+    RebalancePartitions {
+        /// New active partition width (`>= 1`).
+        new_num_instances: u32,
+        /// Instance UUID strings belonging to departed nodes whose active
+        /// claims should be released immediately.
+        removed_instance_ids: Vec<String>,
+        /// Unix millis stamped by the leader at propose time.
+        now_at_propose: u64,
+    },
 }
 
 /// Return value from applying a [`ConsensusCommand`] to the state machine.
@@ -177,6 +191,11 @@ pub enum ConsensusResponse {
     /// first-writer `poisoned_at` timestamp so callers can log a stable
     /// value even on a raced re-propose.
     BatchPoisoned { batch_id: u64, poisoned_at: u64 },
+    /// Result of applying [`ConsensusCommand::RebalancePartitions`].
+    PartitionsRebalanced {
+        released_claims: u32,
+        rebalanced_accumulators: u32,
+    },
     /// Application-level error (recoverable; not a fatal Raft error).
     Error { message: String },
 }
@@ -261,6 +280,15 @@ impl std::fmt::Display for ConsensusCommand {
                 batch_id,
                 now_at_propose,
             } => write!(f, "PoisonBatch(batch={batch_id}, now={now_at_propose})"),
+            Self::RebalancePartitions {
+                new_num_instances,
+                removed_instance_ids,
+                now_at_propose,
+            } => write!(
+                f,
+                "RebalancePartitions(width={new_num_instances}, removed={}, now={now_at_propose})",
+                removed_instance_ids.len()
+            ),
         }
     }
 }
@@ -716,6 +744,39 @@ mod tests {
         assert!(matches!(
             decoded,
             ConsensusResponse::BatchClaimed { batch_id: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn test_rebalance_partitions_postcard_round_trip() {
+        let cmd = ConsensusCommand::RebalancePartitions {
+            new_num_instances: 4,
+            removed_instance_ids: vec![Uuid::now_v7().to_string()],
+            now_at_propose: 12_345,
+        };
+        let encoded = postcard::to_allocvec(&cmd).unwrap();
+        let decoded: ConsensusCommand = postcard::from_bytes(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 4,
+                now_at_propose: 12_345,
+                ..
+            }
+        ));
+
+        let resp = ConsensusResponse::PartitionsRebalanced {
+            released_claims: 2,
+            rebalanced_accumulators: 4,
+        };
+        let encoded_r = postcard::to_allocvec(&resp).unwrap();
+        let decoded_r: ConsensusResponse = postcard::from_bytes(&encoded_r).unwrap();
+        assert!(matches!(
+            decoded_r,
+            ConsensusResponse::PartitionsRebalanced {
+                released_claims: 2,
+                rebalanced_accumulators: 4
+            }
         ));
     }
 }

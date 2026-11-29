@@ -14,6 +14,11 @@ use crate::SaciError;
 #[cfg(feature = "service-cluster")]
 use crate::service::config::{ServiceConfig, ServiceMode};
 
+#[cfg(feature = "service-cluster")]
+use crate::inspector_wire::{
+    ClusterJoinRequest, ClusterLeaveRequest, ClusterMembersResponse, ClusterMutationResponse,
+    ClusterRebalanceRequest,
+};
 use crate::service::cli::{ClusterCmd, GlobalOpts};
 
 /// Entry point for the `cluster` subcommand.
@@ -22,6 +27,18 @@ pub async fn run(global: &GlobalOpts, cmd: &ClusterCmd) -> Result<(), SaciError>
     match cmd {
         ClusterCmd::Init => cmd_init(global).await,
         ClusterCmd::Status { url } => cmd_status(global, url.as_deref()).await,
+        ClusterCmd::Members { url } => cmd_members(global, url.as_deref()).await,
+        ClusterCmd::Join {
+            node_id,
+            addr,
+            learner,
+            url,
+        } => cmd_join(global, *node_id, addr, !*learner, url.as_deref()).await,
+        ClusterCmd::Leave { node_id, url } => cmd_leave(global, *node_id, url.as_deref()).await,
+        ClusterCmd::Rebalance {
+            removed_instances,
+            url,
+        } => cmd_rebalance(global, removed_instances.clone(), url.as_deref()).await,
     }
 }
 
@@ -123,5 +140,139 @@ async fn cmd_status(global: &GlobalOpts, url: Option<&str>) -> Result<(), SaciEr
 
     println!("node {node_id}  mode=cluster");
 
+    Ok(())
+}
+
+#[cfg(feature = "service-cluster")]
+fn print_members(members: &ClusterMembersResponse) {
+    println!(
+        "node {}  listen={}  leader={:?}  term={}  partition={}/{}",
+        members.node_id,
+        members.listen_addr,
+        members.leader_id,
+        members.term,
+        members.partition_ordinal,
+        members.partition_count
+    );
+    for v in &members.voters {
+        println!("  voter   id={} addr={}", v.node_id, v.addr);
+    }
+    for l in &members.learners {
+        println!("  learner id={} addr={}", l.node_id, l.addr);
+    }
+}
+
+#[cfg(feature = "service-cluster")]
+async fn cmd_members(global: &GlobalOpts, url: Option<&str>) -> Result<(), SaciError> {
+    let addr = super::status::resolve_url(global, url)?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{addr}/api/cluster/members"))
+        .send()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to reach {addr}: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(SaciError::generic(format!(
+            "/api/cluster/members returned HTTP {status}: {text}"
+        )));
+    }
+    let body: ClusterMembersResponse = resp
+        .json()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to parse cluster members JSON: {e}")))?;
+    print_members(&body);
+    Ok(())
+}
+
+#[cfg(feature = "service-cluster")]
+async fn cmd_join(
+    global: &GlobalOpts,
+    node_id: u64,
+    peer_addr: &str,
+    voter: bool,
+    url: Option<&str>,
+) -> Result<(), SaciError> {
+    let base = super::status::resolve_url(global, url)?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/cluster/join"))
+        .json(&ClusterJoinRequest {
+            node_id,
+            addr: peer_addr.to_string(),
+            voter,
+        })
+        .send()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(SaciError::generic(format!(
+            "/api/cluster/join returned HTTP {status}: {text}"
+        )));
+    }
+    let body: ClusterMutationResponse = resp
+        .json()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to parse cluster join response: {e}")))?;
+    println!("{}", body.message);
+    print_members(&body.members);
+    Ok(())
+}
+
+#[cfg(feature = "service-cluster")]
+async fn cmd_leave(global: &GlobalOpts, node_id: u64, url: Option<&str>) -> Result<(), SaciError> {
+    let base = super::status::resolve_url(global, url)?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/cluster/leave"))
+        .json(&ClusterLeaveRequest { node_id })
+        .send()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(SaciError::generic(format!(
+            "/api/cluster/leave returned HTTP {status}: {text}"
+        )));
+    }
+    let body: ClusterMutationResponse = resp
+        .json()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to parse cluster leave response: {e}")))?;
+    println!("{}", body.message);
+    print_members(&body.members);
+    Ok(())
+}
+
+#[cfg(feature = "service-cluster")]
+async fn cmd_rebalance(
+    global: &GlobalOpts,
+    removed_instances: Vec<String>,
+    url: Option<&str>,
+) -> Result<(), SaciError> {
+    let base = super::status::resolve_url(global, url)?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/cluster/rebalance"))
+        .json(&ClusterRebalanceRequest { removed_instances })
+        .send()
+        .await
+        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(SaciError::generic(format!(
+            "/api/cluster/rebalance returned HTTP {status}: {text}"
+        )));
+    }
+    let body: ClusterMutationResponse = resp.json().await.map_err(|e| {
+        SaciError::generic(format!("failed to parse cluster rebalance response: {e}"))
+    })?;
+    println!("{}", body.message);
+    print_members(&body.members);
     Ok(())
 }

@@ -38,10 +38,13 @@ use crate::SaciResult;
 use crate::distributed::checkpoint::{Checkpoint, CheckpointStore};
 use crate::distributed::consensus::state_machine::{
     apply as sm_apply, find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id,
-    find_first_pending_batch, read_checkpoint as sm_read_checkpoint,
+    find_first_pending_batch, read_checkpoint as sm_read_checkpoint, read_claim as sm_read_claim,
+    read_master_batch as sm_read_master_batch,
 };
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse};
-use crate::distributed::partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
+use crate::distributed::partition::{
+    BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource, decode_master_batch_slice,
+};
 
 /// Read the current unix-millis wall-clock time on the **propose** path.
 ///
@@ -145,6 +148,40 @@ impl SingleNodeStore {
             .await
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
+
+    async fn load_claimed_batch_record(
+        &self,
+        claim_id: Uuid,
+    ) -> SaciResult<Option<ClaimedBatchData>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || read_claimed_batch_sync(&db, claim_id))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+}
+
+struct ClaimedBatchData {
+    batch_id: u64,
+    component: String,
+    row_start: u32,
+    row_end: u32,
+    ipc_bytes: Vec<u8>,
+}
+
+fn read_claimed_batch_sync(db: &Database, claim_id: Uuid) -> SaciResult<Option<ClaimedBatchData>> {
+    let Some(claim) = sm_read_claim(db, claim_id)? else {
+        return Ok(None);
+    };
+    let Some(batch) = sm_read_master_batch(db, claim.batch_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(ClaimedBatchData {
+        batch_id: claim.batch_id,
+        component: batch.component,
+        row_start: claim.row_range_start,
+        row_end: claim.row_range_end,
+        ipc_bytes: batch.ipc_bytes,
+    }))
 }
 
 /// Internal storage for the multi-node (Raft) variant.
@@ -209,6 +246,21 @@ impl MultiNodeStore {
                 .lock()
                 .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
             sm_find_data_checkpoint_schema_id(&db)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn load_claimed_batch_record(
+        &self,
+        claim_id: Uuid,
+    ) -> SaciResult<Option<ClaimedBatchData>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            read_claimed_batch_sync(&db, claim_id)
         })
         .await
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
@@ -374,6 +426,38 @@ impl RedbSharedStore {
         }
     }
 
+    /// Deterministically rebalance partition claims and persisted
+    /// [`WindowAccumulator`](crate::windows::WindowAccumulator) checkpoints
+    /// across `0..new_num_instances` when cluster membership changes.
+    ///
+    /// Releases all `Claimed` ranges owned by `removed_instance_ids` back to
+    /// `Pending` and re-shards accumulator rows by
+    /// `key_hash.rem_euclid(new_num_instances)`. Returns
+    /// `(released_claims, rebalanced_accumulators)`.
+    pub async fn rebalance_partitions(
+        &self,
+        new_num_instances: u32,
+        removed_instance_ids: Vec<String>,
+    ) -> SaciResult<(u32, u32)> {
+        let cmd = ConsensusCommand::RebalancePartitions {
+            new_num_instances: new_num_instances.max(1),
+            removed_instance_ids,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::PartitionsRebalanced {
+                released_claims,
+                rebalanced_accumulators,
+            } => Ok((released_claims, rebalanced_accumulators)),
+            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+                "rebalance_partitions: {message}"
+            ))),
+            other => Err(SaciError::generic(format!(
+                "rebalance_partitions unexpected response: {other:?}"
+            ))),
+        }
+    }
+
     /// Lease, in milliseconds, that this store grants a claim it hands out.
     ///
     /// Set by [`with_lease_ttl_millis`](Self::with_lease_ttl_millis), otherwise
@@ -411,6 +495,17 @@ impl RedbSharedStore {
             Self::SingleNode(s) => s.load_checkpoint_record(claim_id, stage_idx).await,
             #[cfg(feature = "distributed-raft")]
             Self::MultiNode(m) => m.load_checkpoint_record(claim_id, stage_idx).await,
+        }
+    }
+
+    async fn load_claimed_batch_record(
+        &self,
+        claim_id: Uuid,
+    ) -> SaciResult<Option<ClaimedBatchData>> {
+        match self {
+            Self::SingleNode(s) => s.load_claimed_batch_record(claim_id).await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.load_claimed_batch_record(claim_id).await,
         }
     }
 }
@@ -550,6 +645,25 @@ impl PartitionSource for RedbSharedStore {
 
     async fn reclaim_expired(&self, now_millis: u64) -> SaciResult<u32> {
         self.propose_reclaim_expired(now_millis).await
+    }
+
+    async fn load_claimed_batch(
+        &self,
+        claim_id: Uuid,
+    ) -> SaciResult<Option<(u64, arrow_array::RecordBatch)>> {
+        let Some(data) = self.load_claimed_batch_record(claim_id).await? else {
+            return Ok(None);
+        };
+        let Some(slice) = decode_master_batch_slice(
+            &data.component,
+            &data.ipc_bytes,
+            data.row_start,
+            data.row_end,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((data.batch_id, slice)))
     }
 }
 

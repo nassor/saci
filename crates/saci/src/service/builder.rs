@@ -460,6 +460,20 @@ pub struct BuiltEdge {
     pub node: usize,
     /// Branch name this edge carries; `None` for an unlabelled link.
     pub branch: Option<String>,
+    /// Optional distributed partitioning strategy (`partition_by`) on this edge.
+    pub partition_by: Option<crate::partition::PartitionMode>,
+}
+
+impl BuiltEdge {
+    /// Construct an edge without distributed partitioning.
+    #[must_use]
+    pub fn new(node: usize, branch: Option<String>) -> Self {
+        Self {
+            node,
+            branch,
+            partition_by: None,
+        }
+    }
 }
 
 /// Whether a routing decision selects an edge. `None` routes (legacy) select
@@ -926,7 +940,7 @@ impl BuiltWorkflowBuilder {
                 )));
             }
             let effective = edge_policy.unwrap_or(evolution);
-            nodes[f].downstream.push(BuiltEdge { node: t, branch });
+            nodes[f].downstream.push(BuiltEdge::new(t, branch));
             nodes[f].edge_evolutions.push(effective);
         }
 
@@ -1338,9 +1352,11 @@ impl ServiceBuilder {
                 })
                 .or_else(|| workflow.schema_evolution.map(|c| c.policy()))
                 .unwrap_or_else(EvolutionPolicy::strict);
+            let partition_by = link.partition_mode()?;
             nodes[from].downstream.push(BuiltEdge {
                 node: to,
                 branch: link.branch.clone(),
+                partition_by,
             });
             nodes[from].edge_evolutions.push(edge_evolution);
         }
@@ -2231,6 +2247,7 @@ mod tests {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         let config = base_config(workflow);
 
@@ -2251,7 +2268,8 @@ mod tests {
             service.nodes[0].downstream,
             vec![BuiltEdge {
                 node: 1,
-                branch: None
+                branch: None,
+                partition_by: None,
             }]
         );
     }
@@ -2560,12 +2578,14 @@ mod tests {
                 to: "p".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             });
             workflow.links.push(super::super::config::LinkSpec {
                 from: "p".to_string(),
                 to: "sink1".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             });
             workflow
         }
@@ -2843,6 +2863,7 @@ workflow "w" {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         workflow
     }
@@ -3117,6 +3138,7 @@ workflow "w" {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         workflow
     }

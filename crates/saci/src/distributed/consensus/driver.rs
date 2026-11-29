@@ -11,12 +11,13 @@
 
 #[cfg(feature = "distributed-raft")]
 pub(crate) mod raft_impl {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, RwLock};
 
     use openraft::BasicNode;
+    use openraft::ChangeMembers;
     use openraft::Config as RaftConfig;
     use openraft::Raft;
     use openraft::SnapshotPolicy;
@@ -29,10 +30,14 @@ pub(crate) mod raft_impl {
     use crate::distributed::consensus::storage::raft_impl::{
         ArrowRedbLogStore, ArrowRedbStateMachine, validate_store_consistency,
     };
-    use crate::distributed::consensus::transport::TcpNetworkFactory;
+    use crate::distributed::consensus::transport::{
+        ClusterMembershipWire, TcpNetworkFactory, request_cluster_join, request_cluster_leave,
+    };
     use crate::distributed::consensus::types::{
         ConsensusCommand as SmConsensusCommand, ConsensusResponse, SaciTypeConfig,
     };
+    use crate::distributed::exchange::ExchangeRouter;
+    use crate::partition::KeyPartition;
 
     pub type ArrowSaciRaft = Raft<SaciTypeConfig, ArrowRedbStateMachine>;
 
@@ -114,6 +119,7 @@ pub(crate) mod raft_impl {
     /// Handle for submitting proposals and requesting shutdown.
     #[derive(Clone)]
     pub struct ArrowRaftDriverHandle {
+        node_id: u64,
         proposal_tx: mpsc::Sender<(
             SmConsensusCommand,
             oneshot::Sender<SaciResult<ConsensusResponse>>,
@@ -126,9 +132,31 @@ pub(crate) mod raft_impl {
         /// Used by `RedbSharedStore::multi_node` to open read-only queries
         /// against the same file that the state machine writes to.
         app_db: Arc<std::sync::Mutex<redb::Database>>,
+        /// Dynamic `node_id -> addr` peer lookup table shared with `TcpNetworkFactory`,
+        /// `RaftTcpServer`, and leader proposal/membership forwarders.
+        shared_peers: Arc<RwLock<HashMap<u64, String>>>,
+        /// Direct peer-to-peer Arrow batch shuffle router for this node.
+        exchange_router: Arc<ExchangeRouter>,
     }
 
     impl ArrowRaftDriverHandle {
+        /// This node's Raft ID.
+        #[must_use]
+        pub const fn node_id(&self) -> u64 {
+            self.node_id
+        }
+
+        /// Return the node's peer-to-peer [`ExchangeRouter`].
+        #[must_use]
+        pub fn exchange_router(&self) -> Arc<ExchangeRouter> {
+            Arc::clone(&self.exchange_router)
+        }
+
+        /// Return the shared dynamic `node_id -> addr` lookup table.
+        #[must_use]
+        pub fn shared_peers(&self) -> Arc<RwLock<HashMap<u64, String>>> {
+            Arc::clone(&self.shared_peers)
+        }
         pub async fn propose(&self, cmd: SmConsensusCommand) -> SaciResult<ConsensusResponse> {
             let (reply_tx, reply_rx) = oneshot::channel();
             self.proposal_tx
@@ -178,6 +206,8 @@ pub(crate) mod raft_impl {
         ) -> SaciResult<tokio::task::JoinHandle<std::io::Result<()>>> {
             use crate::distributed::consensus::transport::RaftTcpServer;
             RaftTcpServer::new(self.raft.clone(), listen_addr)
+                .with_exchange_router(Arc::clone(&self.exchange_router))
+                .with_shared_peers(Arc::clone(&self.shared_peers))
                 .bind_and_spawn()
                 .await
                 .map_err(|e| SaciError::store(format!("bind raft listener on {listen_addr}: {e}")))
@@ -199,7 +229,141 @@ pub(crate) mod raft_impl {
                 .local_addr()
                 .map_err(|e| SaciError::store(format!("read raft listener addr: {e}")))?;
             use crate::distributed::consensus::transport::RaftTcpServer;
-            Ok(RaftTcpServer::new(self.raft.clone(), listen_addr).spawn_with_listener(listener))
+            Ok(RaftTcpServer::new(self.raft.clone(), listen_addr)
+                .with_exchange_router(Arc::clone(&self.exchange_router))
+                .with_shared_peers(Arc::clone(&self.shared_peers))
+                .spawn_with_listener(listener))
+        }
+
+        /// Snapshot the live Raft membership configuration.
+        #[must_use]
+        pub fn membership(&self) -> ClusterMembershipWire {
+            snapshot_membership(&self.raft)
+        }
+
+        /// Synchronize [`ExchangeRouter`] members and `shared_peers` from the
+        /// live Raft membership configuration.
+        pub fn sync_exchange_members(&self) {
+            let wire = self.membership();
+            sync_membership_caches(&wire, Some(&self.shared_peers), Some(&self.exchange_router));
+        }
+
+        /// Compute this node's [`KeyPartition`] ordinal and width from active
+        /// sorted voter IDs in the live Raft membership configuration.
+        #[must_use]
+        pub fn key_partition(&self) -> KeyPartition {
+            let wire = self.membership();
+            let mut voter_ids: Vec<u64> = wire.voters.iter().map(|(id, _)| *id).collect();
+            voter_ids.sort_unstable();
+            voter_ids.dedup();
+            if voter_ids.is_empty() {
+                return KeyPartition::new(0, 1);
+            }
+            let num_instances = voter_ids.len() as u32;
+            let ordinal = voter_ids
+                .iter()
+                .position(|&id| id == self.node_id)
+                .unwrap_or(0) as u32;
+            KeyPartition::new(ordinal, num_instances)
+        }
+
+        /// Add (or upgrade) a peer in Raft cluster membership, forwarding the
+        /// request to the leader if this node is a follower.
+        pub async fn join_member(
+            &self,
+            node_id: u64,
+            addr: impl Into<String>,
+            voter: bool,
+        ) -> SaciResult<ClusterMembershipWire> {
+            let addr = addr.into();
+            self.shared_peers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(node_id, addr.clone());
+
+            match apply_local_join_inner(
+                &self.raft,
+                Some(&self.shared_peers),
+                Some(&self.exchange_router),
+                node_id,
+                addr.clone(),
+                voter,
+            )
+            .await
+            {
+                Ok(wire) => Ok(wire),
+                Err(JoinLeaveError::ForwardToLeader(leader_addr)) => {
+                    let target = leader_addr.or_else(|| self.resolve_leader_addr());
+                    let Some(leader_addr) = target else {
+                        return Err(SaciError::generic(
+                            "join_member: follower has no known leader address",
+                        ));
+                    };
+                    let wire = request_cluster_join(&leader_addr, node_id, addr, voter).await?;
+                    sync_membership_caches(
+                        &wire,
+                        Some(&self.shared_peers),
+                        Some(&self.exchange_router),
+                    );
+                    Ok(wire)
+                }
+                Err(JoinLeaveError::Fatal(msg)) => {
+                    Err(SaciError::generic(format!("join_member: {msg}")))
+                }
+            }
+        }
+
+        /// Remove a peer from Raft cluster membership, forwarding the request
+        /// to the leader if this node is a follower.
+        pub async fn remove_member(&self, node_id: u64) -> SaciResult<ClusterMembershipWire> {
+            match apply_local_leave_inner(
+                &self.raft,
+                Some(&self.shared_peers),
+                Some(&self.exchange_router),
+                node_id,
+            )
+            .await
+            {
+                Ok(wire) => Ok(wire),
+                Err(JoinLeaveError::ForwardToLeader(leader_addr)) => {
+                    let target = leader_addr.or_else(|| self.resolve_leader_addr());
+                    let Some(leader_addr) = target else {
+                        return Err(SaciError::generic(
+                            "remove_member: follower has no known leader address",
+                        ));
+                    };
+                    let wire = request_cluster_leave(&leader_addr, node_id).await?;
+                    sync_membership_caches(
+                        &wire,
+                        Some(&self.shared_peers),
+                        Some(&self.exchange_router),
+                    );
+                    Ok(wire)
+                }
+                Err(JoinLeaveError::Fatal(msg)) => {
+                    Err(SaciError::generic(format!("remove_member: {msg}")))
+                }
+            }
+        }
+
+        fn resolve_leader_addr(&self) -> Option<String> {
+            let wire = self.membership();
+            let leader_id = wire.leader_id?;
+            if let Some(addr) = self
+                .shared_peers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&leader_id)
+                .cloned()
+            {
+                return Some(addr);
+            }
+            wire.voters
+                .iter()
+                .chain(wire.learners.iter())
+                .find(|(id, _)| *id == leader_id)
+                .map(|(_, addr)| addr.clone())
+                .filter(|a| !a.is_empty())
         }
 
         /// Bootstrap the Raft cluster with the given initial membership.
@@ -210,7 +374,21 @@ pub(crate) mod raft_impl {
             &self,
             members: std::collections::BTreeMap<u64, BasicNode>,
         ) -> SaciResult<()> {
-            match self.raft.initialize(members).await {
+            let mut btree_members = BTreeMap::new();
+            {
+                let mut guard = self
+                    .shared_peers
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (id, node) in &members {
+                    guard.insert(*id, node.addr.clone());
+                    btree_members.insert(*id, node.addr.clone());
+                }
+            }
+            if !btree_members.is_empty() {
+                self.exchange_router.set_members(btree_members);
+            }
+            let res = match self.raft.initialize(members).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     if matches!(
@@ -222,7 +400,9 @@ pub(crate) mod raft_impl {
                         Err(SaciError::configuration(format!("raft initialize: {e}")))
                     }
                 }
-            }
+            };
+            self.sync_exchange_members();
+            res
         }
     }
 
@@ -271,12 +451,18 @@ pub(crate) mod raft_impl {
                 validate_store_consistency(log_state.last_purged_log_id, last_applied)?;
             }
 
-            let peers_basic: HashMap<u64, BasicNode> = config
-                .peers
+            let mut initial_peers = config.peers.clone();
+            initial_peers
+                .entry(config.node_id)
+                .or_insert_with(|| config.listen_addr.to_string());
+            let btree_members: BTreeMap<u64, String> = initial_peers
                 .iter()
-                .map(|(id, addr)| (*id, BasicNode { addr: addr.clone() }))
+                .map(|(id, a)| (*id, a.clone()))
                 .collect();
-            let network = TcpNetworkFactory::from_basic_nodes(&peers_basic);
+            let shared_peers = Arc::new(RwLock::new(initial_peers.clone()));
+            let exchange_router = Arc::new(ExchangeRouter::new(config.node_id, btree_members));
+
+            let network = TcpNetworkFactory::with_shared_peers(Arc::clone(&shared_peers));
 
             let raft: ArrowSaciRaft = Raft::new(
                 config.node_id,
@@ -310,8 +496,6 @@ pub(crate) mod raft_impl {
             }
 
             // `run_loop` takes ownership for leader forwarding.
-            let peers = config.peers;
-
             let (proposal_tx, proposal_rx) = mpsc::channel::<(
                 SmConsensusCommand,
                 oneshot::Sender<SaciResult<ConsensusResponse>>,
@@ -319,25 +503,239 @@ pub(crate) mod raft_impl {
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
             let handle = ArrowRaftDriverHandle {
+                node_id: config.node_id,
                 proposal_tx,
                 shutdown_tx: Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx))),
                 raft: raft.clone(),
                 app_db,
+                shared_peers: Arc::clone(&shared_peers),
+                exchange_router,
             };
 
             let raft_clone = raft.clone();
-            let join =
-                tokio::spawn(
-                    async move { run_loop(raft_clone, peers, proposal_rx, shutdown_rx).await },
-                );
+            let peers_for_loop = Arc::clone(&shared_peers);
+            let join = tokio::spawn(async move {
+                run_loop(raft_clone, peers_for_loop, proposal_rx, shutdown_rx).await
+            });
 
             Ok((handle, join))
         }
     }
 
+    pub(crate) fn snapshot_membership(raft: &ArrowSaciRaft) -> ClusterMembershipWire {
+        use openraft::async_runtime::WatchReceiver;
+        let m = raft.metrics().borrow_watched().clone();
+        let mc = m.membership_config.membership();
+        let mut voters = Vec::new();
+        for id in mc.voter_ids() {
+            let addr = mc.get_node(&id).map(|n| n.addr.clone()).unwrap_or_default();
+            voters.push((id, addr));
+        }
+        let mut learners = Vec::new();
+        for id in mc.non_write_voter_ids() {
+            let addr = mc.get_node(&id).map(|n| n.addr.clone()).unwrap_or_default();
+            learners.push((id, addr));
+        }
+        ClusterMembershipWire {
+            voters,
+            learners,
+            leader_id: m.current_leader,
+            term: m.current_term,
+        }
+    }
+
+    pub(crate) fn sync_membership_caches(
+        wire: &ClusterMembershipWire,
+        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        exchange_router: Option<&Arc<ExchangeRouter>>,
+    ) {
+        let active_ids: std::collections::HashSet<u64> = wire
+            .voters
+            .iter()
+            .chain(wire.learners.iter())
+            .map(|(id, _)| *id)
+            .collect();
+        if active_ids.is_empty() {
+            return;
+        }
+        let mut btree = BTreeMap::new();
+        if let Some(peers) = shared_peers {
+            let mut guard = peers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|id, _| active_ids.contains(id));
+            for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
+                if !addr.is_empty() {
+                    guard.insert(*id, addr.clone());
+                }
+            }
+            for id in &active_ids {
+                if let Some(addr) = guard.get(id) {
+                    btree.insert(*id, addr.clone());
+                }
+            }
+        } else {
+            for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
+                if !addr.is_empty() {
+                    btree.insert(*id, addr.clone());
+                }
+            }
+        }
+        if let Some(router) = exchange_router {
+            router.set_members(btree);
+        }
+    }
+
+    enum JoinLeaveError {
+        ForwardToLeader(Option<String>),
+        Fatal(String),
+    }
+
+    async fn apply_local_join_inner(
+        raft: &ArrowSaciRaft,
+        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        exchange_router: Option<&Arc<ExchangeRouter>>,
+        node_id: u64,
+        addr: String,
+        voter: bool,
+    ) -> Result<ClusterMembershipWire, JoinLeaveError> {
+        use openraft::error::{ClientWriteError, RaftError};
+
+        if let Some(peers) = shared_peers {
+            peers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(node_id, addr.clone());
+        }
+
+        match raft
+            .add_learner(node_id, BasicNode { addr: addr.clone() }, true)
+            .await
+        {
+            Ok(_) => {}
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                let leader_addr = fwd.leader_id.and_then(|id| {
+                    shared_peers
+                        .and_then(|p| {
+                            p.read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(&id)
+                                .cloned()
+                        })
+                        .or_else(|| fwd.leader_node.as_ref().map(|n| n.addr.clone()))
+                });
+                return Err(JoinLeaveError::ForwardToLeader(leader_addr));
+            }
+            Err(e) => return Err(JoinLeaveError::Fatal(format!("add_learner: {e}"))),
+        }
+
+        if voter {
+            let mut ids = BTreeSet::new();
+            ids.insert(node_id);
+            match raft
+                .change_membership(ChangeMembers::AddVoterIds(ids), false)
+                .await
+            {
+                Ok(_) => {}
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                    let leader_addr = fwd.leader_id.and_then(|id| {
+                        shared_peers
+                            .and_then(|p| {
+                                p.read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get(&id)
+                                    .cloned()
+                            })
+                            .or_else(|| fwd.leader_node.as_ref().map(|n| n.addr.clone()))
+                    });
+                    return Err(JoinLeaveError::ForwardToLeader(leader_addr));
+                }
+                Err(e) => return Err(JoinLeaveError::Fatal(format!("change_membership: {e}"))),
+            }
+        }
+
+        let wire = snapshot_membership(raft);
+        sync_membership_caches(&wire, shared_peers, exchange_router);
+        Ok(wire)
+    }
+
+    async fn apply_local_leave_inner(
+        raft: &ArrowSaciRaft,
+        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        exchange_router: Option<&Arc<ExchangeRouter>>,
+        node_id: u64,
+    ) -> Result<ClusterMembershipWire, JoinLeaveError> {
+        use openraft::error::{ClientWriteError, RaftError};
+
+        let current = snapshot_membership(raft);
+        let is_voter = current.voters.iter().any(|(id, _)| *id == node_id);
+        let is_learner = current.learners.iter().any(|(id, _)| *id == node_id);
+
+        if is_voter || is_learner {
+            let mut ids = BTreeSet::new();
+            ids.insert(node_id);
+            let change = if is_voter {
+                ChangeMembers::RemoveVoters(ids)
+            } else {
+                ChangeMembers::RemoveNodes(ids)
+            };
+            match raft.change_membership(change, false).await {
+                Ok(_) => {}
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                    let leader_addr = fwd.leader_id.and_then(|id| {
+                        shared_peers
+                            .and_then(|p| {
+                                p.read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .get(&id)
+                                    .cloned()
+                            })
+                            .or_else(|| fwd.leader_node.as_ref().map(|n| n.addr.clone()))
+                    });
+                    return Err(JoinLeaveError::ForwardToLeader(leader_addr));
+                }
+                Err(e) => return Err(JoinLeaveError::Fatal(format!("remove_member: {e}"))),
+            }
+        }
+
+        let wire = snapshot_membership(raft);
+        sync_membership_caches(&wire, shared_peers, exchange_router);
+        Ok(wire)
+    }
+
+    pub(crate) async fn apply_local_join(
+        raft: &ArrowSaciRaft,
+        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        exchange_router: Option<&Arc<ExchangeRouter>>,
+        node_id: u64,
+        addr: String,
+        voter: bool,
+    ) -> Result<ClusterMembershipWire, String> {
+        apply_local_join_inner(raft, shared_peers, exchange_router, node_id, addr, voter)
+            .await
+            .map_err(|e| match e {
+                JoinLeaveError::ForwardToLeader(_) => "not leader".to_string(),
+                JoinLeaveError::Fatal(msg) => msg,
+            })
+    }
+
+    pub(crate) async fn apply_local_leave(
+        raft: &ArrowSaciRaft,
+        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        exchange_router: Option<&Arc<ExchangeRouter>>,
+        node_id: u64,
+    ) -> Result<ClusterMembershipWire, String> {
+        apply_local_leave_inner(raft, shared_peers, exchange_router, node_id)
+            .await
+            .map_err(|e| match e {
+                JoinLeaveError::ForwardToLeader(_) => "not leader".to_string(),
+                JoinLeaveError::Fatal(msg) => msg,
+            })
+    }
+
     async fn run_loop(
         raft: ArrowSaciRaft,
-        peers: HashMap<u64, String>,
+        peers: Arc<RwLock<HashMap<u64, String>>>,
         mut proposal_rx: mpsc::Receiver<(
             SmConsensusCommand,
             oneshot::Sender<SaciResult<ConsensusResponse>>,
@@ -366,7 +764,7 @@ pub(crate) mod raft_impl {
 
     async fn write_command(
         raft: &ArrowSaciRaft,
-        peers: &HashMap<u64, String>,
+        peers: &Arc<RwLock<HashMap<u64, String>>>,
         cmd: SmConsensusCommand,
     ) -> SaciResult<ConsensusResponse> {
         // `D = ConsensusCommand`, `R = ConsensusResponse` on `SaciTypeConfig`.
@@ -376,11 +774,17 @@ pub(crate) mod raft_impl {
             Ok(r) => Ok(r.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
                 // This node is a follower; locate the leader and forward.
-                // Prefer the address from our peers map (configured at startup)
+                // Prefer the address from our dynamic peers map
                 // since the ForwardToLeader node info may be incomplete.
                 let leader_addr: Option<String> = fwd
                     .leader_id
-                    .and_then(|id| peers.get(&id).cloned())
+                    .and_then(|id| {
+                        peers
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&id)
+                            .cloned()
+                    })
                     .or_else(|| fwd.leader_node.map(|n| n.addr.clone()));
 
                 match leader_addr {

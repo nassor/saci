@@ -659,6 +659,257 @@ pub(crate) fn apply_reclaim_expired(
     })
 }
 
+/// Deterministic partition rebalance on cluster membership changes:
+/// 1. Release all `Claimed` leases belonging to `removed_instance_ids` back to
+///    `Pending` without penalizing batch `release_attempts`.
+/// 2. Collect every `ACCUMULATOR_STAGE_SENTINEL` checkpoint, merge and re-shard
+///    rows across `0..new_num_instances` by `key_hash.rem_euclid(new_num_instances)`,
+///    and write replacement checkpoints keyed by [`partition_accumulator_claim_id`].
+pub(crate) fn apply_rebalance_partitions(
+    db: &Database,
+    new_num_instances: u32,
+    removed_instance_ids: &[String],
+    now_at_propose: u64,
+) -> SaciResult<ConsensusResponse> {
+    use std::collections::{BTreeMap, HashSet};
+
+    #[cfg(not(feature = "windows"))]
+    let _ = (new_num_instances, now_at_propose);
+
+    let removed_set: HashSet<[u8; 16]> = removed_instance_ids
+        .iter()
+        .filter_map(|s| uuid::Uuid::parse_str(s).ok().map(|u| *u.as_bytes()))
+        .collect();
+
+    #[cfg(feature = "windows")]
+    let (to_release, old_cp_keys, acc_batches) = {
+        use super::super::records::{CHECKPOINTS, CheckpointRecord};
+        use crate::distributed::accumulator_store::decode_accumulator_ipc;
+        use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+
+        let rtxn = db
+            .begin_read()
+            .map_err(|e| SaciError::generic(format!("redb read txn (rebalance): {e}")))?;
+
+        let mut to_release: Vec<([u8; 16], ClaimRecord)> = Vec::new();
+        if !removed_set.is_empty() {
+            match rtxn.open_table(CLAIMS) {
+                Ok(table) => {
+                    for item in table
+                        .iter()
+                        .map_err(|e| SaciError::generic(format!("iter claims (rebalance): {e}")))?
+                    {
+                        let (k, v) = item.map_err(|e| {
+                            SaciError::generic(format!("claims iter item (rebalance): {e}"))
+                        })?;
+                        let key_bytes: [u8; 16] = k
+                            .value()
+                            .try_into()
+                            .map_err(|_| SaciError::generic("claim key not 16 bytes"))?;
+                        let record: ClaimRecord = dec(v.value())?;
+                        if record.status == ClaimStatus::Claimed
+                            && removed_set.contains(&record.instance_id)
+                        {
+                            to_release.push((key_bytes, record));
+                        }
+                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(e) => return Err(SaciError::generic(format!("open claims (rebalance): {e}"))),
+            }
+        }
+
+        let sentinel_be = ACCUMULATOR_STAGE_SENTINEL.to_be_bytes();
+        let mut old_cp_keys: Vec<[u8; 20]> = Vec::new();
+        let mut acc_batches = Vec::new();
+        match rtxn.open_table(CHECKPOINTS) {
+            Ok(table) => {
+                for item in table
+                    .iter()
+                    .map_err(|e| SaciError::generic(format!("iter checkpoints (rebalance): {e}")))?
+                {
+                    let (k, v) = item.map_err(|e| {
+                        SaciError::generic(format!("checkpoints iter item (rebalance): {e}"))
+                    })?;
+                    let key_bytes: [u8; 20] = match k.value().try_into() {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+                    if key_bytes[16..20] != sentinel_be {
+                        continue;
+                    }
+                    let cp: CheckpointRecord = dec(v.value())?;
+                    old_cp_keys.push(key_bytes);
+                    if let Some(batch) = decode_accumulator_ipc(&cp.ipc_bytes)? {
+                        acc_batches.push(batch);
+                    }
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => {
+                return Err(SaciError::generic(format!(
+                    "open checkpoints (rebalance): {e}"
+                )));
+            }
+        }
+
+        (to_release, old_cp_keys, acc_batches)
+    };
+
+    #[cfg(not(feature = "windows"))]
+    let (to_release, old_cp_keys, acc_batches) = {
+        let rtxn = db
+            .begin_read()
+            .map_err(|e| SaciError::generic(format!("redb read txn (rebalance): {e}")))?;
+
+        let mut to_release: Vec<([u8; 16], ClaimRecord)> = Vec::new();
+        if !removed_set.is_empty() {
+            match rtxn.open_table(CLAIMS) {
+                Ok(table) => {
+                    for item in table
+                        .iter()
+                        .map_err(|e| SaciError::generic(format!("iter claims (rebalance): {e}")))?
+                    {
+                        let (k, v) = item.map_err(|e| {
+                            SaciError::generic(format!("claims iter item (rebalance): {e}"))
+                        })?;
+                        let key_bytes: [u8; 16] = k
+                            .value()
+                            .try_into()
+                            .map_err(|_| SaciError::generic("claim key not 16 bytes"))?;
+                        let record: ClaimRecord = dec(v.value())?;
+                        if record.status == ClaimStatus::Claimed
+                            && removed_set.contains(&record.instance_id)
+                        {
+                            to_release.push((key_bytes, record));
+                        }
+                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(e) => return Err(SaciError::generic(format!("open claims (rebalance): {e}"))),
+            }
+        }
+
+        let old_cp_keys: Vec<[u8; 20]> = Vec::new();
+        let acc_batches: Vec<()> = Vec::new();
+        (to_release, old_cp_keys, acc_batches)
+    };
+
+    if to_release.is_empty() && acc_batches.is_empty() {
+        return Ok(ConsensusResponse::PartitionsRebalanced {
+            released_claims: 0,
+            rebalanced_accumulators: 0,
+        });
+    }
+
+    #[cfg(feature = "windows")]
+    let rebalanced: BTreeMap<u32, ([u8; 20], Vec<u8>)> = if acc_batches.is_empty() {
+        BTreeMap::new()
+    } else {
+        use super::super::keys::{checkpoint_content_hash, checkpoint_key};
+        use super::super::records::CheckpointRecord;
+        use crate::distributed::accumulator_store::{
+            encode_accumulator_ipc, partition_accumulator_claim_id, rebalance_accumulator_batches,
+        };
+        use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+        use crate::windows::CURRENT_ACCUMULATOR_VERSION;
+
+        let sharded = rebalance_accumulator_batches(&acc_batches, new_num_instances.max(1))?;
+        let mut encoded = BTreeMap::new();
+        for (ord, batch) in sharded {
+            let synth_id = partition_accumulator_claim_id(ord);
+            let synth_bytes = *synth_id.as_bytes();
+            let ipc_bytes = encode_accumulator_ipc(&batch)?;
+            let content_hash =
+                checkpoint_content_hash(&synth_bytes, ACCUMULATOR_STAGE_SENTINEL, &ipc_bytes);
+            let cp = CheckpointRecord {
+                batch_id: 0,
+                stage_idx: ACCUMULATOR_STAGE_SENTINEL,
+                ipc_bytes,
+                schema_id: CURRENT_ACCUMULATOR_VERSION,
+                created_at: now_at_propose,
+                content_hash,
+            };
+            let key = checkpoint_key(&synth_bytes, ACCUMULATOR_STAGE_SENTINEL);
+            encoded.insert(ord, (key, enc(&cp)?));
+        }
+        encoded
+    };
+
+    #[cfg(not(feature = "windows"))]
+    let rebalanced: BTreeMap<u32, ([u8; 20], Vec<u8>)> = BTreeMap::new();
+
+    let released_claims = to_release.len() as u32;
+    let rebalanced_accumulators = rebalanced.len() as u32;
+
+    let txn = db
+        .begin_write()
+        .map_err(|e| SaciError::generic(format!("redb write txn (rebalance): {e}")))?;
+
+    if !to_release.is_empty() {
+        let mut claim_table = txn
+            .open_table(CLAIMS)
+            .map_err(|e| SaciError::generic(format!("open claims (rebalance write): {e}")))?;
+        let mut idx_table = txn.open_table(CLAIMS_BY_BATCH).map_err(|e| {
+            SaciError::generic(format!("open claims_by_batch (rebalance write): {e}"))
+        })?;
+        let mut pending_table = txn.open_table(PENDING_BATCHES).map_err(|e| {
+            SaciError::generic(format!("open pending_batches (rebalance write): {e}"))
+        })?;
+
+        for (key_bytes, mut record) in to_release {
+            record.status = ClaimStatus::Pending;
+            record.lease_expires_at = 0;
+            let updated = enc(&record)?;
+            claim_table
+                .insert(key_bytes.as_slice(), updated.as_slice())
+                .map_err(|e| SaciError::generic(format!("update claim (rebalance): {e}")))?;
+
+            let sec_key = claims_by_batch_key(record.batch_id, &key_bytes);
+            let sec_val = claims_by_batch_value(
+                record.row_range_start,
+                record.row_range_end,
+                ClaimStatus::Pending,
+            );
+            idx_table
+                .insert(sec_key.as_slice(), sec_val.as_slice())
+                .map_err(|e| {
+                    SaciError::generic(format!("update claims_by_batch (rebalance): {e}"))
+                })?;
+
+            pending_table
+                .insert(record.batch_id, &[] as &[u8])
+                .map_err(|e| {
+                    SaciError::generic(format!("insert pending_batches (rebalance): {e}"))
+                })?;
+        }
+    }
+
+    if !old_cp_keys.is_empty() || !rebalanced.is_empty() {
+        use super::super::records::CHECKPOINTS;
+        let mut cp_table = txn
+            .open_table(CHECKPOINTS)
+            .map_err(|e| SaciError::generic(format!("open checkpoints (rebalance write): {e}")))?;
+        for old_key in old_cp_keys {
+            cp_table
+                .remove(old_key.as_slice())
+                .map_err(|e| SaciError::generic(format!("remove checkpoint (rebalance): {e}")))?;
+        }
+        for (_, (new_key, bytes)) in rebalanced {
+            cp_table
+                .insert(new_key.as_slice(), bytes.as_slice())
+                .map_err(|e| SaciError::generic(format!("insert checkpoint (rebalance): {e}")))?;
+        }
+    }
+
+    txn.commit()
+        .map_err(|e| SaciError::generic(format!("commit (rebalance): {e}")))?;
+    Ok(ConsensusResponse::PartitionsRebalanced {
+        released_claims,
+        rebalanced_accumulators,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

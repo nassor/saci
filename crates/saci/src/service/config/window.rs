@@ -437,7 +437,7 @@ wasm "p" path="p.wasm" {
     }
 
     #[test]
-    fn window_block_is_rejected_in_cluster_mode() {
+    fn window_block_is_accepted_in_cluster_mode() {
         let raw = r#"
 mode "cluster"
 
@@ -455,9 +455,7 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse");
-        let err = cfg
-            .validate()
-            .expect_err("cluster mode cannot honour a window block");
-        assert!(err.to_string().contains("window"), "got: {err}");
+        cfg.validate()
+            .expect("cluster mode supports service-level window blocks");
     }
 }

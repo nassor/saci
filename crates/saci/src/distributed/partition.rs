@@ -4,13 +4,17 @@
 //! `RecordBatch`. Each claim is uniquely identified by a `Uuid` and has a
 //! lease that must be renewed before it expires.
 
+use std::io::Cursor;
 use std::ops::Range;
 use std::time::Instant;
 
+use arrow_array::RecordBatch;
+use arrow_ipc::reader::StreamReader;
+use arrow_select::concat::concat_batches;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::SaciResult;
+use crate::{SaciError, SaciResult};
 
 /// Hard cap on the Arrow IPC bytes of a single persisted payload: the master
 /// batch a partition source registers, and one stage checkpoint, since this
@@ -149,6 +153,60 @@ pub trait PartitionSource: Send + Sync {
     async fn reclaim_expired(&self, _now_millis: u64) -> SaciResult<u32> {
         Ok(0)
     }
+
+    /// Load and slice the Arrow [`RecordBatch`] covered by an active `claim_id`,
+    /// returning `(batch_id, slice)` when the backing store carries master-batch
+    /// IPC payloads. Stores that rely on external data hooks return `Ok(None)`.
+    async fn load_claimed_batch(&self, _claim_id: Uuid) -> SaciResult<Option<(u64, RecordBatch)>> {
+        Ok(None)
+    }
+}
+
+/// Decode a master batch's stored IPC bytes and slice rows
+/// `[row_start, row_end)`. Returns `Ok(None)` when `ipc_bytes` is empty or does
+/// not carry an Arrow IPC payload (e.g. unit-test synthetic byte stubs).
+pub(crate) fn decode_master_batch_slice(
+    component: &str,
+    ipc_bytes: &[u8],
+    row_start: u32,
+    row_end: u32,
+) -> SaciResult<Option<RecordBatch>> {
+    if ipc_bytes.is_empty() {
+        return Ok(None);
+    }
+    let full = if let Ok(reader) = StreamReader::try_new(Cursor::new(ipc_bytes), None) {
+        let mut parts = Vec::new();
+        for item in reader {
+            parts.push(item.map_err(|e| {
+                SaciError::generic(format!("master batch IPC stream decode failed: {e}"))
+            })?);
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let schema = parts[0].schema();
+        if parts.len() == 1 {
+            parts.into_iter().next().expect("len == 1")
+        } else {
+            concat_batches(&schema, &parts)
+                .map_err(|e| SaciError::generic(format!("master batch IPC concat failed: {e}")))?
+        }
+    } else if let Ok(dataset) = crate::dataset::Dataset::read_ipc(&mut &*ipc_bytes) {
+        match dataset.batch_named(component) {
+            Ok(b) => b.clone(),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let total = full.num_rows();
+    let start = (row_start as usize).min(total);
+    let end = (row_end as usize).min(total);
+    if end <= start {
+        return Ok(Some(RecordBatch::new_empty(full.schema())));
+    }
+    Ok(Some(full.slice(start, end - start)))
 }
 
 #[cfg(test)]

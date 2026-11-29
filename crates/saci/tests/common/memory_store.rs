@@ -39,6 +39,7 @@ struct BatchState {
     batch_id: u64,
     component: String,
     schema_id: u32,
+    ipc_bytes: Vec<u8>,
     total_rows: u32,
     status: RangeStatus,
     claim_id: Uuid,
@@ -96,7 +97,7 @@ impl MemoryStore {
         batch_id: u64,
         component: String,
         schema_id: u32,
-        _ipc_bytes: Vec<u8>,
+        ipc_bytes: Vec<u8>,
         total_rows: u32,
     ) -> SaciResult<()> {
         let mut inner = self.lock();
@@ -109,6 +110,7 @@ impl MemoryStore {
             batch_id,
             component,
             schema_id,
+            ipc_bytes,
             total_rows,
             status: RangeStatus::Pending,
             claim_id: Uuid::nil(),
@@ -193,6 +195,50 @@ impl PartitionSource for MemoryStore {
             }
         }
         Ok(freed)
+    }
+
+    async fn load_claimed_batch(
+        &self,
+        claim_id: Uuid,
+    ) -> SaciResult<Option<(u64, arrow_array::RecordBatch)>> {
+        let ipc = {
+            let inner = self.lock();
+            inner
+                .batches
+                .iter()
+                .find(|b| b.claim_id == claim_id)
+                .map(|b| (b.batch_id, b.ipc_bytes.clone()))
+        };
+        let Some((batch_id, bytes)) = ipc else {
+            return Ok(None);
+        };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let Ok(reader) =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&bytes), None)
+        else {
+            return Ok(None);
+        };
+        let mut parts = Vec::new();
+        for item in reader {
+            parts.push(
+                item.map_err(|e| {
+                    SaciError::generic(format!("memory_store IPC decode failed: {e}"))
+                })?,
+            );
+        }
+        let Some(first) = parts.first() else {
+            return Ok(None);
+        };
+        let schema = first.schema();
+        let batch = if parts.len() == 1 {
+            parts.into_iter().next().expect("len == 1")
+        } else {
+            arrow_select::concat::concat_batches(&schema, &parts)
+                .map_err(|e| SaciError::generic(format!("memory_store IPC concat failed: {e}")))?
+        };
+        Ok(Some((batch_id, batch)))
     }
 }
 

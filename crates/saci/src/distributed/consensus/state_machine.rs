@@ -52,7 +52,8 @@ mod snapshot_io;
 
 use handlers::{
     apply_ack_claim, apply_checkpoint, apply_claim_row_range, apply_heartbeat, apply_poison_batch,
-    apply_reclaim_expired, apply_register_master_batch, apply_release_claim, apply_renew_claim,
+    apply_rebalance_partitions, apply_reclaim_expired, apply_register_master_batch,
+    apply_release_claim, apply_renew_claim,
 };
 
 pub use queries::{
@@ -158,6 +159,14 @@ pub fn apply(db: &Database, command: ConsensusCommand) -> SaciResult<ConsensusRe
             batch_id,
             now_at_propose,
         } => apply_poison_batch(db, batch_id, now_at_propose),
+
+        ConsensusCommand::RebalancePartitions {
+            new_num_instances,
+            removed_instance_ids,
+            now_at_propose,
+        } => {
+            apply_rebalance_partitions(db, new_num_instances, &removed_instance_ids, now_at_propose)
+        }
     }
 }
 

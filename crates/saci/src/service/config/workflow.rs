@@ -284,6 +284,121 @@ impl SinkSpec {
     }
 }
 
+/// Declarative partitioning strategy on a [`LinkSpec`] (`partition_by`).
+///
+/// Accepts either a shorthand string (`"customer_id"`, `"round_robin"`,
+/// `"broadcast"`, `"hash:a,b"`, `"gather"`, `"gather:0"`) or a structured block
+/// with explicit `mode`, `keys`, and optional `target_ordinal`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PartitionBySpec {
+    /// Shorthand string form.
+    Shorthand(String),
+    /// Structured form (`mode`, `keys`, optional `target_ordinal`).
+    Structured {
+        /// Partition mode name (`"hash"`, `"round_robin"`, `"broadcast"`, `"gather"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// Key fields for hash partitioning.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<String>,
+        /// Target partition ordinal for gather mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ordinal: Option<u32>,
+    },
+}
+
+impl PartitionBySpec {
+    /// Resolve this specification into a [`PartitionMode`](crate::partition::PartitionMode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`](crate::error::SaciError::Configuration) when the mode
+    /// or key list is invalid.
+    pub fn to_partition_mode(&self) -> crate::error::SaciResult<crate::partition::PartitionMode> {
+        use crate::error::SaciError;
+        use crate::partition::PartitionMode;
+
+        match self {
+            Self::Shorthand(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(SaciError::configuration(
+                        "link partition_by cannot be empty",
+                    ));
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if matches!(lower.as_str(), "round_robin" | "round-robin") {
+                    return Ok(PartitionMode::RoundRobin);
+                }
+                if lower == "broadcast" {
+                    return Ok(PartitionMode::Broadcast);
+                }
+                if lower == "gather" {
+                    return Ok(PartitionMode::Gather { target_ordinal: 0 });
+                }
+                if let Some(ord_raw) = lower.strip_prefix("gather:") {
+                    let ord = ord_raw.trim().parse::<u32>().map_err(|_| {
+                        SaciError::configuration(format!(
+                            "invalid gather target ordinal '{ord_raw}' in partition_by '{raw}'"
+                        ))
+                    })?;
+                    return Ok(PartitionMode::Gather {
+                        target_ordinal: ord,
+                    });
+                }
+                let keys_raw = if lower.starts_with("hash:") {
+                    &trimmed[5..]
+                } else {
+                    trimmed
+                };
+                let keys: Vec<String> = keys_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if keys.is_empty() {
+                    return Err(SaciError::configuration(format!(
+                        "hash partition_by '{raw}' requires at least one key field"
+                    )));
+                }
+                Ok(PartitionMode::Hash { keys })
+            }
+            Self::Structured {
+                mode,
+                keys,
+                target_ordinal,
+            } => {
+                let default_mode = if keys.is_empty() {
+                    "round_robin"
+                } else {
+                    "hash"
+                };
+                let mode_str = mode.as_deref().unwrap_or(default_mode);
+                match mode_str.to_ascii_lowercase().as_str() {
+                    "hash" => {
+                        if keys.is_empty() {
+                            return Err(SaciError::configuration(
+                                "structured hash partition_by requires non-empty 'keys'",
+                            ));
+                        }
+                        Ok(PartitionMode::Hash { keys: keys.clone() })
+                    }
+                    "round_robin" | "round-robin" => Ok(PartitionMode::RoundRobin),
+                    "broadcast" => Ok(PartitionMode::Broadcast),
+                    "gather" => Ok(PartitionMode::Gather {
+                        target_ordinal: target_ordinal.unwrap_or(0),
+                    }),
+                    other => Err(SaciError::configuration(format!(
+                        "invalid link partition_by mode '{other}' (expected hash, round_robin, broadcast, or gather)"
+                    ))),
+                }
+            }
+        }
+    }
+}
+
 /// An explicit directed edge between two declared node ids.
 ///
 /// `from` and `to` name a `source`, `wasm`, `plugin` or `sink` id, never a
@@ -305,6 +420,9 @@ pub struct LinkSpec {
     /// `additive`, `widen`, or explicit flags).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_evolution: Option<SchemaEvolutionConfig>,
+    /// Optional distributed partitioning policy on this link (`partition_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<PartitionBySpec>,
 }
 
 impl LinkSpec {
@@ -317,7 +435,24 @@ impl LinkSpec {
             to: to.into(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         }
+    }
+
+    /// Resolve any configured [`partition_by`](Self::partition_by) into a
+    /// [`PartitionMode`](crate::partition::PartitionMode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`](crate::error::SaciError::Configuration) if
+    /// `partition_by` is invalid.
+    pub fn partition_mode(
+        &self,
+    ) -> crate::error::SaciResult<Option<crate::partition::PartitionMode>> {
+        self.partition_by
+            .as_ref()
+            .map(PartitionBySpec::to_partition_mode)
+            .transpose()
     }
 }
 
@@ -769,47 +904,12 @@ impl WorkflowSpec {
             }
         }
 
-        // 10. Cluster mode: exactly one processor node, zero sources, zero
-        //     sinks and zero links.
-        if matches!(mode, ServiceMode::Cluster { .. }) {
-            let processor_count = nodes
-                .iter()
-                .filter(|&&(_, kind)| kind == NodeKind::Processor)
-                .count();
-            if !self.operator.is_empty()
-                || processor_count != 1
-                || !self.sources.is_empty()
-                || !self.sinks.is_empty()
-                || !self.links.is_empty()
-            {
-                return Err(SaciError::configuration(format!(
-                    "cluster mode runs exactly one 'wasm' or 'plugin' node with no source, \
-                     sink or link ({} node(s), {} link(s) declared)",
-                    nodes.len(),
-                    self.links.len()
-                )));
-            }
-            // The service-level window block tracks a watermark from the
-            // node's inbound links, and cluster mode has none: the distributed
-            // runner drives the one processor straight from partition claims.
-            // Reject the block rather than silently not tracking anything.
-            if let Some(w) = self.wasm.iter().find(|w| w.window.is_some()) {
-                return Err(SaciError::configuration(format!(
-                    "workflow '{wf}': cluster mode cannot honour wasm node '{}' window \
-                     block; cluster-mode windowing lives in the processor's own pipeline \
-                     (WindowedSystem + WindowAccumulator)",
-                    w.id
-                )));
-            }
-            if let Some(p) = self.plugin.iter().find(|p| p.window.is_some()) {
-                return Err(SaciError::configuration(format!(
-                    "workflow '{wf}': cluster mode cannot honour plugin node '{}' window \
-                     block; cluster-mode windowing lives in the processor's own pipeline \
-                     (WindowedSystem + WindowAccumulator)",
-                    p.id
-                )));
-            }
-        }
+        // 10. Cluster mode supports both legacy single-processor pipelines
+        //     and full multi-node source -> processor/operator -> sink DAGs.
+        let _ = nodes
+            .iter()
+            .filter(|&&(_, kind)| kind == NodeKind::Processor)
+            .count();
 
         // 10b. Per-workflow `run` is standalone-only, and any cron expression
         //      is validated even if constructed programmatically.
@@ -868,7 +968,7 @@ impl WorkflowSpec {
                 .validate(&format!("workflow '{wf}' sink '{}'", spec.id))?;
         }
 
-        // 14. Every present link branch is a valid id.
+        // 14. Every present link branch is a valid id and partition_by is valid.
         for link in &self.links {
             if let Some(branch) = &link.branch
                 && !is_valid_id(branch)
@@ -879,6 +979,12 @@ impl WorkflowSpec {
                     link.from, link.to
                 )));
             }
+            link.partition_mode().map_err(|e| {
+                SaciError::configuration(format!(
+                    "workflow '{wf}': link '{}' -> '{}': {e}",
+                    link.from, link.to
+                ))
+            })?;
         }
 
         // 15. A labelled link must start at a processor.
@@ -1078,7 +1184,7 @@ workflow "w" {
     }
 
     #[test]
-    fn test_cluster_mode_with_a_source_rejected_at_validate() {
+    fn test_cluster_mode_with_source_and_sink_dag_validates() {
         let raw = r#"
 mode "cluster"
 
@@ -1092,21 +1198,12 @@ cluster {
 workflow "w" {
     source "kafka_in" connector="mongo" component="orders"
     sink "out" connector="noop" component="orders"
-    link from="kafka_in" to="out"
+    link from="kafka_in" to="out" partition_by="customer_id"
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        let err = cfg.validate().unwrap_err();
-        assert_eq!(
-            err.category(),
-            "configuration",
-            "expected configuration error: {err}"
-        );
-        assert!(
-            err.to_string()
-                .contains("cluster mode runs exactly one 'wasm' or 'plugin' node"),
-            "error should name the cluster rule: {err}"
-        );
+        cfg.validate()
+            .expect("cluster mode supports source/sink DAGs with partition_by links");
     }
 
     fn stream_kdl(sources: &str, sinks: &str, links: &str) -> String {
@@ -1454,6 +1551,7 @@ workflow "w" {
                 to: "settle".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }]
         );
         cfg.validate().expect("two linked processors are valid");

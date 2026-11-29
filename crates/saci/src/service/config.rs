@@ -96,6 +96,8 @@ pub use self::retry::RetryConfig;
 pub use self::store::StoreConfig;
 pub use self::window::WindowConfig;
 pub(crate) use self::workflow::NodeKind;
+#[allow(unused_imports)]
+pub use self::workflow::PartitionBySpec;
 pub use self::workflow::{
     CodecSpec, CorruptRecordPolicy, LinkSpec, SchemaEvolutionConfig, SchemaSpec, SinkSpec,
     SourceSpec, WorkflowSpec,
@@ -488,9 +490,13 @@ impl ServiceConfig {
             }
 
             let node_id = self.node.id;
-            if !config.peers.iter().any(|p| p.id == node_id) {
+            let has_dynamic_addr = config
+                .listen_addr
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty());
+            if !config.peers.iter().any(|p| p.id == node_id) && !has_dynamic_addr {
                 return Err(SaciError::configuration(format!(
-                    "node id {node_id} is not listed in cluster.peers"
+                    "node id {node_id} is not listed in cluster.peers and cluster.listen_addr is not set"
                 )));
             }
 
@@ -516,14 +522,10 @@ impl ServiceConfig {
 
         // Cross-workflow constraints, enforced after every workflow passes
         // its own graph rules.
-        //
-        // Cluster mode runs one distributed group per process: exactly one
-        // workflow may be declared.
-        if matches!(self.mode, ServiceMode::Cluster { .. }) && self.workflows.len() != 1 {
-            return Err(SaciError::configuration(format!(
-                "cluster mode requires exactly one workflow; found {}",
-                self.workflows.len()
-            )));
+        if self.workflows.is_empty() {
+            return Err(SaciError::configuration(
+                "at least one workflow must be declared",
+            ));
         }
 
         // Workflow ids are process-unique so topology and logs can name a
@@ -627,23 +629,6 @@ impl ServiceConfig {
             ));
         }
 
-        // A cluster workflow declares no `source` node: it ingests through
-        // `PartitionSource`'s claim-and-lease mechanism, so there is no
-        // admission for a controller to govern and the cluster runner builds
-        // no `FlowPlan` at all. Refused rather than ignored, so a block that
-        // would do nothing is never mistaken for one that works.
-        if matches!(self.mode, ServiceMode::Cluster { .. })
-            && self.flow_control != FlowControlConfig::default()
-        {
-            return Err(SaciError::configuration(
-                "mode \"cluster\" does not take a `flow_control` block: a cluster workflow \
-                 declares no source node, so there is no admission to govern",
-            ));
-        }
-
-        // The block's own values, after the cluster refusal above: a cluster
-        // config that also mis-sets a key must hear that the block does not
-        // belong there, not that one of its numbers is out of range.
         self.flow_control
             .validate(&FlowControlConfig::default(), "flow_control")?;
         for wf in &self.workflows {
@@ -657,15 +642,6 @@ impl ServiceConfig {
             }
         }
 
-        // A cluster workflow declares no source or sink node either, so
-        // there is no connector for a heal policy to replace. Refused rather
-        // than ignored, for the same reason as `flow_control`.
-        if matches!(self.mode, ServiceMode::Cluster { .. }) && self.heal != HealConfig::default() {
-            return Err(SaciError::configuration(
-                "mode \"cluster\" does not take a `heal` block: a cluster workflow \
-                 declares no source or sink node, so there is no connector to rebuild",
-            ));
-        }
         self.heal.validate(&HealConfig::default(), "heal")?;
         for wf in &self.workflows {
             for source in &wf.sources {
@@ -684,18 +660,6 @@ impl ServiceConfig {
                     )?;
                 }
             }
-        }
-
-        // Same reason once more: a dead letter is a batch a sink refused, and
-        // a cluster workflow declares no sink node.
-        if matches!(self.mode, ServiceMode::Cluster { .. })
-            && let Some(wf) = self.workflows.iter().find(|wf| wf.dlq.is_some())
-        {
-            return Err(SaciError::configuration(format!(
-                "mode \"cluster\" does not take a `dlq` block (workflow '{}'): a cluster \
-                 workflow declares no sink node, so there is nothing to dead-letter",
-                wf.id
-            )));
         }
 
         if let Some(StoreConfig::Redb { path, .. }) = &self.store
@@ -977,23 +941,14 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        let err = cfg
-            .validate()
-            .expect_err("cluster mode must refuse a flow_control block");
-        assert!(
-            err.to_string()
-                .contains("does not take a `flow_control` block"),
-            "error should name the rejected block: {err}"
-        );
+        cfg.validate()
+            .expect("cluster mode supports service-level flow_control block");
     }
 
-    /// The refusal outranks the block's own value checks, the way the `store`
-    /// refusal outranks `store redb: path must not be empty`. An operator who
-    /// put the block somewhere it does nothing needs to hear that first; the
-    /// range of a key inside it is beside the point.
+    /// Out-of-range values inside `flow_control` are still rejected in cluster mode.
     #[cfg(feature = "wasm-host")]
     #[test]
-    fn test_cluster_flow_control_refusal_outranks_its_value_checks() {
+    fn test_cluster_flow_control_validates_field_bounds() {
         let raw = r#"
 mode "cluster"
 
@@ -1015,16 +970,9 @@ workflow "w" {
         let cfg = parse(raw).expect("parse should succeed");
         let err = cfg
             .validate()
-            .expect_err("cluster mode must refuse a flow_control block")
+            .expect_err("out-of-range growth_factor must fail validation")
             .to_string();
-        assert!(
-            err.contains("does not take a `flow_control` block"),
-            "the placement refusal must win over the range check: {err}"
-        );
-        assert!(
-            !err.contains("growth_factor"),
-            "an out-of-range key inside a block that does not belong is not the error to report: {err}"
-        );
+        assert!(err.contains("growth_factor"), "got: {err}");
     }
 
     /// The same config without one validates.
@@ -1501,11 +1449,8 @@ workflow "b" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("cluster mode requires exactly one workflow; found 2"),
-            "got: {err}"
-        );
+        cfg.validate()
+            .expect("cluster mode supports multiple independent workflows");
     }
 
     #[test]
@@ -1718,16 +1663,13 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("mode \"cluster\" does not take a `heal` block"),
-            "got: {err}"
-        );
+        cfg.validate()
+            .expect("cluster mode supports service-level heal block");
     }
 
     #[cfg(feature = "wasm-host")]
     #[test]
-    fn a_cluster_config_with_a_dlq_block_is_rejected() {
+    fn a_cluster_config_with_a_dlq_block_is_accepted() {
         let raw = r#"
 mode "cluster"
 
@@ -1744,11 +1686,8 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("mode \"cluster\" does not take a `dlq` block"),
-            "got: {err}"
-        );
+        cfg.validate()
+            .expect("cluster mode supports workflow dlq blocks");
     }
 
     // ── Writer ───────────────────────────────────────────────────────────────

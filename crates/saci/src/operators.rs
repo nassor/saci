@@ -6,6 +6,7 @@
 
 pub mod aggregate;
 pub mod deduplicate;
+pub mod exchange;
 pub mod expr;
 pub mod group_by;
 pub mod hash;
@@ -21,6 +22,9 @@ pub mod window_agg;
 
 pub use aggregate::{AggregateOp, AggregateSpec};
 pub use deduplicate::{DeduplicateState, DeduplicateSystem, KeepPolicy};
+#[cfg(feature = "distributed")]
+pub use exchange::DistributedExchangeResource;
+pub use exchange::ExchangeSystem;
 pub use expr::{
     BinaryOp, Expr, FilterSystem, ProjectItem, ProjectSystem, ScalarFunc, ScalarValue, UnaryOp,
 };

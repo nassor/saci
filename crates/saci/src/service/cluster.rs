@@ -23,9 +23,10 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use tokio_util::sync::CancellationToken;
 
 use crate::SaciError;
@@ -35,10 +36,18 @@ use crate::distributed::consensus::driver::{
     ArrowRaftDriver, ArrowRaftDriverConfig, ArrowRaftDriverHandle,
 };
 use crate::distributed::consensus::store::RedbSharedStore;
-use crate::distributed::runner::{DistributedRunner, RunnerConfig};
+use crate::distributed::consensus::transport::{ClusterMembershipWire, request_cluster_join};
+use crate::distributed::exchange::ExchangeRouter;
+use crate::distributed::runner::{DistributedRunner, KeyPartition, RunnerConfig};
 use crate::distributed::strategy::CheckpointStrategy;
-use crate::service::builder::BuiltWorkflow;
+use crate::operators::DistributedExchangeResource;
+use crate::service::builder::{BuiltEdge, BuiltNodeKind, BuiltWorkflow, edge_selected};
 use crate::service::config::{ClusterConfig, ServiceConfig, ServiceMode};
+use crate::service::dlq::DeadLetterQueue;
+use crate::service::runner::{
+    NodeRunKind, Nodes, PassLog, finish_all_sinks, finish_all_sources, write_staged,
+};
+use crate::service::standalone::WorkflowStats;
 
 // ── File names ────────────────────────────────────────────────────────────────
 
@@ -85,7 +94,95 @@ pub struct ClusterStats {
     pub total_duration_ms: u64,
 }
 
-/// Run the cluster scheduler until `cancel` is signalled.
+/// Live runtime controller for dynamic Raft cluster membership and partition
+/// rebalancing on a running cluster node.
+#[derive(Clone)]
+pub struct ClusterController {
+    handle: Arc<ArrowRaftDriverHandle>,
+    store: Arc<RedbSharedStore>,
+    listen_addr: String,
+}
+
+impl ClusterController {
+    /// Local node Raft ID.
+    #[must_use]
+    pub fn node_id(&self) -> u64 {
+        self.handle.node_id()
+    }
+
+    /// Advertised Raft/exchange socket address of this node.
+    #[must_use]
+    pub fn listen_addr(&self) -> &str {
+        &self.listen_addr
+    }
+
+    /// Snapshot live Raft voters, learners, leader ID, and term.
+    #[must_use]
+    pub fn members(&self) -> ClusterMembershipWire {
+        self.handle.membership()
+    }
+
+    /// Compute this node's current [`KeyPartition`] ordinal and width from
+    /// active sorted voter IDs.
+    #[must_use]
+    pub fn key_partition(&self) -> KeyPartition {
+        self.handle.key_partition()
+    }
+
+    /// Peer-to-peer Arrow IPC exchange router attached to this node.
+    #[must_use]
+    pub fn exchange_router(&self) -> Arc<ExchangeRouter> {
+        self.handle.exchange_router()
+    }
+
+    /// Shared consensus-backed store handle.
+    #[must_use]
+    pub fn store(&self) -> &Arc<RedbSharedStore> {
+        &self.store
+    }
+
+    /// Add (or promote) a peer in the Raft cluster, forwarding to the leader if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError`] if Raft membership change fails.
+    pub async fn join(
+        &self,
+        node_id: u64,
+        addr: impl Into<String>,
+        voter: bool,
+    ) -> SaciResult<ClusterMembershipWire> {
+        self.handle.join_member(node_id, addr, voter).await
+    }
+
+    /// Remove a peer from the Raft cluster, forwarding to the leader if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError`] if Raft membership removal fails.
+    pub async fn leave(&self, node_id: u64) -> SaciResult<ClusterMembershipWire> {
+        self.handle.remove_member(node_id).await
+    }
+
+    /// Synchronize exchange peer tables and propose deterministic claim and
+    /// `WindowAccumulator` shard rebalancing across the current active voters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError`] if proposing `RebalancePartitions` fails.
+    pub async fn rebalance(&self, removed_instance_ids: Vec<String>) -> SaciResult<(u32, u32)> {
+        self.handle.sync_exchange_members();
+        let width = self.handle.membership().voters.len().max(1) as u32;
+        self.store
+            .rebalance_partitions(width, removed_instance_ids)
+            .await
+    }
+}
+
+/// Run the cluster scheduler over a single workflow until `cancel` is signalled.
+///
+/// Supports both legacy processor-only distributed batch processing (via
+/// [`DistributedRunner`]) and full multi-node source->operator/processor->sink DAGs.
 ///
 /// # Errors
 ///
@@ -103,6 +200,21 @@ pub async fn run_cluster(
     config: &ServiceConfig,
     cancel: CancellationToken,
 ) -> SaciResult<ClusterStats> {
+    run_cluster_workflows(vec![built], config, cancel, None).await
+}
+
+/// Run the cluster scheduler over one or more workflows until `cancel` is
+/// signalled, optionally publishing the live [`ClusterController`] into `controller_slot`.
+///
+/// # Errors
+///
+/// Same as [`run_cluster`].
+pub async fn run_cluster_workflows(
+    workflows: Vec<BuiltWorkflow>,
+    config: &ServiceConfig,
+    cancel: CancellationToken,
+    controller_slot: Option<Arc<OnceLock<Arc<ClusterController>>>>,
+) -> SaciResult<ClusterStats> {
     let start = std::time::Instant::now();
     let mut stats = ClusterStats::default();
 
@@ -115,23 +227,36 @@ pub async fn run_cluster(
         }
     };
 
+    if workflows.is_empty() {
+        return Err(SaciError::configuration(
+            "run_cluster_workflows requires at least one workflow",
+        ));
+    }
+
     let data_dir = &config.node.data_dir;
 
     validate_data_dir(data_dir, config.node.id)?;
 
-    let this_peer = cluster
-        .peers
-        .iter()
-        .find(|p| p.id == config.node.id)
+    let this_peer_addr = cluster
+        .listen_addr
+        .clone()
+        .or_else(|| {
+            cluster
+                .peers
+                .iter()
+                .find(|p| p.id == config.node.id)
+                .map(|p| p.addr.clone())
+        })
         .ok_or_else(|| {
             SaciError::configuration(format!(
-                "node id {} not found in cluster peers",
+                "node id {} not found in cluster peers and cluster.listen_addr is unset",
                 config.node.id
             ))
         })?;
+    let is_dynamic_joiner = !cluster.peers.iter().any(|p| p.id == config.node.id);
 
-    let listen_addr: SocketAddr = this_peer.addr.parse().map_err(|e| {
-        SaciError::configuration(format!("invalid peer addr '{}': {e}", this_peer.addr))
+    let listen_addr: SocketAddr = this_peer_addr.parse().map_err(|e| {
+        SaciError::configuration(format!("invalid peer addr '{}': {e}", this_peer_addr))
     })?;
 
     // Peer addresses are stored as strings; the transport layer resolves them
@@ -167,12 +292,40 @@ pub async fn run_cluster(
         tokio_util::task::AbortOnDropHandle::new(handle.spawn_tcp_server(listen_addr).await?);
 
     let bootstrap_lock = data_dir.join(BOOTSTRAP_LOCK_FILE);
-    if cluster.bootstrap && !bootstrap_lock.exists() {
+    if is_dynamic_joiner && !bootstrap_lock.exists() {
+        let mut joined_seed = false;
+        let deadline = tokio::time::Instant::now() + RAFT_SETTLE_TIMEOUT;
+        while tokio::time::Instant::now() < deadline && !cancel.is_cancelled() {
+            for peer in &cluster.peers {
+                if let Ok(_wire) =
+                    request_cluster_join(&peer.addr, config.node.id, this_peer_addr.clone(), true)
+                        .await
+                {
+                    joined_seed = true;
+                    break;
+                }
+            }
+            if joined_seed {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RAFT_SETTLE_POLL_INTERVAL) => {}
+                _ = cancel.cancelled() => break,
+            }
+        }
+        if !joined_seed && !cancel.is_cancelled() {
+            return Err(SaciError::generic(format!(
+                "dynamic node {} failed to join any configured seed peer within {}s",
+                config.node.id,
+                RAFT_SETTLE_TIMEOUT.as_secs()
+            )));
+        }
+    } else if cluster.bootstrap && !bootstrap_lock.exists() {
         bootstrap_cluster(
             &handle,
             cluster,
             config.node.id,
-            &this_peer.addr,
+            &this_peer_addr,
             &bootstrap_lock,
         )
         .await?;
@@ -189,6 +342,7 @@ pub async fn run_cluster(
     // early: an uninitialised node reports `Learner` immediately, before it
     // has heard from anyone.
     let mut joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
+    handle.sync_exchange_members();
 
     // Bound to the returned handle's lifetime: `AbortOnDropHandle` stops the
     // recorder on every exit path from `run_cluster`, including the fallible
@@ -198,104 +352,146 @@ pub async fn run_cluster(
         cancel.child_token(),
     ));
 
+    let _rebalance_watcher = if cluster.auto_rebalance {
+        Some(tokio_util::task::AbortOnDropHandle::new(
+            spawn_rebalance_watcher(
+                handle.clone(),
+                cluster_store(&handle, cluster),
+                config.node.id,
+                cancel.child_token(),
+            ),
+        ))
+    } else {
+        None
+    };
+
+    let controller = Arc::new(ClusterController {
+        handle: Arc::new(handle.clone()),
+        store: Arc::new(cluster_store(&handle, cluster)),
+        listen_addr: this_peer_addr,
+    });
+    if let Some(slot) = controller_slot {
+        let _ = slot.set(Arc::clone(&controller));
+    }
+
     let metrics = handle.metrics();
     stats.last_raft_term = Some(metrics.current_term);
     stats.last_leader_id = metrics.current_leader;
 
-    let store = cluster_store(&handle, cluster);
+    let is_legacy_single_processor = workflows.len() == 1
+        && workflows[0].nodes.len() == 1
+        && matches!(workflows[0].nodes[0].kind, BuiltNodeKind::Processor { .. });
 
-    let producer_cancel = cancel.child_token();
-    // ServiceConfig::validate rejects sources in cluster mode, so built.nodes
-    // contains no BuiltNodeKind::Source by the time run_cluster runs.
-    debug_assert!(
-        built
-            .nodes
-            .iter()
-            .all(|n| !matches!(n.kind, super::builder::BuiltNodeKind::Source(_))),
-        "cluster runner received a source node — validate() should have rejected this config"
-    );
-    let source_task: Option<tokio::task::JoinHandle<()>> = None;
-    let _ = producer_cancel; // unused until sources are wired
+    if is_legacy_single_processor {
+        let store = cluster_store(&handle, cluster);
+        let mut nodes = workflows.into_iter().next().expect("len == 1").nodes;
+        let node = nodes.pop().expect("len == 1");
+        let runtime = match node.kind {
+            BuiltNodeKind::Processor { runtime, .. } => runtime,
+            _ => unreachable!("checked BuiltNodeKind::Processor above"),
+        };
+        let dataset_template = runtime.template_dataset();
 
-    // The clone-empty template gives each partition a fresh, schema-registered
-    // Dataset with no row data. Config validation (rule 11) guarantees the
-    // workflow declared exactly one node and that it is a processor.
-    let mut nodes = built.nodes;
-    let node = nodes
-        .pop()
-        .expect("cluster mode config validation guarantees exactly one node");
-    let runtime = match node.kind {
-        super::builder::BuiltNodeKind::Processor { runtime, .. } => runtime,
-        _ => unreachable!("cluster mode config validation guarantees the one node is a processor"),
-    };
-    let dataset_template = runtime.template_dataset();
+        // Gate 3b: the persisted checkpoints on this node must belong to the same
+        // schema shape the pipeline declares, or resuming would mix layouts.
+        crate::service::validation::validate_schema_fingerprint(
+            dataset_template.schemas().fingerprint(),
+            store.persisted_schema_id().await?,
+        )?;
 
-    // Gate 3b: the persisted checkpoints on this node must belong to the same
-    // schema shape the pipeline declares, or resuming would mix layouts.
-    crate::service::validation::validate_schema_fingerprint(
-        dataset_template.schemas().fingerprint(),
-        store.persisted_schema_id().await?,
-    )?;
-
-    let runner_config = RunnerConfig {
-        checkpoint_strategy: CheckpointStrategy::EveryStage,
-        // Cluster mode is guaranteed exactly one workflow by
-        // `ServiceConfig::validate`.
-        workflow_id: config.workflows[0].id.clone(),
-        processor_id: node.id.clone(),
-        ..Default::default()
-    };
-
-    let runner = DistributedRunner::new(store, runtime, runner_config);
-
-    let runner_cancel = cancel.child_token();
-
-    // A cluster node outlives an empty work pool. `DistributedRunner::run`
-    // returns as soon as `claim_next_batch` finds nothing, and a node that
-    // exited there would leave the cluster before an operator registered any
-    // work, taking its vote with it. So the run is re-entered after an idle
-    // pause until cancellation.
-    //
-    // At-least-once guarantee: if the cancellation arm wins, the in-flight
-    // `runner.run()` future is dropped and the current batch is NOT acked via
-    // `PartitionSource::ack_claim`. On the next run, the `PartitionSource`
-    // redelivers it (via claim lease expiry or unacked claim). Scheduler
-    // systems must therefore be idempotent.
-    while !runner_cancel.is_cancelled() {
-        if !joined {
-            joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
-        }
-
-        let processed = tokio::select! {
-            result = runner.run(|| dataset_template.clone_empty()) => result,
-            _ = runner_cancel.cancelled() => break,
+        let handle_for_kp = handle.clone();
+        let runner_config = RunnerConfig {
+            checkpoint_strategy: CheckpointStrategy::EveryStage,
+            workflow_id: config.workflows[0].id.clone(),
+            processor_id: node.id.clone(),
+            dynamic_partition: Some(Arc::new(move || handle_for_kp.key_partition())),
+            ..Default::default()
         };
 
-        match processed {
-            Ok(n) => {
-                stats.batches_processed += n as u64;
+        let runner = DistributedRunner::new(store, runtime, runner_config);
+
+        let runner_cancel = cancel.child_token();
+
+        while !runner_cancel.is_cancelled() {
+            if !joined {
+                joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
             }
-            Err(e) => {
-                stats.batches_failed += 1;
-                // Log but keep the node in the cluster: a store error is
-                // transient (a leaderless moment, a lost claim race), and
-                // dropping the vote would make it worse.
-                eprintln!("[saci cluster] runner error: {e}");
+
+            let processed = tokio::select! {
+                result = runner.run(|| dataset_template.clone_empty()) => result,
+                _ = runner_cancel.cancelled() => break,
+            };
+
+            match processed {
+                Ok(n) => {
+                    stats.batches_processed += n as u64;
+                }
+                Err(e) => {
+                    stats.batches_failed += 1;
+                    eprintln!("[saci cluster] runner error: {e}");
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
+                _ = runner_cancel.cancelled() => break,
+            }
+        }
+    } else {
+        let runner_cancel = cancel.child_token();
+        let mut dag_workflows: Vec<ClusterDagWorkflow> = workflows
+            .into_iter()
+            .map(ClusterDagWorkflow::from_built)
+            .collect();
+
+        while !runner_cancel.is_cancelled() {
+            if !joined {
+                joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
+            }
+
+            let mut made_progress = false;
+            for wf in &mut dag_workflows {
+                if runner_cancel.is_cancelled() {
+                    break;
+                }
+                match wf
+                    .step_once(
+                        &handle,
+                        controller.exchange_router(),
+                        &mut stats,
+                        &runner_cancel,
+                    )
+                    .await
+                {
+                    Ok(progressed) => {
+                        if progressed {
+                            made_progress = true;
+                        }
+                    }
+                    Err(e) => {
+                        stats.batches_failed += 1;
+                        eprintln!(
+                            "[saci cluster] workflow '{}' DAG pass error: {e}",
+                            wf.workflow_id
+                        );
+                    }
+                }
+            }
+
+            if !made_progress {
+                tokio::select! {
+                    _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
+                    _ = runner_cancel.cancelled() => break,
+                }
             }
         }
 
-        tokio::select! {
-            _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
-            _ = runner_cancel.cancelled() => break,
+        for wf in &mut dag_workflows {
+            wf.finish().await;
         }
     }
 
     eprintln!("[saci cluster] cluster runner cancelled, initiating shutdown");
-
-    // Cancel the source producer (if it ever runs).
-    if let Some(task) = source_task {
-        task.abort();
-    }
 
     // openraft alpha.17 does not expose trigger_leader_transfer on the public
     // Raft API, so shutdown skips it. The cost is one election cycle of
@@ -322,6 +518,523 @@ pub async fn run_cluster(
     stats.total_duration_ms = start.elapsed().as_millis() as u64;
 
     Ok(stats)
+}
+
+/// Live execution state for one multi-node DAG workflow in cluster mode.
+struct ClusterDagWorkflow {
+    workflow_id: String,
+    nodes: Nodes,
+    prior: Vec<Option<Vec<u8>>>,
+    dlq: Option<DeadLetterQueue>,
+    wf_stats: WorkflowStats,
+    /// Precomputed inbound partitioned links `(from_idx, to_idx, edge_idx)` so
+    /// asynchronous slices from remote peers can be drained every tick.
+    partitioned_inbound: Vec<(usize, usize, usize)>,
+}
+
+impl ClusterDagWorkflow {
+    fn from_built(built: BuiltWorkflow) -> Self {
+        let workflow_id = built.workflow_id;
+        let nodes = Nodes::from_built(built.nodes);
+        let n = nodes.ids.len();
+        let mut partitioned_inbound = Vec::new();
+        for (from, edges) in nodes.downstream.iter().enumerate() {
+            for (edge_idx, edge) in edges.iter().enumerate() {
+                if edge.partition_by.is_some() {
+                    partitioned_inbound.push((from, edge.node, edge_idx));
+                }
+            }
+        }
+        Self {
+            workflow_id,
+            nodes,
+            prior: vec![None; n],
+            dlq: None,
+            wf_stats: WorkflowStats::default(),
+            partitioned_inbound,
+        }
+    }
+
+    async fn finish(&mut self) {
+        let ids = &self.nodes.ids;
+        finish_all_sources(
+            &mut self.nodes.sources,
+            ids,
+            &self.workflow_id,
+            &mut self.nodes.node_stats,
+            &mut self.wf_stats,
+        )
+        .await;
+        finish_all_sinks(
+            &mut self.nodes.sinks,
+            ids,
+            &self.workflow_id,
+            &mut self.nodes.node_stats,
+            &mut self.wf_stats,
+            false,
+        )
+        .await;
+    }
+
+    async fn step_once(
+        &mut self,
+        handle: &ArrowRaftDriverHandle,
+        router: Arc<ExchangeRouter>,
+        cluster_stats: &mut ClusterStats,
+        cancel: &CancellationToken,
+    ) -> SaciResult<bool> {
+        let n = self.nodes.ids.len();
+        let mut made_progress = false;
+        let pass_log = PassLog {
+            #[cfg(feature = "tracing")]
+            span: &tracing::Span::none(),
+            workflow_id: &self.workflow_id,
+            iteration: self.wf_stats.iterations + 1,
+        };
+
+        // 1. Drain any batches already waiting in partitioned link inboxes.
+        for &(from, to, edge_idx) in &self.partitioned_inbound {
+            let Some(comp) = resolve_node_component(&self.nodes, from) else {
+                continue;
+            };
+            let stage_id = format!("link:{from}:{to}");
+            let drained = router.inbox(&self.workflow_id, &stage_id, comp).drain();
+            if !drained.is_empty() {
+                made_progress = true;
+                let policy = self.nodes.edge_evolutions[from][edge_idx];
+                for slice in drained {
+                    deliver_slice_to_node(
+                        to,
+                        comp,
+                        slice,
+                        policy,
+                        &self.nodes.kinds,
+                        &mut self.nodes.datasets,
+                        &self.nodes.sink_schemas,
+                        &mut self.nodes.staged,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Execute each node in topological order.
+        for i in 0..n {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match self.nodes.kinds[i] {
+                NodeRunKind::Source => {
+                    let comp =
+                        self.nodes.components[i].expect("source node always declares a component");
+                    let Some(source) = self.nodes.sources[i].as_mut() else {
+                        continue;
+                    };
+                    match source.next_batch().await {
+                        Ok(Some(batch)) if batch.num_rows() > 0 => {
+                            made_progress = true;
+                            let rows = batch.num_rows() as u64;
+                            self.nodes.node_stats[i].rows += rows;
+                            self.nodes.node_stats[i].batches += 1;
+                            if let Some(m) = self.nodes.source_metrics[i].as_ref() {
+                                m.rows(rows);
+                                m.batch();
+                            }
+                            fan_out_cluster_source(
+                                i,
+                                &self.workflow_id,
+                                comp,
+                                &batch,
+                                &router,
+                                &self.nodes.downstream,
+                                &self.nodes.edge_evolutions,
+                                &self.nodes.kinds,
+                                &mut self.nodes.datasets,
+                                &self.nodes.sink_schemas,
+                                &mut self.nodes.staged,
+                            )
+                            .await?;
+                        }
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(e) => {
+                            self.wf_stats.iteration_errors += 1;
+                            return Err(e);
+                        }
+                    }
+                }
+                NodeRunKind::Processor => {
+                    let has_rows = self.nodes.datasets[i]
+                        .as_ref()
+                        .is_some_and(|ds| ds.rows() > 0);
+                    let has_pending_inbox =
+                        !has_rows && router.has_pending_workflow(&self.workflow_id);
+                    if !has_rows && !has_pending_inbox {
+                        continue;
+                    }
+                    {
+                        let ds = self.nodes.datasets[i]
+                            .as_mut()
+                            .expect("processor node keeps dataset");
+                        ds.insert_resource(handle.key_partition());
+                        ds.insert_resource(DistributedExchangeResource {
+                            router: Arc::clone(&router),
+                            workflow_id: self.workflow_id.clone(),
+                        });
+                    }
+                    #[cfg(feature = "windows")]
+                    if has_rows && let Some(metrics) = self.nodes.processor_metrics[i].as_ref() {
+                        crate::service::runner::advance_watermark(
+                            i,
+                            &mut self.nodes.trackers,
+                            &mut self.nodes.datasets,
+                            &self.nodes.ids,
+                            metrics,
+                            &mut self.wf_stats,
+                            pass_log,
+                        );
+                    }
+
+                    let rows_in = self.nodes.datasets[i]
+                        .as_ref()
+                        .map_or(0, |ds| ds.rows() as u64);
+                    let run_start = std::time::Instant::now();
+                    let runtime = self.nodes.runtimes[i]
+                        .as_ref()
+                        .expect("processor node keeps runtime");
+                    let ds = self.nodes.datasets[i]
+                        .as_mut()
+                        .expect("processor node keeps dataset");
+                    let out = runtime.run_batch(ds, self.prior[i].as_deref()).await?;
+                    self.prior[i] = out.state;
+
+                    let rows_out = ds.rows() as u64;
+                    if rows_in == 0 && rows_out == 0 {
+                        continue;
+                    }
+                    made_progress = true;
+                    let wall_ns = run_start.elapsed().as_nanos() as u64;
+                    self.nodes.node_stats[i].rows += rows_out;
+                    self.nodes.node_stats[i].batches += 1;
+                    cluster_stats.batches_processed += 1;
+                    if let Some(m) = self.nodes.processor_metrics[i].as_ref() {
+                        m.batch(wall_ns, rows_in, rows_out, 1, 0);
+                    }
+
+                    let out_snapshot = self.nodes.datasets[i]
+                        .replace(runtime.template_dataset())
+                        .expect("processor node keeps dataset");
+
+                    deliver_cluster_processor_outbound(
+                        i,
+                        &self.workflow_id,
+                        &out_snapshot,
+                        &out.routes,
+                        out.branch_batches.as_ref(),
+                        &router,
+                        &self.nodes.downstream,
+                        &self.nodes.edge_evolutions,
+                        &self.nodes.kinds,
+                        &self.nodes.components,
+                        &mut self.nodes.datasets,
+                        &self.nodes.sink_schemas,
+                        &mut self.nodes.staged,
+                    )
+                    .await?;
+                }
+                NodeRunKind::Sink => {
+                    if self.nodes.staged[i].is_empty() {
+                        continue;
+                    }
+                    made_progress = true;
+                    let comp =
+                        self.nodes.components[i].expect("sink node always declares component");
+                    let Some(sink) = self.nodes.sinks[i].as_mut() else {
+                        continue;
+                    };
+                    let metrics = self.nodes.sink_metrics[i]
+                        .as_ref()
+                        .expect("sink node keeps metrics");
+                    write_staged(
+                        sink.as_mut(),
+                        &mut self.nodes.staged[i],
+                        &self.nodes.ids[i],
+                        metrics,
+                        comp,
+                        &self.workflow_id,
+                        &mut self.nodes.node_stats[i],
+                        &mut self.wf_stats,
+                        self.dlq.as_mut(),
+                        Some(pass_log),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if made_progress {
+            self.wf_stats.iterations += 1;
+        }
+        Ok(made_progress)
+    }
+}
+
+fn resolve_node_component<'a>(nodes: &Nodes, idx: usize) -> Option<&'a str> {
+    if let Some(c) = nodes.components[idx] {
+        return Some(c);
+    }
+    nodes.datasets[idx]
+        .as_ref()
+        .and_then(|ds| ds.schemas().iter().next().map(|(&name, _)| name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_slice_to_node(
+    to: usize,
+    component: &str,
+    batch: RecordBatch,
+    policy: crate::schema::EvolutionPolicy,
+    kinds: &[NodeRunKind],
+    datasets: &mut [Option<crate::Dataset>],
+    sink_schemas: &[Option<Arc<arrow_schema::Schema>>],
+    staged: &mut [Vec<RecordBatch>],
+) -> SaciResult<()> {
+    if batch.num_rows() == 0 {
+        return Ok(());
+    }
+    match kinds[to] {
+        NodeRunKind::Processor => datasets[to]
+            .as_mut()
+            .expect("processor node keeps dataset")
+            .append_record_batch_evolved(component, batch, policy)
+            .map(|_| ()),
+        NodeRunKind::Sink => {
+            let evolved = if let Some(target) = sink_schemas[to].as_ref() {
+                crate::schema::evolve_batch(&batch, target, policy)?
+            } else {
+                batch
+            };
+            if evolved.num_rows() > 0 {
+                staged[to].push(evolved);
+            }
+            Ok(())
+        }
+        NodeRunKind::Source => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_via_edge(
+    from: usize,
+    edge_idx: usize,
+    edge: &BuiltEdge,
+    workflow_id: &str,
+    component: &str,
+    batch: &RecordBatch,
+    router: &ExchangeRouter,
+    edge_evolutions: &[Vec<crate::schema::EvolutionPolicy>],
+    kinds: &[NodeRunKind],
+    datasets: &mut [Option<crate::Dataset>],
+    sink_schemas: &[Option<Arc<arrow_schema::Schema>>],
+    staged: &mut [Vec<RecordBatch>],
+) -> SaciResult<()> {
+    let policy = edge_evolutions
+        .get(from)
+        .and_then(|v| v.get(edge_idx))
+        .copied()
+        .unwrap_or_default();
+    if let Some(mode) = &edge.partition_by {
+        let stage_id = format!("link:{from}:{}", edge.node);
+        let slices = router
+            .shuffle_batch(workflow_id, &stage_id, component, batch, mode)
+            .await?;
+        for slice in slices {
+            deliver_slice_to_node(
+                edge.node,
+                component,
+                slice,
+                policy,
+                kinds,
+                datasets,
+                sink_schemas,
+                staged,
+            )?;
+        }
+        Ok(())
+    } else {
+        deliver_slice_to_node(
+            edge.node,
+            component,
+            batch.clone(),
+            policy,
+            kinds,
+            datasets,
+            sink_schemas,
+            staged,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fan_out_cluster_source(
+    from: usize,
+    workflow_id: &str,
+    component: &str,
+    batch: &RecordBatch,
+    router: &ExchangeRouter,
+    downstream: &[Vec<BuiltEdge>],
+    edge_evolutions: &[Vec<crate::schema::EvolutionPolicy>],
+    kinds: &[NodeRunKind],
+    datasets: &mut [Option<crate::Dataset>],
+    sink_schemas: &[Option<Arc<arrow_schema::Schema>>],
+    staged: &mut [Vec<RecordBatch>],
+) -> SaciResult<()> {
+    for (edge_idx, edge) in downstream[from].iter().enumerate() {
+        deliver_via_edge(
+            from,
+            edge_idx,
+            edge,
+            workflow_id,
+            component,
+            batch,
+            router,
+            edge_evolutions,
+            kinds,
+            datasets,
+            sink_schemas,
+            staged,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_cluster_processor_outbound(
+    i: usize,
+    workflow_id: &str,
+    ds: &crate::Dataset,
+    routes: &Option<Vec<String>>,
+    branch_batches: Option<&crate::operators::BranchPayloads>,
+    router: &ExchangeRouter,
+    downstream: &[Vec<BuiltEdge>],
+    edge_evolutions: &[Vec<crate::schema::EvolutionPolicy>],
+    kinds: &[NodeRunKind],
+    components: &[Option<&'static str>],
+    datasets: &mut [Option<crate::Dataset>],
+    sink_schemas: &[Option<Arc<arrow_schema::Schema>>],
+    staged: &mut [Vec<RecordBatch>],
+) -> SaciResult<()> {
+    for (edge_idx, edge) in downstream[i].iter().enumerate() {
+        if !edge_selected(routes, &edge.branch) {
+            continue;
+        }
+        if let Some(branch_name) = &edge.branch
+            && let Some(payloads) = branch_batches
+            && let Some(batch) = payloads.batches.get(branch_name)
+        {
+            deliver_via_edge(
+                i,
+                edge_idx,
+                edge,
+                workflow_id,
+                payloads.component,
+                batch,
+                router,
+                edge_evolutions,
+                kinds,
+                datasets,
+                sink_schemas,
+                staged,
+            )
+            .await?;
+            continue;
+        }
+
+        let target_comp = components[edge.node];
+        if let Some(comp) = target_comp
+            && let Ok(batch) = ds.batch_named(comp)
+        {
+            deliver_via_edge(
+                i,
+                edge_idx,
+                edge,
+                workflow_id,
+                comp,
+                batch,
+                router,
+                edge_evolutions,
+                kinds,
+                datasets,
+                sink_schemas,
+                staged,
+            )
+            .await?;
+            continue;
+        }
+
+        for (&name, _) in ds.schemas().iter() {
+            if let Ok(batch) = ds.batch_named(name)
+                && batch.num_rows() > 0
+            {
+                deliver_via_edge(
+                    i,
+                    edge_idx,
+                    edge,
+                    workflow_id,
+                    target_comp.unwrap_or(name),
+                    batch,
+                    router,
+                    edge_evolutions,
+                    kinds,
+                    datasets,
+                    sink_schemas,
+                    staged,
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Watch live Raft membership and automatically sync exchange members and
+/// rebalance accumulator shards when voters change and this node is leader.
+fn spawn_rebalance_watcher(
+    handle: ArrowRaftDriverHandle,
+    store: RedbSharedStore,
+    node_id: u64,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_voters: Vec<u64> = handle
+            .membership()
+            .voters
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        last_voters.sort_unstable();
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let wire = handle.membership();
+                    let mut voters: Vec<u64> = wire.voters.iter().map(|(id, _)| *id).collect();
+                    voters.sort_unstable();
+                    voters.dedup();
+                    if voters != last_voters && !voters.is_empty() {
+                        handle.sync_exchange_members();
+                        if wire.leader_id == Some(node_id) {
+                            let width = voters.len().max(1) as u32;
+                            if let Err(e) = store.rebalance_partitions(width, Vec::new()).await {
+                                eprintln!("[saci cluster] auto-rebalance failed: {e}");
+                            }
+                        }
+                        last_voters = voters;
+                    }
+                }
+                _ = cancel.cancelled() => break,
+            }
+        }
+    })
 }
 
 /// Record `saci_raft_commit_index`, `saci_raft_term` and `saci_raft_leader_id`
@@ -618,6 +1331,8 @@ mod tests {
                     election_timeout_ms: 300,
                     heartbeat_interval_ms: 50,
                     snapshot_log_interval: 1000,
+                    listen_addr: None,
+                    auto_rebalance: true,
                 },
             },
             workflows: vec![WorkflowSpec {
@@ -781,6 +1496,8 @@ mod tests {
             election_timeout_ms: 300,
             heartbeat_interval_ms: 50,
             snapshot_log_interval: 1000,
+            listen_addr: None,
+            auto_rebalance: true,
         };
 
         bootstrap_cluster(&handle, &cluster, 1, &addr.to_string(), &bootstrap_lock)
@@ -835,6 +1552,8 @@ mod tests {
             election_timeout_ms: 300,
             heartbeat_interval_ms: 50,
             snapshot_log_interval: 1000,
+            listen_addr: None,
+            auto_rebalance: true,
         };
         bootstrap_cluster(
             &handle,
@@ -1094,6 +1813,8 @@ mod tests {
             election_timeout_ms: 1_500,
             heartbeat_interval_ms: 300,
             snapshot_log_interval: 12_500,
+            listen_addr: None,
+            auto_rebalance: true,
         };
 
         let raft_config = driver_config(
@@ -1156,6 +1877,8 @@ mod tests {
             election_timeout_ms: 300,
             heartbeat_interval_ms: 50,
             snapshot_log_interval: 1000,
+            listen_addr: None,
+            auto_rebalance: true,
         };
 
         assert_eq!(

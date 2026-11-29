@@ -88,7 +88,7 @@ pub use async_trait::async_trait;
 pub use component::Component;
 pub use dataset::Dataset;
 pub use error::{SaciError, SaciResult};
-pub use partition::KeyPartition;
+pub use partition::{KeyPartition, PartitionMode, partition_batch};
 pub use pipeline::{Pipeline, RunStats};
 pub use retry::RetryMode;
 pub use row::Row;
@@ -198,11 +198,11 @@ pub mod prelude {
     pub use crate::column::ComponentView;
     pub use crate::operators::{
         AggregateOp, AggregateSpec, BinaryOp, BranchPayloads, BranchRule, DataQualityState,
-        DataQualitySystem, DeduplicateState, DeduplicateSystem, Expr, FilterSystem, GroupBySystem,
-        IntervalJoinState, IntervalJoinSystem, JoinKey, JoinKind, JoinSystem, KeepPolicy,
-        LookupJoinState, LookupJoinSystem, ProjectItem, ProjectSystem, QualityFailureAction,
-        QualityRule, QualitySplit, RouteMode, RouteSystem, ScalarFunc, ScalarValue, SortKey,
-        SortSystem, SqlSystem, TopNSystem, UnaryOp, UnnestSystem,
+        DataQualitySystem, DeduplicateState, DeduplicateSystem, ExchangeSystem, Expr, FilterSystem,
+        GroupBySystem, IntervalJoinState, IntervalJoinSystem, JoinKey, JoinKind, JoinSystem,
+        KeepPolicy, LookupJoinState, LookupJoinSystem, ProjectItem, ProjectSystem,
+        QualityFailureAction, QualityRule, QualitySplit, RouteMode, RouteSystem, ScalarFunc,
+        ScalarValue, SortKey, SortSystem, SqlSystem, TopNSystem, UnaryOp, UnnestSystem,
     };
     #[cfg(feature = "windows")]
     pub use crate::operators::{WindowAggregateState, WindowAggregateSystem, WindowColumns};
@@ -212,9 +212,10 @@ pub mod prelude {
     pub use crate::processor;
     pub use crate::sdk;
     pub use crate::{
-        Component, Dataset, FieldRef, KeyPartition, ParallelSystem, Pipeline, PipelineConfig,
-        RetryMode, Row, RunStats, SaciError, SaciResult, Scheduler, SchemaRegistry, SliceWriteSet,
-        System, SystemMeta, WriteSet, async_trait, parallel_fn, system_fn,
+        Component, Dataset, FieldRef, KeyPartition, ParallelSystem, PartitionMode, Pipeline,
+        PipelineConfig, RetryMode, Row, RunStats, SaciError, SaciResult, Scheduler, SchemaRegistry,
+        SliceWriteSet, System, SystemMeta, WriteSet, async_trait, parallel_fn, partition_batch,
+        system_fn,
     };
     #[cfg(feature = "engine")]
     pub use crate::{

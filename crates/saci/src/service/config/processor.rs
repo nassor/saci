@@ -166,6 +166,7 @@ impl PluginSpec {
 /// - `"interval_join"`: `left`, `right`, `into`, `on`, `left_time_field`, `right_time_field`, `lower_bound_ms`, `upper_bound_ms`
 /// - `"lookup_join"`: `left`, `right`, `into`, `on`, optional `join_type` (`inner|left`), optional `right_key_unique`
 /// - `"deduplicate"`: `keys` (`key_fields`), optional `keep` (`first|last`), `time_field`, `ttl_ms`, `max_keys`, `stateful` (`component`, optional `into`)
+/// - `"exchange"` / `"repartition"` / `"shuffle"`: `mode` (`hash|round_robin|broadcast|gather`), `keys`, optional `partitions`, `target_ordinal` (`component`, optional `into`)
 /// - `"window"`: `aggregates` (`component`, optional `into`, `keys`, `window_id_field`, `window_start_field`, `window_end_field`, `emit_bounds`, plus required `window { ... }` child block)
 /// - `"route"` / `"branch"`: `branches` map/list, optional `mode` (`row|first_row|any|all`), `exclusive`, `default` (`component`, optional `into`)
 /// - `"quality"` / `"assert"`: row-level validation with `rules`, optional `on_violation` (`quarantine|fail|drop`), `quarantine_into`, `diagnostics` (`component`, optional `into`)
@@ -180,7 +181,7 @@ pub struct OperatorSpec {
     pub name: Option<String>,
     /// Operator kind (`"sql"`, `"filter"`, `"project"`, `"group_by"`, `"window"`,
     /// `"sort"`, `"top_n"`, `"unnest"`, `"join"`, `"interval_join"`,
-    /// `"lookup_join"`, `"deduplicate"`, `"route"`, `"branch"`, `"quality"`, `"assert"`).
+    /// `"lookup_join"`, `"deduplicate"`, `"exchange"`, `"repartition"`, `"shuffle"`, `"route"`, `"branch"`, `"quality"`, `"assert"`).
     pub kind: String,
     /// Input component name (or in-place component) for single-input operators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,7 +236,8 @@ impl OperatorSpec {
         let wf_ctx = format!("workflow '{workflow_id}': operator '{}'", self.id);
         match self.kind.as_str() {
             "filter" | "project" | "group_by" | "sort" | "top_n" | "unnest" | "deduplicate"
-            | "route" | "branch" | "quality" | "assert" => {
+            | "exchange" | "repartition" | "shuffle" | "route" | "branch" | "quality"
+            | "assert" => {
                 if self.component.as_deref().is_none_or(str::is_empty) {
                     return Err(SaciError::configuration(format!(
                         "{wf_ctx} (kind='{}') requires 'component'",
@@ -279,7 +281,7 @@ impl OperatorSpec {
                 return Err(SaciError::configuration(format!(
                     "{wf_ctx}: unknown operator kind '{other}' (expected sql, filter, project, \
                      group_by, window, route, branch, quality, assert, sort, top_n, unnest, join, \
-                     interval_join, lookup_join, or deduplicate)"
+                     interval_join, lookup_join, deduplicate, exchange, repartition, or shuffle)"
                 )));
             }
         }

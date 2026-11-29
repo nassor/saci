@@ -750,6 +750,7 @@ connection url="nats://localhost:4222" password="hunter2"
                 to: "settlements".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -855,6 +856,7 @@ connection url="nats://localhost:4222" password="hunter2"
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, sink];
@@ -887,10 +889,12 @@ connection url="nats://localhost:4222" password="hunter2"
             BuiltEdge {
                 node: 1,
                 branch: Some("high".to_string()),
+                partition_by: None,
             },
             BuiltEdge {
                 node: 2,
                 branch: Some("low".to_string()),
+                partition_by: None,
             },
         ];
         let nodes = [
@@ -929,6 +933,7 @@ connection dsn="postgres://postgres:s3cret@127.0.0.1:5432/saci"
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, sink];
@@ -969,6 +974,7 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "udp");
         let nodes = [source, sink];
@@ -1015,11 +1021,13 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut processor = built_processor("validate", Some("build/validate.wasm"));
         processor.downstream.push(BuiltEdge {
             node: 2,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, processor, sink];
@@ -1127,6 +1135,7 @@ field "v" type="int64" nullable=#false
                 to: "bridge_out".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -1171,6 +1180,7 @@ field "v" type="int64" nullable=#false
                 to: "orders_out".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -1182,6 +1192,7 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let bridge_out = built_sink("bridge_out", "channel");
         let producer_nodes = [source, bridge_out];
@@ -1190,6 +1201,7 @@ field "v" type="int64" nullable=#false
         bridge_in.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let orders_out = built_sink("orders_out", "file");
         let consumer_nodes = [bridge_in, orders_out];

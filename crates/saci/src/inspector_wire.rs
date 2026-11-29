@@ -835,6 +835,83 @@ pub struct ReloadReport {
     pub topology_version: u64,
 }
 
+// ── Cluster membership & rebalancing wire types ──────────────────────────────
+
+/// One member in a live Raft cluster snapshot (`GET /api/cluster/members`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMemberWire {
+    /// Raft node ID.
+    pub node_id: u64,
+    /// Configured or advertised Raft/exchange address (`"host:port"`).
+    pub addr: String,
+    /// `"voter"` or `"learner"`.
+    pub role: String,
+}
+
+/// Live Raft membership and partition assignment snapshot (`GET /api/cluster/members`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMembersResponse {
+    /// Responding node's Raft ID.
+    pub node_id: u64,
+    /// Responding node's advertised Raft/exchange address.
+    pub listen_addr: String,
+    /// Current Raft leader node ID, if known.
+    pub leader_id: Option<u64>,
+    /// Current Raft term.
+    pub term: u64,
+    /// This node's current zero-based partition ordinal among sorted voters.
+    pub partition_ordinal: u32,
+    /// Total active voter count used as partition width.
+    pub partition_count: u32,
+    /// Voting members.
+    pub voters: Vec<ClusterMemberWire>,
+    /// Non-voting learner members.
+    pub learners: Vec<ClusterMemberWire>,
+}
+
+/// Body for `POST /api/cluster/join`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterJoinRequest {
+    /// Raft node ID of the joining node.
+    pub node_id: u64,
+    /// Reachable `"host:port"` Raft/exchange address of the joining node.
+    pub addr: String,
+    /// Whether to promote the node immediately from learner to voter (defaults to `true`).
+    #[serde(default = "default_cluster_join_voter")]
+    pub voter: bool,
+}
+
+const fn default_cluster_join_voter() -> bool {
+    true
+}
+
+/// Body for `POST /api/cluster/leave`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterLeaveRequest {
+    /// Raft node ID of the departing node.
+    pub node_id: u64,
+}
+
+/// Optional body for `POST /api/cluster/rebalance`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterRebalanceRequest {
+    /// Optional runner instance UUIDs whose active batch claims should be
+    /// returned to `Pending` immediately.
+    #[serde(default)]
+    pub removed_instances: Vec<String>,
+}
+
+/// Response body returned by `POST /api/cluster/{join,leave,rebalance}`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMutationResponse {
+    /// Operation outcome summary (`"ok"`).
+    pub status: String,
+    /// Human-readable description of the cluster state change.
+    pub message: String,
+    /// Updated live cluster membership and partition layout.
+    pub members: ClusterMembersResponse,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

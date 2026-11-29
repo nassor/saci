@@ -242,6 +242,8 @@ async fn main() -> SaciResult<()> {
         processor_id: "fulfillment".to_string(),
         #[cfg(feature = "windows")]
         partition_mask: None,
+        #[cfg(feature = "windows")]
+        dynamic_partition: None,
     };
 
     let node_id = args.node_id;

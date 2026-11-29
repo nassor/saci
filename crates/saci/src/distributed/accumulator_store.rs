@@ -26,6 +26,9 @@
 //! before the claim is acked.
 
 #[cfg(feature = "windows")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "windows")]
 use arrow_array::RecordBatch;
 
 #[cfg(feature = "windows")]
@@ -127,6 +130,91 @@ pub async fn save_accumulator_state(
             CURRENT_ACCUMULATOR_VERSION,
         )
         .await
+}
+
+/// Deterministic synthetic claim identifier associated with a partition
+/// ordinal's rebalanced [`WindowAccumulator`] checkpoint.
+#[cfg(feature = "windows")]
+#[must_use]
+pub fn partition_accumulator_claim_id(partition_ordinal: u32) -> Uuid {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(b"saci-acc");
+    bytes[12..16].copy_from_slice(&partition_ordinal.to_be_bytes());
+    Uuid::from_bytes(bytes)
+}
+
+/// Decode a persisted [`WindowAccumulator`] checkpoint payload written by
+/// [`save_accumulator_state`].
+#[cfg(feature = "windows")]
+pub(crate) fn decode_accumulator_ipc(bytes: &[u8]) -> SaciResult<Option<RecordBatch>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let dataset = Dataset::read_ipc(&mut &*bytes)?;
+    let batch = match dataset.batch_named(WindowAccumulator::name()) {
+        Err(_) => return Ok(None),
+        Ok(b) if b.num_rows() == 0 => return Ok(None),
+        Ok(b) => b.clone(),
+    };
+    let on_disk_version = dataset
+        .schemas()
+        .get_version(WindowAccumulator::name())
+        .unwrap_or(1);
+    WindowAccumulator::migrate(on_disk_version, batch).map(Some)
+}
+
+/// Encode a rebalanced [`WindowAccumulator`] batch in the exact single-component
+/// IPC format expected by [`load_accumulator_state`].
+#[cfg(feature = "windows")]
+pub(crate) fn encode_accumulator_ipc(batch: &RecordBatch) -> SaciResult<Vec<u8>> {
+    let rows = WindowAccumulator::from_record_batch(batch)?;
+    let mut ds = Dataset::new();
+    ds.register::<WindowAccumulator>()?;
+    if !rows.is_empty() {
+        ds.append::<WindowAccumulator>(&rows)?;
+    }
+    let mut buf = Vec::new();
+    ds.write_component_ipc::<WindowAccumulator>(&mut buf)?;
+    Ok(buf)
+}
+
+/// Merge and re-shard multiple [`WindowAccumulator`] batches across
+/// `0..new_num_instances` using `key_hash.rem_euclid(new_num_instances)`.
+///
+/// Empty partitions are omitted from the returned map.
+///
+/// # Errors
+///
+/// Returns an error if any input batch fails `WindowAccumulator` decoding or
+/// re-encoding.
+#[cfg(feature = "windows")]
+pub fn rebalance_accumulator_batches(
+    batches: &[RecordBatch],
+    new_num_instances: u32,
+) -> SaciResult<BTreeMap<u32, RecordBatch>> {
+    let width = i64::from(new_num_instances.max(1));
+    let mut by_key: BTreeMap<(String, i64, i64), WindowAccumulator> = BTreeMap::new();
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        for row in WindowAccumulator::from_record_batch(batch)? {
+            by_key.insert(
+                (row.source_component.clone(), row.window_id, row.key_hash),
+                row,
+            );
+        }
+    }
+    let mut buckets: BTreeMap<u32, Vec<WindowAccumulator>> = BTreeMap::new();
+    for (_, row) in by_key {
+        let target_ord = row.key_hash.rem_euclid(width) as u32;
+        buckets.entry(target_ord).or_default().push(row);
+    }
+    let mut out = BTreeMap::new();
+    for (ord, rows) in buckets {
+        out.insert(ord, WindowAccumulator::to_record_batch(&rows)?);
+    }
+    Ok(out)
 }
 
 #[cfg(all(test, feature = "windows"))]
@@ -291,5 +379,42 @@ mod tests {
 
         let loaded = load_accumulator_state(&store, claim_id).await.unwrap();
         assert!(loaded.is_none(), "empty accumulator should load as None");
+    }
+
+    #[test]
+    fn test_rebalance_accumulator_batches_reshards_by_new_width() {
+        let rows: Vec<WindowAccumulator> = (0..12_i64)
+            .map(|h| WindowAccumulator {
+                version: Some(CURRENT_ACCUMULATOR_VERSION),
+                source_component: "Orders".to_string(),
+                window_id: 7,
+                key_hash: h,
+                count: h + 1,
+                sum_f64: Some(h as f64 * 2.0),
+                min_f64: Some(h as f64),
+                max_f64: Some(h as f64),
+                session_start_ts: None,
+                session_end_ts: None,
+                finalized_at_watermark: None,
+            })
+            .collect();
+
+        let b0 = WindowAccumulator::to_record_batch(&rows[..6]).unwrap();
+        let b1 = WindowAccumulator::to_record_batch(&rows[6..]).unwrap();
+
+        let sharded = rebalance_accumulator_batches(&[b0, b1], 3).unwrap();
+        let mut recovered_total = 0usize;
+        for (ord, batch) in &sharded {
+            let accs = WindowAccumulator::from_record_batch(batch).unwrap();
+            for acc in &accs {
+                assert_eq!(acc.key_hash.rem_euclid(3) as u32, *ord);
+            }
+            recovered_total += accs.len();
+        }
+        assert_eq!(recovered_total, 12);
+        assert_ne!(
+            partition_accumulator_claim_id(0),
+            partition_accumulator_claim_id(1)
+        );
     }
 }

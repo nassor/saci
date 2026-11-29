@@ -56,9 +56,13 @@ use crate::distributed::consensus::types::SaciTypeConfig;
 pub use client::TcpNetwork;
 pub use client::TcpNetworkFactory;
 #[cfg(feature = "distributed-raft")]
-pub(crate) use client::forward_proposal;
+pub(crate) use client::{
+    forward_proposal, request_cluster_join, request_cluster_leave, send_exchange_batch,
+};
 #[cfg(feature = "distributed-raft")]
 pub use server::RaftTcpServer;
+#[cfg(feature = "distributed-raft")]
+pub use wire::ClusterMembershipWire;
 #[cfg(feature = "distributed-raft")]
 pub(crate) use wire::{RpcEnvelope, RpcResponse, SnapshotChunkMsg, SnapshotFinalMsg};
 
