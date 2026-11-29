@@ -101,6 +101,14 @@ async fn cmd_init(global: &GlobalOpts) -> Result<(), SaciError> {
     Ok(())
 }
 
+#[cfg(feature = "service-cluster")]
+fn http_client() -> Result<reqwest::Client, SaciError> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| SaciError::generic(format!("failed to build HTTP client: {e}")))
+}
+
 /// Show cluster status from the running node's HTTP API.
 ///
 /// Queries `/status` and prints the node's identity line.
@@ -108,7 +116,7 @@ async fn cmd_init(global: &GlobalOpts) -> Result<(), SaciError> {
 async fn cmd_status(global: &GlobalOpts, url: Option<&str>) -> Result<(), SaciError> {
     let addr = super::status::resolve_url(global, url)?;
 
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let resp = client
         .get(format!("{addr}/status"))
         .send()
@@ -165,7 +173,7 @@ fn print_members(members: &ClusterMembersResponse) {
 #[cfg(feature = "service-cluster")]
 async fn cmd_members(global: &GlobalOpts, url: Option<&str>) -> Result<(), SaciError> {
     let addr = super::status::resolve_url(global, url)?;
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let resp = client
         .get(format!("{addr}/api/cluster/members"))
         .send()
@@ -195,7 +203,7 @@ async fn cmd_join(
     url: Option<&str>,
 ) -> Result<(), SaciError> {
     let base = super::status::resolve_url(global, url)?;
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let resp = client
         .post(format!("{base}/api/cluster/join"))
         .json(&ClusterJoinRequest {
@@ -225,7 +233,7 @@ async fn cmd_join(
 #[cfg(feature = "service-cluster")]
 async fn cmd_leave(global: &GlobalOpts, node_id: u64, url: Option<&str>) -> Result<(), SaciError> {
     let base = super::status::resolve_url(global, url)?;
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let resp = client
         .post(format!("{base}/api/cluster/leave"))
         .json(&ClusterLeaveRequest { node_id })
@@ -255,7 +263,7 @@ async fn cmd_rebalance(
     url: Option<&str>,
 ) -> Result<(), SaciError> {
     let base = super::status::resolve_url(global, url)?;
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let resp = client
         .post(format!("{base}/api/cluster/rebalance"))
         .json(&ClusterRebalanceRequest { removed_instances })

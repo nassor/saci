@@ -8,6 +8,7 @@ use redb::{Database, ReadableDatabase, ReadableTable};
 
 use crate::SaciError;
 use crate::SaciResult;
+use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
 use crate::distributed::consensus::types::ConsensusResponse;
 use crate::distributed::partition::MAX_LOG_ENTRY_BYTES;
 
@@ -35,8 +36,33 @@ pub(crate) fn apply_checkpoint(
         });
     }
 
-    // Look up the batch_id from the claim for the checkpoint record.
-    let batch_id = {
+    // Consumed synthetic partition shard (`partition_accumulator_claim_id`) may
+    // be cleared by writing an empty sentinel payload once superseded by a new
+    // claim-chained accumulator checkpoint.
+    if claim_id.as_bytes()[..8] == *b"saci-acc"
+        && stage_idx == ACCUMULATOR_STAGE_SENTINEL
+        && ipc_bytes.is_empty()
+    {
+        let key = checkpoint_key(claim_id.as_bytes(), stage_idx);
+        let txn = db
+            .begin_write()
+            .map_err(|e| SaciError::generic(format!("redb write txn (clear synth cp): {e}")))?;
+        match txn.open_table(CHECKPOINTS) {
+            Ok(mut cp_table) => {
+                cp_table
+                    .remove(key.as_slice())
+                    .map_err(|e| SaciError::generic(format!("remove synth checkpoint: {e}")))?;
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(SaciError::generic(format!("open checkpoints: {e}"))),
+        }
+        txn.commit()
+            .map_err(|e| SaciError::generic(format!("commit (clear synth cp): {e}")))?;
+        return Ok(ConsensusResponse::CheckpointWritten { checkpoint_id: 0 });
+    }
+
+    // Look up batch_id and owning instance_id from the claim.
+    let (batch_id, owner_instance_id) = {
         let txn = db
             .begin_read()
             .map_err(|e| SaciError::generic(format!("redb read txn: {e}")))?;
@@ -61,7 +87,7 @@ pub(crate) fn apply_checkpoint(
             }
             Some(guard) => {
                 let record: ClaimRecord = dec(guard.value())?;
-                record.batch_id
+                (record.batch_id, record.instance_id)
             }
         }
     };
@@ -145,9 +171,58 @@ pub(crate) fn apply_checkpoint(
         };
 
         {
+            let stale_acc_keys: Vec<[u8; 20]> = if stage_idx == ACCUMULATOR_STAGE_SENTINEL {
+                let sentinel_be = ACCUMULATOR_STAGE_SENTINEL.to_be_bytes();
+                let mut candidates = Vec::new();
+                {
+                    let cp_table = txn.open_table(CHECKPOINTS).map_err(|e| {
+                        SaciError::generic(format!("open checkpoints (prune): {e}"))
+                    })?;
+                    for item in cp_table
+                        .iter()
+                        .map_err(|e| SaciError::generic(format!("iter checkpoints (prune): {e}")))?
+                    {
+                        let (k, _) = item.map_err(|e| {
+                            SaciError::generic(format!("checkpoints item (prune): {e}"))
+                        })?;
+                        let Ok(k_bytes): Result<[u8; 20], _> = k.value().try_into() else {
+                            continue;
+                        };
+                        if k_bytes[16..20] == sentinel_be && k_bytes[..16] != *claim_id.as_bytes() {
+                            candidates.push(k_bytes);
+                        }
+                    }
+                }
+                let mut stale = Vec::new();
+                if !candidates.is_empty() {
+                    let claims_table = txn
+                        .open_table(CLAIMS)
+                        .map_err(|e| SaciError::generic(format!("open claims (prune): {e}")))?;
+                    for k_bytes in candidates {
+                        if let Some(raw) = claims_table
+                            .get(&k_bytes[..16])
+                            .map_err(|e| SaciError::generic(format!("get claim (prune): {e}")))?
+                        {
+                            let other: ClaimRecord = dec(raw.value())?;
+                            if other.instance_id == owner_instance_id {
+                                stale.push(k_bytes);
+                            }
+                        }
+                    }
+                }
+                stale
+            } else {
+                Vec::new()
+            };
+
             let mut cp_table = txn
                 .open_table(CHECKPOINTS)
                 .map_err(|e| SaciError::generic(format!("open checkpoints: {e}")))?;
+            for old_key in stale_acc_keys {
+                cp_table
+                    .remove(old_key.as_slice())
+                    .map_err(|e| SaciError::generic(format!("prune prior acc checkpoint: {e}")))?;
+            }
             cp_table
                 .insert(key.as_slice(), bytes.as_slice())
                 .map_err(|e| SaciError::generic(format!("insert checkpoint: {e}")))?;

@@ -162,8 +162,8 @@ connector-peer = ["connector-api", "tls", "tokio/net", "tokio/io-util"]
 # plane's JSON API.
 inspector = ["engine", "tracing", "metrics", "dep:tracing-subscriber", "dep:opentelemetry_sdk"]
 distributed = [
-    "engine", "dep:redb", "dep:uuid", "dep:serde_json", "dep:serde_bytes", "dep:hex",
-    "tokio/net", "tokio/io-util", "dep:tokio-util",
+    "engine", "dep:redb", "dep:uuid", "dep:serde_json", "dep:serde_bytes", "dep:base64",
+    "dep:futures-util", "dep:hex", "tokio/net", "tokio/io-util", "dep:tokio-util",
 ]
 distributed-raft = ["distributed", "dep:openraft", "dep:futures-util", "dep:postcard"]
 # Archival Parquet checkpoint store.

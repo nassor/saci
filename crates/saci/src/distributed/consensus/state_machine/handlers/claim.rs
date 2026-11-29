@@ -5,6 +5,9 @@
 //! `arrow_claims_by_batch` secondary index in lockstep with it, so the
 //! overlap checks never have to sweep the primary table.
 
+#[cfg(feature = "windows")]
+use std::collections::HashMap;
+
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 use crate::SaciError;
@@ -721,7 +724,14 @@ pub(crate) fn apply_rebalance_partitions(
 
         let sentinel_be = ACCUMULATOR_STAGE_SENTINEL.to_be_bytes();
         let mut old_cp_keys: Vec<[u8; 20]> = Vec::new();
-        let mut acc_batches = Vec::new();
+        let claims_table = match rtxn.open_table(CLAIMS) {
+            Ok(t) => Some(t),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(SaciError::generic(format!("open claims (rebalance): {e}"))),
+        };
+        type LatestInstanceBatch = ((u64, u64, [u8; 16]), arrow_array::RecordBatch);
+        let mut latest_by_instance: HashMap<[u8; 16], LatestInstanceBatch> = HashMap::new();
+        let mut orphan_acc_batches = Vec::new();
         match rtxn.open_table(CHECKPOINTS) {
             Ok(table) => {
                 for item in table
@@ -740,8 +750,34 @@ pub(crate) fn apply_rebalance_partitions(
                     }
                     let cp: CheckpointRecord = dec(v.value())?;
                     old_cp_keys.push(key_bytes);
-                    if let Some(batch) = decode_accumulator_ipc(&cp.ipc_bytes)? {
-                        acc_batches.push(batch);
+                    let Some(batch) = decode_accumulator_ipc(&cp.ipc_bytes)? else {
+                        continue;
+                    };
+                    let claim_bytes: [u8; 16] =
+                        key_bytes[..16].try_into().expect("slice len == 16");
+                    let owner_instance = if let Some(ref ct) = claims_table {
+                        ct.get(claim_bytes.as_slice())
+                            .map_err(|e| SaciError::generic(format!("get claim (rebalance): {e}")))?
+                            .map(|g| dec::<ClaimRecord>(g.value()))
+                            .transpose()?
+                            .map(|rec| rec.instance_id)
+                    } else {
+                        None
+                    };
+                    if let Some(inst) = owner_instance {
+                        let order_key = (cp.created_at, cp.batch_id, claim_bytes);
+                        match latest_by_instance.entry(inst) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert((order_key, batch));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                if order_key > slot.get().0 {
+                                    slot.insert((order_key, batch));
+                                }
+                            }
+                        }
+                    } else {
+                        orphan_acc_batches.push(batch);
                     }
                 }
             }
@@ -752,6 +788,11 @@ pub(crate) fn apply_rebalance_partitions(
                 )));
             }
         }
+        let mut acc_batches: Vec<arrow_array::RecordBatch> = latest_by_instance
+            .into_values()
+            .map(|(_, batch)| batch)
+            .collect();
+        acc_batches.extend(orphan_acc_batches);
 
         (to_release, old_cp_keys, acc_batches)
     };
@@ -1919,6 +1960,169 @@ mod tests {
         assert!(
             matches!(resp, ConsensusResponse::Error { .. }),
             "renew with wrong instance must be rejected, got {resp:?}"
+        );
+    }
+
+    #[cfg(feature = "windows")]
+    #[test]
+    fn test_rebalance_prunes_old_instance_accumulator_checkpoints_and_clears_synth() {
+        use crate::component::Component as _;
+        use crate::distributed::accumulator_store::{
+            decode_accumulator_ipc, encode_accumulator_ipc, partition_accumulator_claim_id,
+        };
+        use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+        use crate::distributed::consensus::state_machine::read_checkpoint;
+        use crate::windows::{CURRENT_ACCUMULATOR_VERSION, WindowAccumulator};
+
+        let (db, _path) = temp_db();
+        let inst = uuid::Uuid::now_v7();
+        for batch_id in [1u64, 2u64] {
+            apply(
+                &db,
+                ConsensusCommand::RegisterMasterBatch {
+                    batch_id,
+                    component: "Orders".to_string(),
+                    schema_id: 1,
+                    ipc_bytes: small_ipc(),
+                    total_rows: 10,
+                    now_at_propose: batch_id * 100,
+                },
+            )
+            .unwrap();
+        }
+
+        let claim1 = uuid::Uuid::now_v7();
+        apply(
+            &db,
+            ConsensusCommand::ClaimRowRange {
+                batch_id: 1,
+                row_range_start: 0,
+                row_range_end: 10,
+                claim_id: claim1,
+                instance_id: inst,
+                lease_ttl_millis: 30_000,
+                now_at_propose: 100,
+            },
+        )
+        .unwrap();
+        let win1_batch = WindowAccumulator::to_record_batch(&[WindowAccumulator {
+            version: Some(CURRENT_ACCUMULATOR_VERSION),
+            source_component: "Orders".to_string(),
+            window_id: 1,
+            key_hash: 1,
+            count: 1,
+            sum_f64: Some(10.0),
+            min_f64: Some(10.0),
+            max_f64: Some(10.0),
+            session_start_ts: None,
+            session_end_ts: None,
+            finalized_at_watermark: None,
+        }])
+        .unwrap();
+        apply(
+            &db,
+            ConsensusCommand::Checkpoint {
+                claim_id: claim1,
+                stage_idx: ACCUMULATOR_STAGE_SENTINEL,
+                ipc_bytes: encode_accumulator_ipc(&win1_batch).unwrap(),
+                schema_id: CURRENT_ACCUMULATOR_VERSION,
+                now_at_propose: 150,
+            },
+        )
+        .unwrap();
+
+        let claim2 = uuid::Uuid::now_v7();
+        apply(
+            &db,
+            ConsensusCommand::ClaimRowRange {
+                batch_id: 2,
+                row_range_start: 0,
+                row_range_end: 10,
+                claim_id: claim2,
+                instance_id: inst,
+                lease_ttl_millis: 30_000,
+                now_at_propose: 200,
+            },
+        )
+        .unwrap();
+        // Simulate window 1 closing and only window 2 remaining open on claim2.
+        let win2_batch = WindowAccumulator::to_record_batch(&[WindowAccumulator {
+            version: Some(CURRENT_ACCUMULATOR_VERSION),
+            source_component: "Orders".to_string(),
+            window_id: 2,
+            key_hash: 1,
+            count: 1,
+            sum_f64: Some(20.0),
+            min_f64: Some(20.0),
+            max_f64: Some(20.0),
+            session_start_ts: None,
+            session_end_ts: None,
+            finalized_at_watermark: None,
+        }])
+        .unwrap();
+        apply(
+            &db,
+            ConsensusCommand::Checkpoint {
+                claim_id: claim2,
+                stage_idx: ACCUMULATOR_STAGE_SENTINEL,
+                ipc_bytes: encode_accumulator_ipc(&win2_batch).unwrap(),
+                schema_id: CURRENT_ACCUMULATOR_VERSION,
+                now_at_propose: 250,
+            },
+        )
+        .unwrap();
+
+        // Older claim1 accumulator checkpoint must have been pruned automatically.
+        assert!(
+            read_checkpoint(&db, claim1, ACCUMULATOR_STAGE_SENTINEL)
+                .unwrap()
+                .is_none()
+        );
+
+        let rebal = apply(
+            &db,
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 2,
+                removed_instance_ids: Vec::new(),
+                now_at_propose: 300,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rebal,
+            ConsensusResponse::PartitionsRebalanced {
+                rebalanced_accumulators: 1,
+                ..
+            }
+        ));
+
+        let synth1 = partition_accumulator_claim_id(1);
+        let cp = read_checkpoint(&db, synth1, ACCUMULATOR_STAGE_SENTINEL)
+            .unwrap()
+            .expect("synthetic partition shard 1 written");
+        let rows = WindowAccumulator::from_record_batch(
+            &decode_accumulator_ipc(&cp.ipc_bytes).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].window_id, 2, "closed window 1 must not resurrect");
+
+        // Writing an empty sentinel clears the synthetic partition checkpoint.
+        apply(
+            &db,
+            ConsensusCommand::Checkpoint {
+                claim_id: synth1,
+                stage_idx: ACCUMULATOR_STAGE_SENTINEL,
+                ipc_bytes: Vec::new(),
+                schema_id: CURRENT_ACCUMULATOR_VERSION,
+                now_at_propose: 350,
+            },
+        )
+        .unwrap();
+        assert!(
+            read_checkpoint(&db, synth1, ACCUMULATOR_STAGE_SENTINEL)
+                .unwrap()
+                .is_none()
         );
     }
 }

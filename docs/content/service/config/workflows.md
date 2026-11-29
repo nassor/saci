@@ -90,7 +90,7 @@ and then refuses it, naming that flag.
 | `wasm` | optional `path`, optional `sha3_256`, `config` and `window` children | inbound and outbound |
 | `plugin` | optional `path`, otherwise the same as `wasm`; needs a build with `--features plugin-host` | inbound and outbound |
 | `sink` | `connector`, `component`, optional `codec`, optional `retry`, a `config` child | inbound only |
-| `link` | `from`, `to`, optional `branch` | it is the edge |
+| `link` | `from`, `to`, optional `branch`, `schema_evolution`, `partition_by` | it is the edge |
 
 One source, one processor, one sink is the whole shape:
 
@@ -314,7 +314,7 @@ is the runnable example.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | leading argument | string | required | the operator node id, unique across `source`, `operator`, `wasm`, `plugin` and `sink` |
-| `kind` | string | required | `"filter"`, `"project"`, `"group_by"`, `"window"`, `"route"`, `"branch"`, `"quality"`, `"assert"`, `"sort"`, `"top_n"`, `"unnest"`, `"sql"`, `"deduplicate"`, `"join"`, `"interval_join"` or `"lookup_join"` |
+| `kind` | string | required | `"filter"`, `"project"`, `"group_by"`, `"window"`, `"route"`, `"branch"`, `"quality"`, `"assert"`, `"sort"`, `"top_n"`, `"unnest"`, `"sql"`, `"deduplicate"`, `"join"`, `"interval_join"`, `"lookup_join"` or `"exchange"` (`"repartition"`, `"shuffle"`) |
 | `name` | string | the id | display name on the dashboard |
 | `component` | string | none | input component for unary operators (or SQL fallback output component); omit for binary joins |
 | `left` | string | none | left input component for `"join"`, `"interval_join"` and `"lookup_join"` |
@@ -345,6 +345,7 @@ instead: [Embedding saci-service](@/library/service/_index.md).
 | `to` | string | required | the downstream `operator`, `wasm`, `plugin` or `sink` node id |
 | `branch` | string | none | labels the edge, so the upstream processor or router can choose it per batch or row |
 | `schema_evolution` | string or block | inherits workflow `schema_evolution` | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
+| `partition_by` | string or block | none | distributed partitioning policy in cluster mode (`"customer_id"`, `"hash:a,b"`, `"round_robin"`, `"broadcast"`, `"gather:0"`, or block `{ mode=... keys=... target_ordinal=... }`) |
 
 ### retry
 

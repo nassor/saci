@@ -538,18 +538,43 @@ async fn send_pooled_rpc(
     let bytes = serde_json::to_vec(envelope)
         .map_err(|e| SaciError::generic(format!("{label}: serialize envelope: {e}")))?;
 
-    tokio::time::timeout(RPC_WRITE_TIMEOUT, write_frame(&mut stream, &bytes))
-        .await
-        .map_err(|_| SaciError::generic(format!("{label}: write timeout to {addr}")))?
-        .map_err(|e| SaciError::generic(format!("{label}: write frame: {e}")))?;
+    let write_res = tokio::time::timeout(RPC_WRITE_TIMEOUT, write_frame(&mut stream, &bytes)).await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            pool.record_failure().await;
+            return Err(SaciError::generic(format!("{label}: write frame: {e}")));
+        }
+        Err(_) => {
+            pool.record_failure().await;
+            return Err(SaciError::generic(format!(
+                "{label}: write timeout to {addr}"
+            )));
+        }
+    }
 
-    let raw = tokio::time::timeout(read_timeout, read_frame(&mut stream))
-        .await
-        .map_err(|_| SaciError::generic(format!("{label}: read timeout from {addr}")))?
-        .map_err(|e| SaciError::generic(format!("{label}: read frame: {e}")))?
-        .ok_or_else(|| SaciError::generic(format!("{label}: connection reset by {addr}")))?;
+    let read_res = tokio::time::timeout(read_timeout, read_frame(&mut stream)).await;
+    let raw = match read_res {
+        Ok(Ok(Some(raw))) => raw,
+        Ok(Ok(None)) => {
+            pool.record_failure().await;
+            return Err(SaciError::generic(format!(
+                "{label}: connection reset by {addr}"
+            )));
+        }
+        Ok(Err(e)) => {
+            pool.record_failure().await;
+            return Err(SaciError::generic(format!("{label}: read frame: {e}")));
+        }
+        Err(_) => {
+            pool.record_failure().await;
+            return Err(SaciError::generic(format!(
+                "{label}: read timeout from {addr}"
+            )));
+        }
+    };
 
-    // Return the stream to the pool on success path.
+    pool.record_success().await;
     pool.release(stream).await;
 
     serde_json::from_slice(&raw)
@@ -598,17 +623,35 @@ pub(crate) async fn forward_proposal(
 }
 
 /// Send one peer-to-peer Arrow IPC exchange batch directly to `addr`.
+///
+/// Retries brief transient connect/reset errors (for example while a newly
+/// bootstrapped or restarted peer binds its listener) before returning an error.
 #[cfg(feature = "distributed-raft")]
 pub(crate) async fn send_exchange_batch(addr: &str, env: ExchangeEnvelope) -> SaciResult<u32> {
     let envelope = RpcEnvelope::ExchangeBatch(env);
-    match send_pooled_rpc(
-        addr,
-        &envelope,
-        PROPOSAL_FORWARD_READ_TIMEOUT,
-        "send_exchange_batch",
-    )
-    .await?
-    {
+    let mut attempts = 0usize;
+    let resp = loop {
+        attempts += 1;
+        match send_pooled_rpc(
+            addr,
+            &envelope,
+            PROPOSAL_FORWARD_READ_TIMEOUT,
+            "send_exchange_batch",
+        )
+        .await
+        {
+            Ok(resp) => break resp,
+            Err(err)
+                if attempts < 10
+                    && (err.to_string().contains("ConnectFailed")
+                        || err.to_string().contains("connection reset")) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    match resp {
         RpcResponse::ExchangeAck {
             rows_ingested,
             err: None,

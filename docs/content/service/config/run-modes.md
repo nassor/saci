@@ -300,7 +300,7 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 | `run "cron" needs expr="..."` | Add `expr="..."` (or `schedule="..."`) to `run "cron"`. |
 | `run "cron": specify either expr or schedule, not both` | Keep one of `expr` or `schedule`. |
 | `run "cron": unknown or unsupported timezone '...'` | Pass `"UTC"`, a fixed offset like `"+02:00"`, or a valid IANA zone name. |
-| `workflow 'orders' cannot override 'run' in cluster mode` | Remove `run` from inside the `workflow` block when `mode "cluster"` is active. |
+| ``workflow 'orders': mode "cluster" does not take a per-workflow `run` node`` | Remove `run` from inside the `workflow` block when `mode "cluster"` is active. |
 | `mode "cluster" takes no run node` | Delete the `run` node; a cluster node runs as fast as work arrives. |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block; a cluster node persists under `node.data_dir`. |
 | `store redb: path must not be empty` | Give `path` a real file path. |

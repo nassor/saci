@@ -13,10 +13,12 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
+use crate::distributed::consensus::transport::ClusterMembershipWire;
 use crate::inspector_wire::{
     ClusterJoinRequest, ClusterLeaveRequest, ClusterMemberWire, ClusterMembersResponse,
     ClusterMutationResponse, ClusterRebalanceRequest,
 };
+use crate::partition::KeyPartition;
 use crate::service::cluster::ClusterController;
 
 use super::{ServiceState, refuse};
@@ -32,8 +34,24 @@ pub(super) fn routes() -> Router<ServiceState> {
 }
 
 fn build_members_response(ctrl: &ClusterController) -> ClusterMembersResponse {
-    let wire = ctrl.members();
-    let kp = ctrl.key_partition();
+    build_members_response_from_wire(ctrl, ctrl.members())
+}
+
+fn build_members_response_from_wire(
+    ctrl: &ClusterController,
+    wire: ClusterMembershipWire,
+) -> ClusterMembersResponse {
+    let local_id = ctrl.node_id();
+    let kp = if wire.voters.is_empty() {
+        ctrl.key_partition()
+    } else {
+        let mut voter_ids: Vec<u64> = wire.voters.iter().map(|(id, _)| *id).collect();
+        voter_ids.sort_unstable();
+        voter_ids.dedup();
+        let width = voter_ids.len().max(1) as u32;
+        let ord = voter_ids.iter().position(|&id| id == local_id).unwrap_or(0) as u32;
+        KeyPartition::new(ord, width)
+    };
     let voters = wire
         .voters
         .into_iter()
@@ -101,7 +119,7 @@ async fn handle_join(
         );
     }
     match ctrl.join(req.node_id, req.addr.clone(), req.voter).await {
-        Ok(_) => (
+        Ok(wire) => (
             StatusCode::OK,
             Json(ClusterMutationResponse {
                 status: "ok".to_string(),
@@ -109,7 +127,7 @@ async fn handle_join(
                     "joined node {} at '{}' (voter={})",
                     req.node_id, req.addr, req.voter
                 ),
-                members: build_members_response(ctrl),
+                members: build_members_response_from_wire(ctrl, wire),
             }),
         )
             .into_response(),
@@ -126,19 +144,24 @@ async fn handle_leave(
         Err(resp) => return *resp,
     };
     match ctrl.leave(req.node_id).await {
-        Ok(_) => (
+        Ok(wire) => (
             StatusCode::OK,
             Json(ClusterMutationResponse {
                 status: "ok".to_string(),
                 message: format!("removed node {} from cluster membership", req.node_id),
-                members: build_members_response(ctrl),
+                members: build_members_response_from_wire(ctrl, wire),
             }),
         )
             .into_response(),
-        Err(e) => refuse(
-            StatusCode::BAD_GATEWAY,
-            format!("cluster leave failed: {e}"),
-        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("cannot remove the last remaining voter") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            refuse(status, format!("cluster leave failed: {msg}"))
+        }
     }
 }
 

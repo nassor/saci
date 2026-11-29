@@ -248,6 +248,12 @@ pub(crate) mod raft_impl {
             sync_membership_caches(&wire, Some(&self.shared_peers), Some(&self.exchange_router));
         }
 
+        /// Synchronize [`ExchangeRouter`] members and `shared_peers` from an
+        /// explicit [`ClusterMembershipWire`] snapshot returned by a remote join/leave RPC.
+        pub fn apply_membership_wire(&self, wire: &ClusterMembershipWire) {
+            sync_membership_caches(wire, Some(&self.shared_peers), Some(&self.exchange_router));
+        }
+
         /// Compute this node's [`KeyPartition`] ordinal and width from active
         /// sorted voter IDs in the live Raft membership configuration.
         #[must_use]
@@ -558,7 +564,6 @@ pub(crate) mod raft_impl {
         if active_ids.is_empty() {
             return;
         }
-        let mut btree = BTreeMap::new();
         if let Some(peers) = shared_peers {
             let mut guard = peers
                 .write()
@@ -569,20 +574,28 @@ pub(crate) mod raft_impl {
                     guard.insert(*id, addr.clone());
                 }
             }
-            for id in &active_ids {
-                if let Some(addr) = guard.get(id) {
-                    btree.insert(*id, addr.clone());
-                }
-            }
-        } else {
-            for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
-                if !addr.is_empty() {
-                    btree.insert(*id, addr.clone());
-                }
-            }
         }
         if let Some(router) = exchange_router {
-            router.set_members(btree);
+            // Partition width and ordinals on voters only so `ExchangeRouter` matches
+            // `ArrowRaftDriverHandle::key_partition()` and `rebalance_partitions`.
+            let partition_source = if wire.voters.is_empty() {
+                &wire.learners
+            } else {
+                &wire.voters
+            };
+            let mut btree = BTreeMap::new();
+            let peers_guard =
+                shared_peers.map(|p| p.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for (id, addr) in partition_source {
+                if !addr.is_empty() {
+                    btree.insert(*id, addr.clone());
+                } else if let Some(cached) = peers_guard.as_ref().and_then(|g| g.get(id)) {
+                    btree.insert(*id, cached.clone());
+                }
+            }
+            if !btree.is_empty() {
+                router.set_members(btree);
+            }
         }
     }
 
@@ -670,6 +683,12 @@ pub(crate) mod raft_impl {
         let current = snapshot_membership(raft);
         let is_voter = current.voters.iter().any(|(id, _)| *id == node_id);
         let is_learner = current.learners.iter().any(|(id, _)| *id == node_id);
+
+        if is_voter && current.voters.len() <= 1 {
+            return Err(JoinLeaveError::Fatal(
+                "cannot remove the last remaining voter from the cluster".to_string(),
+            ));
+        }
 
         if is_voter || is_learner {
             let mut ids = BTreeSet::new();

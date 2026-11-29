@@ -487,17 +487,41 @@ impl ServiceConfig {
                         peer.id
                     )));
                 }
+                let trimmed = peer.addr.trim();
+                if trimmed.is_empty() || !trimmed.contains(':') {
+                    return Err(SaciError::configuration(format!(
+                        "cluster peer id={} has invalid addr {:?} (expected host:port)",
+                        peer.id, peer.addr
+                    )));
+                }
+            }
+
+            if let Some(listen) = &config.listen_addr
+                && (listen.trim().is_empty() || listen.parse::<std::net::SocketAddr>().is_err())
+            {
+                return Err(SaciError::configuration(format!(
+                    "invalid cluster.listen_addr {:?} (expected valid socket address such as 127.0.0.1:9000)",
+                    listen
+                )));
             }
 
             let node_id = self.node.id;
+            let in_peers = config.peers.iter().any(|p| p.id == node_id);
             let has_dynamic_addr = config
                 .listen_addr
                 .as_deref()
                 .is_some_and(|a| !a.trim().is_empty());
-            if !config.peers.iter().any(|p| p.id == node_id) && !has_dynamic_addr {
-                return Err(SaciError::configuration(format!(
-                    "node id {node_id} is not listed in cluster.peers and cluster.listen_addr is not set"
-                )));
+            if !in_peers {
+                if config.bootstrap {
+                    return Err(SaciError::configuration(format!(
+                        "node id {node_id} is not listed in cluster.peers and cannot set cluster.bootstrap=#true"
+                    )));
+                }
+                if !has_dynamic_addr {
+                    return Err(SaciError::configuration(format!(
+                        "node id {node_id} is not listed in cluster.peers and cluster.listen_addr is not set"
+                    )));
+                }
             }
 
             let min_lease = config.election_timeout_ms.saturating_mul(3);
@@ -2162,5 +2186,60 @@ workflow "orders" name="Orders" {
             as_json(&parse(&written).expect("reads back")),
             as_json(&config)
         );
+    }
+
+    #[test]
+    fn cluster_dynamic_joiner_validation_guardrails() {
+        let bad_bootstrap = r#"
+mode "cluster"
+node id=3 data_dir="/tmp/saci-3"
+cluster {
+    bootstrap #true
+    listen_addr "127.0.0.1:9003"
+    peer id=1 addr="127.0.0.1:9001"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        let err = parse(bad_bootstrap)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot set cluster.bootstrap=#true"), "{err}");
+
+        let empty_listen = r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-1"
+cluster {
+    bootstrap #true
+    listen_addr "   "
+    peer id=1 addr="127.0.0.1:9001"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        let err = parse(empty_listen)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid cluster.listen_addr"), "{err}");
+
+        let ok_dynamic = r#"
+mode "cluster"
+node id=3 data_dir="/tmp/saci-3"
+cluster {
+    bootstrap #false
+    listen_addr "127.0.0.1:9003"
+    peer id=1 addr="127.0.0.1:9001"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        assert!(parse(ok_dynamic).unwrap().validate().is_ok());
     }
 }

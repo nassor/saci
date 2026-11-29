@@ -224,9 +224,9 @@ pub async fn serve(
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok());
 
-    // Lifecycle control is standalone-only: `ServiceConfig::validate` allows
-    // exactly one workflow in cluster mode and stopping it is stopping the
-    // node. With no registry the routes are never mounted.
+    // Workflow lifecycle start/stop routes are standalone-only: in cluster mode
+    // every node runs the cluster DAG/runner under Raft coordination. With no
+    // registry the workflow lifecycle routes are never mounted.
     let control_enabled =
         matches!(config.mode, ServiceMode::Standalone { .. }) && config.http.control;
     let mut lifecycle_builder = LifecycleRegistryBuilder::new()
@@ -337,9 +337,9 @@ pub async fn serve(
     // Future: Send bound.
     //
     // One cancel-child token per built workflow, taken before `coord` itself
-    // is consumed by `wait_for_signal()` below. This works uniformly for
-    // standalone mode (N workflows) and cluster mode (exactly one, guaranteed
-    // by `ServiceConfig::validate`).
+    // is consumed by `wait_for_signal()` below. Standalone runs each workflow
+    // independently; cluster shares the first cancel child token across the
+    // cluster runner.
     let items: Vec<_> = built
         .into_iter()
         .zip(supervisor_channels)

@@ -6,13 +6,12 @@
 //! settle, runs the [`DistributedRunner`] loop until cancellation, then shuts
 //! down gracefully.
 //!
-//! ## Sources and sinks
+//! ## Sources, DAGs, and sinks
 //!
-//! Sources are rejected in cluster mode by
-//! [`ServiceConfig::validate`](super::config::ServiceConfig::validate), so the
-//! cluster path consumes batches registered through the shared store. Sinks run
-//! locally in the runner's scheduler after each batch, so output is spread
-//! across nodes and operators must aggregate it externally.
+//! Cluster mode executes both full multi-node `source -> operator/processor -> sink`
+//! DAGs (with peer-to-peer Arrow IPC shuffle on `exchange` operators and `partition_by`
+//! links) and legacy processor-only configs that consume pre-registered master batches
+//! from [`RedbSharedStore`] via [`DistributedRunner`].
 //!
 //! ## Graceful shutdown (30 s budget)
 //!
@@ -293,19 +292,19 @@ pub async fn run_cluster_workflows(
 
     let bootstrap_lock = data_dir.join(BOOTSTRAP_LOCK_FILE);
     if is_dynamic_joiner && !bootstrap_lock.exists() {
-        let mut joined_seed = false;
+        let mut joined_wire = None;
         let deadline = tokio::time::Instant::now() + RAFT_SETTLE_TIMEOUT;
         while tokio::time::Instant::now() < deadline && !cancel.is_cancelled() {
             for peer in &cluster.peers {
-                if let Ok(_wire) =
+                if let Ok(wire) =
                     request_cluster_join(&peer.addr, config.node.id, this_peer_addr.clone(), true)
                         .await
                 {
-                    joined_seed = true;
+                    joined_wire = Some(wire);
                     break;
                 }
             }
-            if joined_seed {
+            if joined_wire.is_some() {
                 break;
             }
             tokio::select! {
@@ -313,12 +312,31 @@ pub async fn run_cluster_workflows(
                 _ = cancel.cancelled() => break,
             }
         }
-        if !joined_seed && !cancel.is_cancelled() {
+        let Some(wire) = joined_wire else {
+            if cancel.is_cancelled() {
+                return Ok(stats);
+            }
             return Err(SaciError::generic(format!(
                 "dynamic node {} failed to join any configured seed peer within {}s",
                 config.node.id,
                 RAFT_SETTLE_TIMEOUT.as_secs()
             )));
+        };
+        handle.apply_membership_wire(&wire);
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| SaciError::store(format!("create data_dir {data_dir:?}: {e}")))?;
+        std::fs::write(&bootstrap_lock, "joined")
+            .map_err(|e| SaciError::store(format!("write bootstrap.lock: {e}")))?;
+        write_node_id_file(data_dir, config.node.id)?;
+
+        while handle.metrics().current_leader.is_none()
+            && tokio::time::Instant::now() < deadline
+            && !cancel.is_cancelled()
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(RAFT_SETTLE_POLL_INTERVAL) => {}
+                _ = cancel.cancelled() => break,
+            }
         }
     } else if cluster.bootstrap && !bootstrap_lock.exists() {
         bootstrap_cluster(
@@ -415,6 +433,12 @@ pub async fn run_cluster_workflows(
         while !runner_cancel.is_cancelled() {
             if !joined {
                 joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
+                if !joined {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        _ = runner_cancel.cancelled() => break,
+                    }
+                }
             }
 
             let processed = tokio::select! {
@@ -447,6 +471,12 @@ pub async fn run_cluster_workflows(
         while !runner_cancel.is_cancelled() {
             if !joined {
                 joined = mark_joined_if_in_cluster(&handle, data_dir, config.node.id)?;
+                if !joined {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        _ = runner_cancel.cancelled() => break,
+                    }
+                }
             }
 
             let mut made_progress = false;
@@ -479,8 +509,9 @@ pub async fn run_cluster_workflows(
             }
 
             if !made_progress {
+                let router_wait = controller.exchange_router();
                 tokio::select! {
-                    _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => {}
+                    _ = router_wait.wait_for_activity(Duration::from_millis(100)) => {}
                     _ = runner_cancel.cancelled() => break,
                 }
             }
@@ -545,11 +576,12 @@ impl ClusterDagWorkflow {
                 }
             }
         }
+        let dlq = built.dlq;
         Self {
             workflow_id,
             nodes,
             prior: vec![None; n],
-            dlq: None,
+            dlq,
             wf_stats: WorkflowStats::default(),
             partitioned_inbound,
         }
@@ -594,25 +626,24 @@ impl ClusterDagWorkflow {
 
         // 1. Drain any batches already waiting in partitioned link inboxes.
         for &(from, to, edge_idx) in &self.partitioned_inbound {
-            let Some(comp) = resolve_node_component(&self.nodes, from) else {
-                continue;
-            };
             let stage_id = format!("link:{from}:{to}");
-            let drained = router.inbox(&self.workflow_id, &stage_id, comp).drain();
-            if !drained.is_empty() {
+            let drained_by_comp = router.drain_stage(&self.workflow_id, &stage_id);
+            if !drained_by_comp.is_empty() {
                 made_progress = true;
                 let policy = self.nodes.edge_evolutions[from][edge_idx];
-                for slice in drained {
-                    deliver_slice_to_node(
-                        to,
-                        comp,
-                        slice,
-                        policy,
-                        &self.nodes.kinds,
-                        &mut self.nodes.datasets,
-                        &self.nodes.sink_schemas,
-                        &mut self.nodes.staged,
-                    )?;
+                for (comp, drained) in drained_by_comp {
+                    for slice in drained {
+                        deliver_slice_to_node(
+                            to,
+                            &comp,
+                            slice,
+                            policy,
+                            &self.nodes.kinds,
+                            &mut self.nodes.datasets,
+                            &self.nodes.sink_schemas,
+                            &mut self.nodes.staged,
+                        )?;
+                    }
                 }
             }
         }
@@ -656,6 +687,7 @@ impl ClusterDagWorkflow {
                         }
                         Ok(Some(_)) | Ok(None) => {}
                         Err(e) => {
+                            self.nodes.node_stats[i].errors += 1;
                             self.wf_stats.iteration_errors += 1;
                             return Err(e);
                         }
@@ -665,8 +697,12 @@ impl ClusterDagWorkflow {
                     let has_rows = self.nodes.datasets[i]
                         .as_ref()
                         .is_some_and(|ds| ds.rows() > 0);
-                    let has_pending_inbox =
-                        !has_rows && router.has_pending_workflow(&self.workflow_id);
+                    let has_pending_inbox = !has_rows
+                        && router.has_pending_for_processor(
+                            &self.workflow_id,
+                            &self.nodes.ids[i],
+                            &self.nodes.ids,
+                        );
                     if !has_rows && !has_pending_inbox {
                         continue;
                     }
@@ -775,15 +811,6 @@ impl ClusterDagWorkflow {
         }
         Ok(made_progress)
     }
-}
-
-fn resolve_node_component<'a>(nodes: &Nodes, idx: usize) -> Option<&'a str> {
-    if let Some(c) = nodes.components[idx] {
-        return Some(c);
-    }
-    nodes.datasets[idx]
-        .as_ref()
-        .and_then(|ds| ds.schemas().iter().next().map(|(&name, _)| name))
 }
 
 #[allow(clippy::too_many_arguments)]

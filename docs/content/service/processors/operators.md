@@ -318,12 +318,22 @@ operator "validate_orders" kind="quality" component="Orders" {
 }
 ```
 
+## Distributed shuffle (`exchange` / `repartition` / `shuffle`)
+
+`kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. In standalone mode it partitions locally into `partitions` buckets and coalesces rows; on `link ... partition_by="..."` edges in cluster mode, the same partitioning runs directly across peers over pooled TCP frames.
+
+```kdl,name=Hash repartitioning across cluster nodes before stateful aggregation
+operator "shuffle_orders" kind="exchange" component="Orders" {
+    config mode="hash" keys="customer_id"
+}
+```
+
 ## Every key
 
 | Key | Location | Default | What it does |
 |---|---|---|---|
 | `<id>` | leading argument | required | Unique workflow node id referenced by `link from`/`to`. |
-| `kind` | attribute | required | `"sql"`, `"filter"`, `"project"`, `"group_by"`, `"window"`, `"route"`, `"branch"`, `"quality"`, `"assert"`, `"sort"`, `"top_n"`, `"unnest"`, `"join"`, `"interval_join"`, `"lookup_join"`, or `"deduplicate"`. |
+| `kind` | attribute | required | `"sql"`, `"filter"`, `"project"`, `"group_by"`, `"window"`, `"route"`, `"branch"`, `"quality"`, `"assert"`, `"sort"`, `"top_n"`, `"unnest"`, `"join"`, `"interval_join"`, `"lookup_join"`, `"deduplicate"`, or `"exchange"` (`"repartition"`, `"shuffle"`). |
 | `name` | attribute | none | Optional human-readable display name shown in the live dashboard. |
 | `component` | attribute | none | Input component for unary operators (or SQL fallback output component). |
 | `left` | attribute | none | Left input component for binary join kinds (`join`, `interval_join`, `lookup_join`). |
@@ -349,4 +359,5 @@ operator "validate_orders" kind="quality" component="Orders" {
 | `lookup_join` | `on` | `join_type`, `right_prefix` |
 | `deduplicate` | `keys` | `keep`, `time_field`, `ttl_ms`, `max_keys`, `stateful` |
 | `quality` / `assert` | `rules` | `on_violation` (`quarantine`, `drop`, `fail`), `quarantine_into`, `diagnostics` (plus `stateful`, `max_keys` on `unique` rules) |
+| `exchange` / `repartition` / `shuffle` | `keys` (when `mode="hash"`) | `mode` (`hash`, `round_robin`, `broadcast`, `gather`), `keys`, `partitions`, `target_ordinal` |
 | `sql` | `query` | |

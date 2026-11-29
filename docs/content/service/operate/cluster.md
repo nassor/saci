@@ -6,10 +6,11 @@ weight = 7
 +++
 # Running a cluster
 
-A cluster runs one processor across several machines and hands each of them a
-different slice of the same registered batch. The walkthrough below brings up
-three nodes, bootstraps the group from one of them, and leaves `cluster status`
-answering on each.
+A cluster coordinates execution across several nodes over Raft consensus and
+direct peer-to-peer Arrow IPC exchange links. The walkthrough below brings up
+three nodes, bootstraps the group from one of them, checks membership and
+partition ownership, and adds or removes nodes live without restarting
+surviving members.
 
 <div class="dgm animate-in">
     <div class="dgm-scroll"><svg viewBox="0 0 660 250" role="img" aria-labelledby="svc-cl-t svc-cl-d">
@@ -77,21 +78,18 @@ answering on each.
 
 ## 1. What a cluster runs
 
-A cluster workflow declares exactly one `wasm` or `plugin` node and nothing
-else: no `source`, no `sink`, no `link` and no `window` block. Work arrives
-because a producer registers a batch with the cluster, and each node then
-claims the next unprocessed row range of it, runs the processor over that
-range, and acknowledges it.
+Cluster mode supports two execution shapes:
 
-<div class="note">
-<span class="note-label">Constraint</span>
-<p>
-The refusal is at config-validation time, before anything starts. A cluster node
-pulls its input from the shared log rather than reading a source, so a declared
-<code>source</code> would be silently ignored and the workflow would sit idle.
-Register batches from a producer instead.
-</p>
-</div>
+- **Multi-node workflow DAGs:** One or more `workflow` blocks declaring any
+  combination of `source`, `operator` (including `kind="exchange"`), `wasm`,
+  `plugin`, `sink`, and `link` nodes, alongside optional `window`,
+  `flow_control`, `heal`, and `dlq` configuration. Setting `partition_by="..."`
+  on a `link` or adding an `exchange` operator shuffles Arrow batches directly
+  between cluster peers over TCP without passing large payloads through Raft.
+- **Registered-batch processor pipelines:** A single `workflow` declaring one
+  `wasm` or `plugin` node (and no `source`, `sink`, or `link`), which claims
+  row ranges of pre-registered master batches from the Raft state machine and
+  re-shards keyed `WindowAccumulator` checkpoints across active voters.
 
 Cluster mode is outside the `server` feature. Build it with
 `--features service-cluster`: [Install saci-service](@/service/install.md).
@@ -100,10 +98,10 @@ the claim loop, the leases and the checkpoints.
 
 ## 2. Write the cluster config
 
-`mode "cluster"` requires a `cluster { }` block and refuses `run`. The block
-holds the timings and the peer list; `node` stays at the top level. There is no
-`store` block, because cluster state lives in `node.data_dir`, and no
-`flow_control` block, because there is no source to pace.
+`mode "cluster"` requires a `cluster { }` block and refuses `run` (both at top
+level and per workflow). There is no `store` block because cluster consensus and
+checkpoint state live in `node.data_dir`. Top-level and per-node `flow_control`,
+`heal`, `window`, and workflow `dlq` blocks work the same as in standalone mode.
 
 ```kdl,name=The cluster header
 mode "cluster"
@@ -144,11 +142,13 @@ Every key in the table below sits inside the `cluster` block.
 | `election_timeout_ms` | 1500 | the floor of the randomised election timeout; the ceiling is twice it |
 | `heartbeat_interval_ms` | 300 | heartbeat interval in milliseconds |
 | `snapshot_log_interval` | 10000 | snapshot the state machine, and purge the log behind it, every N committed entries; must be at least 1 |
+| `listen_addr` | none | socket bind address (`host:port`) for a node joining an existing cluster dynamically when absent from `peer` |
+| `auto_rebalance` | `#true` | automatically sync exchange tables and rebalance partition claims and `WindowAccumulator` shards when voter membership changes |
 
 `lease_ttl_ms` must be at least three election timeouts, or a leader change
 alone would let a second node claim a range that is still being processed.
-Peers must be unique, at least one, and include `node.id`. Cluster mode
-declares exactly one workflow.
+Peers must be unique, at least one, and either include `node.id` or specify
+`listen_addr` alongside `bootstrap #false`.
 
 `validate` confirms the header:
 
@@ -293,24 +293,41 @@ curl.exe -s http://10.0.0.1:8080/metrics | Select-String '^saci_raft_'
 
 Every node reporting leader id `1` means the group agrees on its leader.
 
+Check live Raft voters, learners, and this node's exchange partition assignment:
+
+```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
+saci-service cluster members --url http://10.0.0.1:8080
+```
+
 ## 5. Add or remove a node
 
-Membership is a config edit plus a restart.
+Cluster membership supports both **live dynamic updates** over Raft/HTTP and
+**static rolling restarts**:
 
-**Adding a node**, which is also how a failed one is replaced:
+**Joining dynamically without restarting surviving nodes:**
 
-1. Stop the failed node if it is still running.
-2. Add a `peer` node for the new member to the config on every surviving node.
-3. Write a config for the new node with `bootstrap #false` and an empty
-   `data_dir`.
-4. Restart every surviving node with the updated config.
-5. Start the new node: `saci-service serve --config new-node.kdl`.
+1. Give the new node an empty `node.data_dir`, `bootstrap #false`, `cluster.listen_addr` set to its reachable `host:port`, and at least one existing seed `peer` in its `cluster` block.
+2. Start the new node: `saci-service serve --config new-node.kdl`. It automatically registers itself with an existing peer and syncs partition state.
 
-**Removing a node:**
+You can also add or promote a running peer explicitly via the CLI or HTTP control plane:
 
-1. Stop the node.
-2. Remove its `peer` node from every remaining node's config.
-3. Restart the remaining nodes.
+```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
+saci-service cluster join --node-id 4 --addr 10.0.0.4:9000 --url http://10.0.0.1:8080
+# Pass --learner to add as a non-voting learner without changing partition_count
+```
+
+**Removing a node live:**
+
+```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
+saci-service cluster leave --node-id 4 --url http://10.0.0.1:8080
+saci-service cluster rebalance --removed-instance <uuid> --url http://10.0.0.1:8080
+```
+
+The same operations are exposed on the HTTP control plane (`GET /api/cluster/members`,
+`POST /api/cluster/join`, `POST /api/cluster/leave`, `POST /api/cluster/rebalance`).
+With `auto_rebalance #true` (the default), voter additions and removals also
+trigger `exchange` ring sync and `WindowAccumulator` shard rebalancing automatically
+on the leader. Removing the last remaining voter is refused (`400 Bad Request`).
 
 ## 6. Stop it
 
@@ -407,6 +424,8 @@ action is required.
 | `election_timeout_ms` | integer | 1500 | the floor of each node's randomised election timeout; the ceiling is twice it |
 | `heartbeat_interval_ms` | integer | 300 | heartbeat interval in milliseconds |
 | `snapshot_log_interval` | integer | 10000 | snapshot the state machine, and purge the log behind it, every N committed entries; must be at least 1 |
+| `listen_addr` | string | none | socket bind address (`host:port`) for dynamic node join when `node.id` is omitted from `peer` |
+| `auto_rebalance` | boolean | `#true` | automatically sync exchange members and rebalance partition claims and accumulator shards when voters change |
 
 ### peer
 
@@ -426,12 +445,12 @@ action is required.
 | ``mode "standalone" takes no cluster block`` | Delete the `cluster` block, or set `mode "cluster"`. |
 | ``mode must be "standalone" or "cluster"`` | Correct the `mode` value. |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block. |
-| ``mode "cluster" does not take a `flow_control` block: a cluster workflow declares no source node, so there is no admission to govern`` | Delete the `flow_control` block. |
-| `cluster mode runs exactly one 'wasm' or 'plugin' node with no source, sink or link (3 node(s), 2 link(s) declared)` | Delete every `source`, `sink` and `link`, and leave one processor node. |
-| `cluster mode requires exactly one workflow; found 2` | Keep one `workflow` block. |
-| `cluster mode requires at least one peer` | Declare a `peer` node for every member, this node included. |
+| ``workflow 'orders': mode "cluster" does not take a per-workflow `run` node`` | Delete the per-workflow `run` node. |
+| `cluster mode requires at least one peer` | Declare at least one seed or static `peer` node. |
 | `cluster peers contain duplicate id: 2` | Give each `peer` a distinct `id`. |
-| `node id 4 is not listed in cluster.peers` | Add a `peer` for this node, or correct `node.id`. |
+| `node id 4 is not listed in cluster.peers and cluster.listen_addr is not set` | Add a `peer` for this node, set `cluster.listen_addr`, or correct `node.id`. |
+| `node id 4 is not listed in cluster.peers and cannot set cluster.bootstrap=#true` | Set `bootstrap #false` on dynamically joining nodes. |
+| `invalid cluster.listen_addr "..."` | Provide a valid `ip:port` socket bind address. |
 | `lease_ttl_ms (1000) must be >= 3 × election_timeout_ms (1000) = 3000` | Raise `lease_ttl_ms`, or lower `election_timeout_ms`. |
 | `snapshot_log_interval must be at least 1; a zero interval snapshots on every committed entry` | Set an interval of 1 or more; the default is 10000. |
 | `data_dir "/var/lib/saci/data" contains 'raft-log.redb' but no 'bootstrap.lock'. This indicates an unclean shutdown before bootstrap completed. Restore from backup or delete the data directory to reinitialise.` | Restore the directory from a backup, or empty it and bootstrap again. |

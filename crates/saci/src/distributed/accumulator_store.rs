@@ -178,10 +178,23 @@ pub(crate) fn encode_accumulator_ipc(batch: &RecordBatch) -> SaciResult<Vec<u8>>
     Ok(buf)
 }
 
+#[cfg(feature = "windows")]
+fn merge_opt<T>(lhs: Option<T>, rhs: Option<T>, combine: impl FnOnce(T, T) -> T) -> Option<T> {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => Some(combine(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Merge and re-shard multiple [`WindowAccumulator`] batches across
 /// `0..new_num_instances` using `key_hash.rem_euclid(new_num_instances)`.
 ///
-/// Empty partitions are omitted from the returned map.
+/// Duplicate `(source_component, window_id, key_hash)` entries across input
+/// batches have their partial aggregates (`count`, `sum_f64`, `min_f64`,
+/// `max_f64`, session bounds, and watermark) merged. Empty partitions are
+/// omitted from the returned map.
 ///
 /// # Errors
 ///
@@ -199,10 +212,27 @@ pub fn rebalance_accumulator_batches(
             continue;
         }
         for row in WindowAccumulator::from_record_batch(batch)? {
-            by_key.insert(
-                (row.source_component.clone(), row.window_id, row.key_hash),
-                row,
-            );
+            let key = (row.source_component.clone(), row.window_id, row.key_hash);
+            match by_key.get_mut(&key) {
+                Some(existing) => {
+                    existing.count = existing.count.saturating_add(row.count);
+                    existing.sum_f64 = merge_opt(existing.sum_f64, row.sum_f64, |a, b| a + b);
+                    existing.min_f64 = merge_opt(existing.min_f64, row.min_f64, f64::min);
+                    existing.max_f64 = merge_opt(existing.max_f64, row.max_f64, f64::max);
+                    existing.session_start_ts =
+                        merge_opt(existing.session_start_ts, row.session_start_ts, i64::min);
+                    existing.session_end_ts =
+                        merge_opt(existing.session_end_ts, row.session_end_ts, i64::max);
+                    existing.finalized_at_watermark = merge_opt(
+                        existing.finalized_at_watermark,
+                        row.finalized_at_watermark,
+                        i64::max,
+                    );
+                }
+                None => {
+                    by_key.insert(key, row);
+                }
+            }
         }
     }
     let mut buckets: BTreeMap<u32, Vec<WindowAccumulator>> = BTreeMap::new();
@@ -416,5 +446,47 @@ mod tests {
             partition_accumulator_claim_id(0),
             partition_accumulator_claim_id(1)
         );
+    }
+
+    #[test]
+    fn test_rebalance_accumulator_batches_merges_partial_aggregates() {
+        let row_a = WindowAccumulator {
+            version: Some(CURRENT_ACCUMULATOR_VERSION),
+            source_component: "Orders".to_string(),
+            window_id: 9,
+            key_hash: 42,
+            count: 3,
+            sum_f64: Some(30.0),
+            min_f64: Some(5.0),
+            max_f64: Some(15.0),
+            session_start_ts: Some(100),
+            session_end_ts: Some(250),
+            finalized_at_watermark: Some(200),
+        };
+        let row_b = WindowAccumulator {
+            version: Some(CURRENT_ACCUMULATOR_VERSION),
+            source_component: "Orders".to_string(),
+            window_id: 9,
+            key_hash: 42,
+            count: 2,
+            sum_f64: Some(25.0),
+            min_f64: Some(2.0),
+            max_f64: Some(20.0),
+            session_start_ts: Some(80),
+            session_end_ts: Some(300),
+            finalized_at_watermark: Some(280),
+        };
+        let b0 = WindowAccumulator::to_record_batch(&[row_a]).unwrap();
+        let b1 = WindowAccumulator::to_record_batch(&[row_b]).unwrap();
+        let sharded = rebalance_accumulator_batches(&[b0, b1], 2).unwrap();
+        let merged = WindowAccumulator::from_record_batch(&sharded[&0]).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].count, 5);
+        assert_eq!(merged[0].sum_f64, Some(55.0));
+        assert_eq!(merged[0].min_f64, Some(2.0));
+        assert_eq!(merged[0].max_f64, Some(20.0));
+        assert_eq!(merged[0].session_start_ts, Some(80));
+        assert_eq!(merged[0].session_end_ts, Some(300));
+        assert_eq!(merged[0].finalized_at_watermark, Some(280));
     }
 }

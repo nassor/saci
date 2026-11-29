@@ -17,6 +17,7 @@ use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use async_trait::async_trait;
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -31,8 +32,8 @@ use crate::partition::{KeyPartition, PartitionMode, partition_batch};
 pub const DEFAULT_EXCHANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default queue capacity (batches) per [`ExchangeInbox`] before producers
-/// apply backpressure.
-pub const DEFAULT_INBOX_CAPACITY: usize = 256;
+/// receive a backpressure error.
+pub const DEFAULT_INBOX_CAPACITY: usize = 1024;
 
 /// Identifies one logical shuffle stream on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -60,6 +61,36 @@ impl ExchangeKey {
     }
 }
 
+mod ipc_bytes_serde {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            s.serialize_str(&encoded)
+        } else {
+            serde_bytes::serialize(bytes, s)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Base64(String),
+            #[serde(with = "serde_bytes")]
+            Raw(Vec<u8>),
+        }
+        match Wire::deserialize(d)? {
+            Wire::Base64(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(serde::de::Error::custom),
+            Wire::Raw(raw) => Ok(raw),
+        }
+    }
+}
+
 /// Wire payload for one exchanged Arrow IPC slice sent between peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeEnvelope {
@@ -75,8 +106,8 @@ pub struct ExchangeEnvelope {
     pub target_ordinal: u32,
     /// Monotonic sequence number from the sender.
     pub sequence: u64,
-    /// Arrow IPC stream bytes.
-    #[serde(with = "serde_bytes")]
+    /// Arrow IPC stream bytes (base64-encoded in JSON frames to keep overhead ~1.33x).
+    #[serde(with = "ipc_bytes_serde")]
     pub ipc_bytes: Vec<u8>,
 }
 
@@ -153,7 +184,36 @@ impl ExchangeInbox {
         }
     }
 
+    /// Attempt to push a [`RecordBatch`] into the inbox without evicting queued
+    /// work, returning an error if `capacity` is reached so senders observe
+    /// backpressure instead of silently losing rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Generic`] when the inbox already holds `capacity`
+    /// batches.
+    pub fn try_push(&self, batch: RecordBatch) -> SaciResult<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        {
+            let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= self.capacity {
+                return Err(SaciError::generic(format!(
+                    "exchange inbox full (capacity={}): backpressure applied",
+                    self.capacity
+                )));
+            }
+            guard.push_back(batch);
+        }
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
     /// Push a [`RecordBatch`] into the inbox and wake any waiting reader.
+    ///
+    /// Evicts the oldest queued batch if `capacity` is already reached; prefer
+    /// [`Self::try_push`] when backpressure should be propagated to producers.
     pub fn push(&self, batch: RecordBatch) {
         if batch.num_rows() == 0 {
             return;
@@ -161,7 +221,6 @@ impl ExchangeInbox {
         {
             let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= self.capacity {
-                // Keep memory bounded under extreme skew while preserving newest work.
                 guard.pop_front();
             }
             guard.push_back(batch);
@@ -306,6 +365,7 @@ pub struct ExchangeRouter {
     node_id: u64,
     members: RwLock<BTreeMap<u64, String>>,
     inboxes: RwLock<HashMap<ExchangeKey, Arc<ExchangeInbox>>>,
+    notify: Notify,
     sequence: AtomicU64,
     stats: ExchangeStats,
     sender: Arc<dyn ExchangePeerSender>,
@@ -339,6 +399,7 @@ impl ExchangeRouter {
             node_id,
             members: RwLock::new(members),
             inboxes: RwLock::new(HashMap::new()),
+            notify: Notify::new(),
             sequence: AtomicU64::new(1),
             stats: ExchangeStats::default(),
             sender,
@@ -396,6 +457,46 @@ impl ExchangeRouter {
             .any(|(_, inbox)| inbox.pending_rows() > 0)
     }
 
+    /// Return `true` when any inbox belonging to `(workflow_id, stage_id)`
+    /// currently holds queued rows.
+    #[must_use]
+    pub fn has_pending_stage(&self, workflow_id: &str, stage_id: &str) -> bool {
+        self.inboxes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(k, _)| k.workflow_id == workflow_id && k.stage_id == stage_id)
+            .any(|(_, inbox)| inbox.pending_rows() > 0)
+    }
+
+    /// Return `true` when `node_id` has pending exchange work: either an inbox
+    /// tagged specifically with `stage_id == node_id`, or an unowned operator
+    /// inbox (`!stage_id.starts_with("link:")` and not targeting another known
+    /// processor node in the workflow).
+    #[must_use]
+    pub fn has_pending_for_processor(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+        all_node_ids: &[String],
+    ) -> bool {
+        self.inboxes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(k, inbox)| k.workflow_id == workflow_id && inbox.pending_rows() > 0)
+            .any(|(k, _)| {
+                k.stage_id == node_id
+                    || (!k.stage_id.starts_with("link:")
+                        && !all_node_ids.iter().any(|id| id == &k.stage_id))
+            })
+    }
+
+    /// Wait up to `timeout` for any incoming or local exchange inbox write on this router.
+    pub async fn wait_for_activity(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, self.notify.notified()).await;
+    }
+
     /// Return (creating if absent) the [`ExchangeInbox`] for `(workflow_id, stage_id, component)`.
     pub fn inbox(&self, workflow_id: &str, stage_id: &str, component: &str) -> Arc<ExchangeInbox> {
         let key = ExchangeKey::new(workflow_id, stage_id, component);
@@ -413,6 +514,32 @@ impl ExchangeRouter {
             .entry(key)
             .or_insert_with(|| Arc::new(ExchangeInbox::default()))
             .clone()
+    }
+
+    /// Drain all currently queued batches for `(workflow_id, stage_id)` across
+    /// every component key, returning `(component, batches)` pairs.
+    #[must_use]
+    pub fn drain_stage(
+        &self,
+        workflow_id: &str,
+        stage_id: &str,
+    ) -> Vec<(String, Vec<RecordBatch>)> {
+        let entries: Vec<(String, Arc<ExchangeInbox>)> = self
+            .inboxes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(k, _)| k.workflow_id == workflow_id && k.stage_id == stage_id)
+            .map(|(k, v)| (k.component.clone(), Arc::clone(v)))
+            .collect();
+        let mut out = Vec::new();
+        for (component, inbox) in entries {
+            let drained = inbox.drain();
+            if !drained.is_empty() {
+                out.push((component, drained));
+            }
+        }
+        out
     }
 
     /// Drain all currently queued batches across every inbox belonging to `workflow_id`.
@@ -455,10 +582,13 @@ impl ExchangeRouter {
             })?;
             let rows = batch.num_rows();
             if rows > 0 {
+                inbox.try_push(batch)?;
                 total_rows = total_rows.saturating_add(rows as u32);
                 batch_count += 1;
-                inbox.push(batch);
             }
+        }
+        if batch_count > 0 {
+            self.notify.notify_waiters();
         }
         self.stats
             .batches_received
@@ -507,6 +637,7 @@ impl ExchangeRouter {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         let partitions = partition_batch(batch, mode, num_partitions, seq)?;
 
+        let mut remote_sends = Vec::new();
         for (target_ordinal, part_batch) in partitions {
             let target_member = members.get(target_ordinal as usize);
             let is_local = match target_member {
@@ -517,33 +648,52 @@ impl ExchangeRouter {
             if is_local {
                 let rows = part_batch.num_rows() as u64;
                 self.inbox(workflow_id, stage_id, component)
-                    .push(part_batch);
+                    .try_push(part_batch)?;
+                self.notify.notify_waiters();
                 self.stats.local_batches.fetch_add(1, Ordering::Relaxed);
                 self.stats.local_rows.fetch_add(rows, Ordering::Relaxed);
                 continue;
             }
 
-            let (target_node_id, target_addr) = target_member.expect("checked Some above");
+            let (target_node_id, target_addr) = target_member.expect("checked Some above").clone();
             let chunks = split_batch_for_frame(&part_batch, self.max_chunk_bytes)?;
-            for (chunk_batch, ipc_bytes) in chunks {
-                let byte_len = ipc_bytes.len() as u64;
-                let row_len = chunk_batch.num_rows() as u64;
-                let chunk_seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-                let env = ExchangeEnvelope {
-                    workflow_id: workflow_id.to_string(),
-                    stage_id: stage_id.to_string(),
-                    component: component.to_string(),
-                    source_node_id: self.node_id,
-                    target_ordinal,
-                    sequence: chunk_seq,
-                    ipc_bytes,
-                };
-                self.sender
-                    .send_exchange(*target_node_id, target_addr, env)
-                    .await?;
-                self.stats.batches_sent.fetch_add(1, Ordering::Relaxed);
-                self.stats.rows_sent.fetch_add(row_len, Ordering::Relaxed);
-                self.stats.bytes_sent.fetch_add(byte_len, Ordering::Relaxed);
+            let sender = Arc::clone(&self.sender);
+            let source_node_id = self.node_id;
+            let seq_base = self
+                .sequence
+                .fetch_add(chunks.len() as u64, Ordering::Relaxed);
+            remote_sends.push(async move {
+                let mut sent_batches = 0u64;
+                let mut sent_rows = 0u64;
+                let mut sent_bytes = 0u64;
+                for (offset, (chunk_batch, ipc_bytes)) in chunks.into_iter().enumerate() {
+                    let byte_len = ipc_bytes.len() as u64;
+                    let row_len = chunk_batch.num_rows() as u64;
+                    let env = ExchangeEnvelope {
+                        workflow_id: workflow_id.to_string(),
+                        stage_id: stage_id.to_string(),
+                        component: component.to_string(),
+                        source_node_id,
+                        target_ordinal,
+                        sequence: seq_base + offset as u64,
+                        ipc_bytes,
+                    };
+                    sender
+                        .send_exchange(target_node_id, &target_addr, env)
+                        .await?;
+                    sent_batches += 1;
+                    sent_rows += row_len;
+                    sent_bytes += byte_len;
+                }
+                Ok::<(u64, u64, u64), SaciError>((sent_batches, sent_rows, sent_bytes))
+            });
+        }
+
+        if !remote_sends.is_empty() {
+            for (b, r, bytes) in try_join_all(remote_sends).await? {
+                self.stats.batches_sent.fetch_add(b, Ordering::Relaxed);
+                self.stats.rows_sent.fetch_add(r, Ordering::Relaxed);
+                self.stats.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -557,9 +707,38 @@ impl ExchangeRouter {
 }
 
 /// Encode `batch` into one or more Arrow IPC stream payloads each bounded by
-/// `max_bytes` (splitting by row halves if necessary), completely independent of
-/// Raft's 1 MiB [`MAX_LOG_ENTRY_BYTES`](super::MAX_LOG_ENTRY_BYTES) cap.
+/// `max_bytes`, completely independent of Raft's 1 MiB
+/// [`MAX_LOG_ENTRY_BYTES`](super::MAX_LOG_ENTRY_BYTES) cap.
+///
+/// Oversized batches are pre-sliced using estimated array memory size so each
+/// slice is normally encoded once, falling back to binary halving only if an
+/// individual slice's IPC stream exceeds `max_bytes`.
 pub fn split_batch_for_frame(
+    batch: &RecordBatch,
+    max_bytes: usize,
+) -> SaciResult<Vec<(RecordBatch, Vec<u8>)>> {
+    let n_rows = batch.num_rows();
+    if n_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let est_bytes = batch.get_array_memory_size();
+    if est_bytes > max_bytes && n_rows > 1 {
+        let est_chunks = est_bytes.div_ceil(max_bytes.max(1)).clamp(2, n_rows);
+        let rows_per_chunk = n_rows.div_ceil(est_chunks);
+        let mut out = Vec::with_capacity(est_chunks);
+        let mut offset = 0;
+        while offset < n_rows {
+            let len = (n_rows - offset).min(rows_per_chunk);
+            let sub = batch.slice(offset, len);
+            out.extend(split_slice_halving(&sub, max_bytes)?);
+            offset += len;
+        }
+        return Ok(out);
+    }
+    split_slice_halving(batch, max_bytes)
+}
+
+fn split_slice_halving(
     batch: &RecordBatch,
     max_bytes: usize,
 ) -> SaciResult<Vec<(RecordBatch, Vec<u8>)>> {
@@ -573,8 +752,8 @@ pub fn split_batch_for_frame(
     let mid = batch.num_rows() / 2;
     let left = batch.slice(0, mid);
     let right = batch.slice(mid, batch.num_rows() - mid);
-    let mut out = split_batch_for_frame(&left, max_bytes)?;
-    out.extend(split_batch_for_frame(&right, max_bytes)?);
+    let mut out = split_slice_halving(&left, max_bytes)?;
+    out.extend(split_slice_halving(&right, max_bytes)?);
     Ok(out)
 }
 
@@ -706,5 +885,36 @@ mod tests {
             200
         );
         drop(r1);
+    }
+
+    #[test]
+    fn inbox_try_push_applies_backpressure_and_base64_wire_stays_compact() {
+        let inbox = ExchangeInbox::new(2);
+        let b = make_large_batch(4, 16);
+        inbox.try_push(b.clone()).unwrap();
+        inbox.try_push(b.clone()).unwrap();
+        let err = inbox.try_push(b).unwrap_err();
+        assert!(err.to_string().contains("backpressure"), "{err}");
+        assert_eq!(inbox.drain().len(), 2);
+
+        let raw = vec![0xAB; 4096];
+        let env = ExchangeEnvelope {
+            workflow_id: "wf".to_string(),
+            stage_id: "s".to_string(),
+            component: "Order".to_string(),
+            source_node_id: 1,
+            target_ordinal: 0,
+            sequence: 7,
+            ipc_bytes: raw.clone(),
+        };
+        let encoded = serde_json::to_vec(&env).unwrap();
+        // Base64 expands 4096 bytes to ~5464 bytes, far less than ~16 KB integer arrays.
+        assert!(
+            encoded.len() < 6_000,
+            "unexpected JSON size {}",
+            encoded.len()
+        );
+        let decoded: ExchangeEnvelope = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.ipc_bytes, raw);
     }
 }

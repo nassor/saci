@@ -698,3 +698,477 @@ workflow "w" {{
     r1.unwrap();
     r2.unwrap();
 }
+
+#[tokio::test]
+async fn follower_forwarded_learner_promotion_cli_and_last_voter_guard() {
+    use saci::service::cli::{ClusterCmd, GlobalOpts, commands::cluster::run as run_cluster_cli};
+
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let dir3 = TempDir::new().unwrap();
+    let p1 = reserve_port();
+    let p2 = reserve_port();
+    let p3 = reserve_port();
+
+    let base_cfg = |id: u64, bootstrap: bool, dir: &std::path::Path| {
+        format!(
+            r#"
+mode "cluster"
+node id={id} data_dir="{}"
+cluster {{
+    bootstrap #{bootstrap}
+    election_timeout_ms 150
+    heartbeat_interval_ms 50
+    lease_ttl_ms 2000
+    peer id=1 addr="{p1}"
+    peer id=2 addr="{p2}"
+}}
+workflow "w" {{
+    source "in" connector="noop" component="Order"
+    sink "out" connector="noop" component="Order"
+    link from="in" to="out"
+}}
+"#,
+            dir.display()
+        )
+    };
+    let cfg1 = ServiceConfig::from_kdl(&base_cfg(1, true, dir1.path())).unwrap();
+    let cfg2 = ServiceConfig::from_kdl(&base_cfg(2, false, dir2.path())).unwrap();
+
+    let build_idle = || {
+        BuiltWorkflow::builder("w")
+            .source("in", "Order", VecSource::new(vec![]))
+            .sink(
+                "out",
+                "Order",
+                CollectingSink::new(Arc::new(Mutex::new(vec![]))),
+            )
+            .link("in", "out")
+            .build()
+            .unwrap()
+    };
+
+    let slot1: Arc<OnceLock<Arc<ClusterController>>> = Arc::default();
+    let slot2: Arc<OnceLock<Arc<ClusterController>>> = Arc::default();
+    let cancel1 = CancellationToken::new();
+    let cancel2 = CancellationToken::new();
+
+    // Pre-start node 3's Raft listener so leader can replicate snapshot/logs to learner 3.
+    let (d3, _j3) = ArrowRaftDriver::start(
+        ArrowRaftDriverConfig {
+            node_id: 3,
+            listen_addr: p3,
+            peers: HashMap::from([
+                (1, p1.to_string()),
+                (2, p2.to_string()),
+                (3, p3.to_string()),
+            ]),
+            heartbeat_interval_ms: 50,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            snapshot_log_interval: 1000,
+        },
+        dir3.path().join("raft-log.redb"),
+        dir3.path().join("app.redb"),
+    )
+    .await
+    .unwrap();
+    let _srv3 = d3.spawn_tcp_server(p3).await.unwrap();
+
+    let scenario = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let (Some(c1), Some(c2)) = (slot1.get(), slot2.get())
+                && c1.members().voters.len() == 2
+                && c2.members().leader_id.is_some()
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ctrl1 = slot1.get().unwrap().clone();
+        let ctrl2 = slot2.get().unwrap().clone();
+
+        // Mount HTTP control plane on whichever node is NOT the leader (to force forwarding),
+        // falling back to node 2 if needed.
+        let leader_id = ctrl1.members().leader_id.expect("leader elected");
+        let follower_slot = if leader_id == 1 {
+            Arc::clone(&slot2)
+        } else {
+            Arc::clone(&slot1)
+        };
+        let follower_id = if leader_id == 1 { 2 } else { 1 };
+        let http_addr = reserve_port();
+        let listener = tokio::net::TcpListener::bind(http_addr).await.unwrap();
+        let router = build_router(test_service_state(follower_id, follower_slot));
+        let http_srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let base_url = format!("http://{http_addr}");
+        let global = GlobalOpts {
+            config: std::path::PathBuf::from("unused.kdl"),
+        };
+
+        // 1. Add node 3 as a learner via CLI -> forwarded through follower HTTP node.
+        run_cluster_cli(
+            &global,
+            &ClusterCmd::Join {
+                node_id: 3,
+                addr: p3.to_string(),
+                learner: true,
+                url: Some(base_url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let members: ClusterMembersResponse = client
+            .get(format!("{base_url}/api/cluster/members"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(members.voters.len(), 2);
+        assert_eq!(members.learners.len(), 1);
+        assert_eq!(
+            members.partition_count, 2,
+            "learners must not increase partition_count"
+        );
+        assert_eq!(
+            ctrl1.exchange_router().members_snapshot().len(),
+            2,
+            "ExchangeRouter must exclude learners from partition ring"
+        );
+        assert_eq!(ctrl2.exchange_router().members_snapshot().len(), 2);
+
+        // 2. Promote node 3 to voter via CLI on follower -> partition_count becomes 3.
+        run_cluster_cli(
+            &global,
+            &ClusterCmd::Join {
+                node_id: 3,
+                addr: p3.to_string(),
+                learner: false,
+                url: Some(base_url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let promo_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let promoted = loop {
+            let m: ClusterMembersResponse = client
+                .get(format!("{base_url}/api/cluster/members"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if m.voters.len() == 3 {
+                break m;
+            }
+            assert!(tokio::time::Instant::now() < promo_deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(promoted.voters.len(), 3);
+        assert_eq!(promoted.partition_count, 3);
+        assert_eq!(ctrl1.exchange_router().members_snapshot().len(), 3);
+
+        // Exercise CLI Members and Rebalance against follower.
+        run_cluster_cli(
+            &global,
+            &ClusterCmd::Members {
+                url: Some(base_url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        run_cluster_cli(
+            &global,
+            &ClusterCmd::Rebalance {
+                removed_instances: vec![],
+                url: Some(base_url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. Remove node 3 via CLI on follower.
+        run_cluster_cli(
+            &global,
+            &ClusterCmd::Leave {
+                node_id: 3,
+                url: Some(base_url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctrl1.members().voters.len(), 2);
+
+        // 4. Remove the follower itself, then verify removing the last remaining voter returns 400.
+        let leader_http_addr = reserve_port();
+        let leader_listener = tokio::net::TcpListener::bind(leader_http_addr)
+            .await
+            .unwrap();
+        let leader_slot = if leader_id == 1 {
+            Arc::clone(&slot1)
+        } else {
+            Arc::clone(&slot2)
+        };
+        let leader_router = build_router(test_service_state(leader_id, leader_slot));
+        let leader_srv =
+            tokio::spawn(async move { axum::serve(leader_listener, leader_router).await.unwrap() });
+        let leader_url = format!("http://{leader_http_addr}");
+
+        let rm_other = client
+            .post(format!("{leader_url}/api/cluster/leave"))
+            .json(&ClusterLeaveRequest {
+                node_id: follower_id,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rm_other.status(), StatusCode::OK);
+
+        let rm_last = client
+            .post(format!("{leader_url}/api/cluster/leave"))
+            .json(&ClusterLeaveRequest { node_id: leader_id })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rm_last.status(), StatusCode::BAD_REQUEST);
+
+        leader_srv.abort();
+        http_srv.abort();
+        d3.shutdown().await;
+        cancel2.cancel();
+        cancel1.cancel();
+    };
+
+    let (r1, r2, ()) = tokio::join!(
+        run_cluster_workflows(
+            vec![build_idle()],
+            &cfg1,
+            cancel1.clone(),
+            Some(Arc::clone(&slot1))
+        ),
+        run_cluster_workflows(
+            vec![build_idle()],
+            &cfg2,
+            cancel2.clone(),
+            Some(Arc::clone(&slot2))
+        ),
+        scenario,
+    );
+    r1.unwrap();
+    r2.unwrap();
+}
+
+#[tokio::test]
+async fn cluster_dag_transforms_component_across_partition_by_link_and_captures_dlq() {
+    use saci::connector::{ConfigValue, Connector, ConnectorContext, Role};
+    use saci::service::DlqRegistry;
+
+    struct CustomTestConnector {
+        mode: &'static str,
+        rows: Vec<(&'static str, i64)>,
+        delivered: Arc<Mutex<Vec<RecordBatch>>>,
+    }
+
+    struct RejectingSink(Arc<Schema>);
+
+    #[async_trait]
+    impl Sink for RejectingSink {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::clone(&self.0)
+        }
+        async fn write_batch(&mut self, _batch: &RecordBatch) -> SaciResult<()> {
+            Err(saci::SaciError::generic("simulated downstream outage"))
+        }
+        async fn finish(&mut self) -> SaciResult<()> {
+            Ok(())
+        }
+    }
+
+    impl Connector for CustomTestConnector {
+        fn name(&self) -> &'static str {
+            match self.mode {
+                "src" => "test-vec-src",
+                "ok_sink" => "test-ok-sink",
+                _ => "test-fail-sink",
+            }
+        }
+        fn roles(&self) -> &'static [Role] {
+            match self.mode {
+                "src" => &[Role::Source],
+                _ => &[Role::Sink],
+            }
+        }
+        fn source(
+            &self,
+            _config: &ConfigValue,
+            _ctx: &ConnectorContext,
+        ) -> SaciResult<Box<dyn Source>> {
+            let batch = if self.rows.is_empty() {
+                vec![]
+            } else {
+                vec![make_orders(&self.rows)]
+            };
+            Ok(Box::new(VecSource::new(batch)))
+        }
+        fn sink(
+            &self,
+            _config: &ConfigValue,
+            _ctx: &ConnectorContext,
+        ) -> SaciResult<Box<dyn Sink>> {
+            let enriched_schema = Arc::new(Schema::new(vec![
+                Field::new("customer_id", DataType::Utf8, true),
+                Field::new("doubled", DataType::Int64, true),
+            ]));
+            match self.mode {
+                "ok_sink" => Ok(Box::new(CollectingSink {
+                    schema: enriched_schema,
+                    collected: Arc::clone(&self.delivered),
+                })),
+                _ => Ok(Box::new(RejectingSink(enriched_schema))),
+            }
+        }
+    }
+
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let dlq_dir1 = TempDir::new().unwrap();
+    let dlq_dir2 = TempDir::new().unwrap();
+    let p1 = reserve_port();
+    let p2 = reserve_port();
+
+    let make_kdl = |id: u64, bootstrap: bool, dir: &std::path::Path, dlq_dir: &std::path::Path| {
+        format!(
+            r#"
+mode "cluster"
+node id={id} data_dir="{}"
+cluster {{
+    bootstrap #{bootstrap}
+    election_timeout_ms 150
+    heartbeat_interval_ms 50
+    lease_ttl_ms 2000
+    peer id=1 addr="{p1}"
+    peer id=2 addr="{p2}"
+}}
+workflow "xform_dlq" {{
+    dlq "redb" {{
+        directory "{}"
+    }}
+    schema "InputOrder" {{
+        field "customer_id" type="utf8" nullable=#false
+        field "amount" type="int64" nullable=#false
+    }}
+    schema "EnrichedOrder" {{
+        field "customer_id" type="utf8" nullable=#true
+        field "doubled" type="int64" nullable=#true
+    }}
+    source "src" connector="test-vec-src" component="InputOrder"
+    operator "proj" kind="project" component="InputOrder" into="EnrichedOrder" {{
+        config {{
+            select "customer_id"
+            select "amount * 2 AS doubled"
+        }}
+    }}
+    sink "ok_out" connector="test-ok-sink" component="EnrichedOrder"
+    sink "fail_out" connector="test-fail-sink" component="EnrichedOrder" {{
+        retry max_attempts=1
+    }}
+    link from="src" to="proj"
+    link from="proj" to="ok_out" partition_by="customer_id"
+    link from="proj" to="fail_out" partition_by="customer_id"
+}}
+"#,
+            dir.display(),
+            dlq_dir.display()
+        )
+    };
+
+    let cfg1 = ServiceConfig::from_kdl(&make_kdl(1, true, dir1.path(), dlq_dir1.path())).unwrap();
+    let cfg2 = ServiceConfig::from_kdl(&make_kdl(2, false, dir2.path(), dlq_dir2.path())).unwrap();
+    cfg1.validate().unwrap();
+    cfg2.validate().unwrap();
+
+    let ok1 = Arc::new(Mutex::new(Vec::new()));
+    let ok2 = Arc::new(Mutex::new(Vec::new()));
+    let dlq_reg1 = Arc::new(DlqRegistry::from_config(&cfg1));
+    let dlq_reg2 = Arc::new(DlqRegistry::from_config(&cfg2));
+
+    let built1 = ServiceBuilder::new()
+        .connector(CustomTestConnector {
+            mode: "src",
+            rows: vec![("c1", 5), ("c2", 10), ("c3", 15)],
+            delivered: Arc::clone(&ok1),
+        })
+        .connector(CustomTestConnector {
+            mode: "ok_sink",
+            rows: vec![],
+            delivered: Arc::clone(&ok1),
+        })
+        .connector(CustomTestConnector {
+            mode: "fail_sink",
+            rows: vec![],
+            delivered: Arc::new(Mutex::new(vec![])),
+        })
+        .dlq_registry(Arc::clone(&dlq_reg1))
+        .build(&cfg1)
+        .unwrap();
+
+    let built2 = ServiceBuilder::new()
+        .connector(CustomTestConnector {
+            mode: "src",
+            rows: vec![("c4", 20)],
+            delivered: Arc::clone(&ok2),
+        })
+        .connector(CustomTestConnector {
+            mode: "ok_sink",
+            rows: vec![],
+            delivered: Arc::clone(&ok2),
+        })
+        .connector(CustomTestConnector {
+            mode: "fail_sink",
+            rows: vec![],
+            delivered: Arc::new(Mutex::new(vec![])),
+        })
+        .dlq_registry(Arc::clone(&dlq_reg2))
+        .build(&cfg2)
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let driver = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let delivered_rows: usize = ok1
+                .lock()
+                .unwrap()
+                .iter()
+                .chain(ok2.lock().unwrap().iter())
+                .map(RecordBatch::num_rows)
+                .sum();
+            let dlq_letters = dlq_reg1.get("xform_dlq").map_or(0, |d| d.summary().letters)
+                + dlq_reg2.get("xform_dlq").map_or(0, |d| d.summary().letters);
+            if delivered_rows == 4 && dlq_letters >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for transformed component delivery (rows={delivered_rows}, dlq_letters={dlq_letters})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+    };
+
+    let (r1, r2, ()) = tokio::join!(
+        run_cluster_workflows(built1, &cfg1, cancel.clone(), None),
+        run_cluster_workflows(built2, &cfg2, cancel.clone(), None),
+        driver,
+    );
+    r1.unwrap();
+    r2.unwrap();
+}

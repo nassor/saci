@@ -269,6 +269,9 @@ where
             }
 
             #[cfg(all(feature = "windows", feature = "distributed"))]
+            let mut loaded_synth_acc_id: Option<Uuid> = None;
+
+            #[cfg(all(feature = "windows", feature = "distributed"))]
             {
                 let active_kp = self
                     .config
@@ -293,11 +296,12 @@ where
                 let loaded_acc = match accumulator_claim_id {
                     None => {
                         if let Some(kp) = active_kp {
-                            load_accumulator_state(
-                                &self.store,
-                                partition_accumulator_claim_id(kp.instance_ordinal),
-                            )
-                            .await
+                            let synth_id = partition_accumulator_claim_id(kp.instance_ordinal);
+                            let res = load_accumulator_state(&self.store, synth_id).await;
+                            if matches!(res, Ok(Some(_))) {
+                                loaded_synth_acc_id = Some(synth_id);
+                            }
+                            res
                         } else {
                             Ok(None)
                         }
@@ -306,11 +310,12 @@ where
                         Ok(Some(batch)) => Ok(Some(batch)),
                         Ok(None) => {
                             if let Some(kp) = active_kp {
-                                load_accumulator_state(
-                                    &self.store,
-                                    partition_accumulator_claim_id(kp.instance_ordinal),
-                                )
-                                .await
+                                let synth_id = partition_accumulator_claim_id(kp.instance_ordinal);
+                                let res = load_accumulator_state(&self.store, synth_id).await;
+                                if matches!(res, Ok(Some(_))) {
+                                    loaded_synth_acc_id = Some(synth_id);
+                                }
+                                res
                             } else {
                                 Ok(None)
                             }
@@ -514,7 +519,20 @@ where
                 match save_accumulator_state(&self.store, claim.claim_id, &partition_data).await {
                     // Advance the chain only once the save is durable, same
                     // contract as the processor-state pointer below.
-                    Ok(()) => accumulator_claim_id = Some(claim.claim_id),
+                    Ok(()) => {
+                        accumulator_claim_id = Some(claim.claim_id);
+                        if let Some(synth_id) = loaded_synth_acc_id {
+                            let _ = self
+                                .store
+                                .save_checkpoint(
+                                    synth_id,
+                                    crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL,
+                                    Vec::new(),
+                                    crate::windows::CURRENT_ACCUMULATOR_VERSION,
+                                )
+                                .await;
+                        }
+                    }
                     Err(e) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
