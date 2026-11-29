@@ -274,9 +274,10 @@ pub enum ClusterCmd {
     },
     /// Trigger partition claim release and accumulator shard rebalancing.
     Rebalance {
-        /// Departed runner instance UUIDs whose active claims should be released immediately.
-        #[arg(long = "removed-instance")]
-        removed_instances: Vec<String>,
+        /// Departed runner instance ids, the `instance=` value `cluster members`
+        /// printed on that node, whose active claims are released at once.
+        #[arg(long = "removed-instance", value_parser = clap::value_parser!(uuid::Uuid))]
+        removed_instances: Vec<uuid::Uuid>,
         /// Base URL of the node (defaults to `http://{http.bind}` from `--config`).
         #[arg(long, env = "SACI_URL")]
         url: Option<String>,

@@ -165,7 +165,7 @@ distributed = [
     "engine", "dep:redb", "dep:uuid", "dep:serde_json", "dep:serde_bytes", "dep:base64",
     "dep:futures-util", "dep:hex", "tokio/net", "tokio/io-util", "dep:tokio-util",
 ]
-distributed-raft = ["distributed", "dep:openraft", "dep:futures-util", "dep:postcard"]
+distributed-raft = ["distributed", "windows", "dep:openraft", "dep:futures-util", "dep:postcard"]
 # Archival Parquet checkpoint store.
 parquet-checkpoint = ["distributed", "dep:parquet"]
 # The WebAssembly processor host.

@@ -28,9 +28,11 @@
 //! `peer` node (`id`, `addr`) per cluster member, `bootstrap` on the first
 //! node, and the timing keys. It takes no `run` node and no `store` block:
 //! cluster state is the raft-replicated `cluster-app.redb` under
-//! `node.data_dir`. A cluster-mode workflow declares exactly one
-//! `wasm` or `plugin` node and no source, sink or link: the distributed
-//! runner ingests through `PartitionSource` and drives one runtime per node.
+//! `node.data_dir`. A cluster-mode workflow is either a DAG with at least one
+//! source, which every voter reads independently, or a registered-batch
+//! workflow: exactly one `wasm` or `plugin` node and no source, sink, link or
+//! operator, which the distributed runner drives from `PartitionSource`
+//! claims. A config holds at most one registered-batch workflow.
 //!
 //! ## Env var substitution
 //!
@@ -88,6 +90,7 @@ pub use self::encryption::{
     CodecEncryptionConfig, KeySpec, NodeCryptoConfig, ServiceEncryptionConfig,
 };
 pub use self::http::HttpConfig;
+pub(crate) use self::mode::validate_peer_addr;
 pub use self::mode::{ClusterConfig, PeerSpec, RunMode, ServiceMode, StandaloneConfig};
 pub use self::node::NodeConfig;
 pub use self::observability::{LogFormat, ObservabilityConfig};
@@ -96,8 +99,6 @@ pub use self::retry::RetryConfig;
 pub use self::store::StoreConfig;
 pub use self::window::WindowConfig;
 pub(crate) use self::workflow::NodeKind;
-#[allow(unused_imports)]
-pub use self::workflow::PartitionBySpec;
 pub use self::workflow::{
     CodecSpec, CorruptRecordPolicy, LinkSpec, SchemaEvolutionConfig, SchemaSpec, SinkSpec,
     SourceSpec, WorkflowSpec,
@@ -487,21 +488,21 @@ impl ServiceConfig {
                         peer.id
                     )));
                 }
-                let trimmed = peer.addr.trim();
-                if trimmed.is_empty() || !trimmed.contains(':') {
+                if let Err(reason) = validate_peer_addr(&peer.addr) {
                     return Err(SaciError::configuration(format!(
-                        "cluster peer id={} has invalid addr {:?} (expected host:port)",
-                        peer.id, peer.addr
+                        "cluster peer id={} has invalid addr: {reason}",
+                        peer.id
                     )));
                 }
             }
 
             if let Some(listen) = &config.listen_addr
-                && (listen.trim().is_empty() || listen.parse::<std::net::SocketAddr>().is_err())
+                && (validate_peer_addr(listen).is_err()
+                    || listen.trim().parse::<SocketAddr>().is_err())
             {
                 return Err(SaciError::configuration(format!(
-                    "invalid cluster.listen_addr {:?} (expected valid socket address such as 127.0.0.1:9000)",
-                    listen
+                    "invalid cluster.listen_addr {listen:?}: it is the address peers dial, \
+                     so it must be a routable ip:port"
                 )));
             }
 
@@ -542,6 +543,42 @@ impl ServiceConfig {
 
         for wf in &self.workflows {
             wf.validate(&self.mode)?;
+        }
+
+        // Cluster mode runs each workflow on one of two paths: the
+        // registered-batch path (`WorkflowSpec::is_registered_batch`) or the
+        // cluster DAG path, which reads the workflow's own sources.
+        if matches!(self.mode, ServiceMode::Cluster { .. }) {
+            let mut batch_ids: Vec<&str> = Vec::new();
+            for wf in &self.workflows {
+                if wf.is_registered_batch() {
+                    if wf.dlq.is_some() {
+                        return Err(SaciError::configuration(format!(
+                            "workflow '{}': a registered-batch workflow declares no sink \
+                             node, so there is nothing to dead-letter",
+                            wf.id
+                        )));
+                    }
+                    batch_ids.push(wf.id.as_str());
+                } else if wf.sources.is_empty() {
+                    return Err(SaciError::configuration(format!(
+                        "workflow '{}': a cluster DAG workflow needs at least one source; \
+                         only a workflow of exactly one 'wasm' or 'plugin' node and nothing \
+                         else runs the registered-batch path",
+                        wf.id
+                    )));
+                }
+            }
+            // `find_first_pending_batch` returns any pending batch, whatever
+            // workflow registered it.
+            if batch_ids.len() > 1 {
+                return Err(SaciError::configuration(format!(
+                    "cluster mode runs at most one registered-batch workflow (found {}: {}); \
+                     the replicated batch queue has no workflow dimension",
+                    batch_ids.len(),
+                    batch_ids.join(", ")
+                )));
+            }
         }
 
         // Cross-workflow constraints, enforced after every workflow passes
@@ -651,6 +688,28 @@ impl ServiceConfig {
                 "mode \"cluster\" does not take a `store` block: cluster state lives in \
                  node.data_dir",
             ));
+        }
+
+        // A registered-batch workflow declares no source or sink node, so a
+        // top-level `flow_control` or `heal` block has nothing to act on when
+        // every workflow takes that path. Refused rather than ignored, and
+        // ahead of the blocks' own value checks: an operator who put a block
+        // where it does nothing needs to hear that first.
+        if matches!(self.mode, ServiceMode::Cluster { .. })
+            && self.workflows.iter().all(WorkflowSpec::is_registered_batch)
+        {
+            if self.flow_control != FlowControlConfig::default() {
+                return Err(SaciError::configuration(
+                    "mode \"cluster\" does not take a `flow_control` block: a cluster workflow \
+                     declares no source node, so there is no admission to govern",
+                ));
+            }
+            if self.heal != HealConfig::default() {
+                return Err(SaciError::configuration(
+                    "mode \"cluster\" does not take a `heal` block: a cluster workflow \
+                     declares no source or sink node, so there is no connector to rebuild",
+                ));
+            }
         }
 
         self.flow_control
@@ -940,9 +999,9 @@ workflow "w" {
         );
     }
 
-    /// A cluster workflow declares no source node, so there is no admission
-    /// for a controller to govern and the cluster runner builds no plan. The
-    /// block is refused rather than silently ignored.
+    /// A registered-batch workflow declares no source node, so there is no
+    /// admission for a controller to govern. With no DAG workflow beside it
+    /// the block is refused rather than silently ignored.
     #[cfg(feature = "wasm-host")]
     #[test]
     fn test_cluster_with_flow_control_block_rejected() {
@@ -965,14 +1024,32 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        cfg.validate()
-            .expect("cluster mode supports service-level flow_control block");
+        let err = cfg
+            .validate()
+            .expect_err("cluster mode must refuse a flow_control block");
+        assert!(
+            err.to_string()
+                .contains("does not take a `flow_control` block"),
+            "error should name the rejected block: {err}"
+        );
     }
 
-    /// Out-of-range values inside `flow_control` are still rejected in cluster mode.
+    /// A DAG workflow has sources, so the cluster runner paces them with the
+    /// block and it validates.
+    #[test]
+    fn test_cluster_dag_with_flow_control_block_validates() {
+        cluster_doc("flow_control {\n    start_rows 8192\n}\n", DAG_WORKFLOW)
+            .validate()
+            .expect("a cluster DAG honours flow_control");
+    }
+
+    /// The refusal outranks the block's own value checks, the way the `store`
+    /// refusal outranks `store redb: path must not be empty`. An operator who
+    /// put the block somewhere it does nothing needs to hear that first; the
+    /// range of a key inside it is beside the point.
     #[cfg(feature = "wasm-host")]
     #[test]
-    fn test_cluster_flow_control_validates_field_bounds() {
+    fn test_cluster_flow_control_refusal_outranks_its_value_checks() {
         let raw = r#"
 mode "cluster"
 
@@ -993,6 +1070,23 @@ workflow "w" {
 "#;
         let cfg = parse(raw).expect("parse should succeed");
         let err = cfg
+            .validate()
+            .expect_err("cluster mode must refuse a flow_control block")
+            .to_string();
+        assert!(
+            err.contains("does not take a `flow_control` block"),
+            "the placement refusal must win over the range check: {err}"
+        );
+        assert!(
+            !err.contains("growth_factor"),
+            "an out-of-range key inside a block that does not belong is not the error to report: {err}"
+        );
+    }
+
+    /// Out-of-range values inside `flow_control` are rejected for a cluster DAG.
+    #[test]
+    fn test_cluster_dag_flow_control_validates_field_bounds() {
+        let err = cluster_doc("flow_control {\n    growth_factor 0.5\n}\n", DAG_WORKFLOW)
             .validate()
             .expect_err("out-of-range growth_factor must fail validation")
             .to_string();
@@ -1453,7 +1547,7 @@ workflow "dup" {
 
     #[cfg(feature = "wasm-host")]
     #[test]
-    fn rule_cluster_mode_requires_exactly_one_workflow() {
+    fn two_registered_batch_workflows_are_refused() {
         let raw = r#"
 mode "cluster"
 
@@ -1473,8 +1567,48 @@ workflow "b" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        cfg.validate()
-            .expect("cluster mode supports multiple independent workflows");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "cluster mode runs at most one registered-batch workflow (found 2: a, b); \
+                 the replicated batch queue has no workflow dimension"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(feature = "wasm-host")]
+    #[test]
+    fn registered_batch_beside_dag_validates() {
+        let workflows =
+            format!("workflow \"a\" {{\n    wasm \"p1\" path=\"p1.wasm\"\n}}\n{DAG_WORKFLOW}");
+        cluster_doc("", &workflows)
+            .validate()
+            .expect("one registered-batch workflow beside a DAG workflow validates");
+    }
+
+    #[cfg(feature = "wasm-host")]
+    #[test]
+    fn source_less_cluster_dag_is_refused() {
+        let workflows = r#"
+workflow "w" {
+    wasm "p" path="p.wasm"
+    sink "out" connector="noop" component="X"
+    link from="p" to="out"
+}
+"#;
+        let err = cluster_doc("", workflows)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "workflow 'w': a cluster DAG workflow needs at least one source; only a \
+                 workflow of exactly one 'wasm' or 'plugin' node and nothing else runs the \
+                 registered-batch path"
+            ),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1687,13 +1821,23 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        cfg.validate()
-            .expect("cluster mode supports service-level heal block");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mode \"cluster\" does not take a `heal` block"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_cluster_dag_config_with_a_heal_block_is_accepted() {
+        cluster_doc("heal { after_failures 2 }\n", DAG_WORKFLOW)
+            .validate()
+            .expect("a cluster DAG has connectors for heal to rebuild");
     }
 
     #[cfg(feature = "wasm-host")]
     #[test]
-    fn a_cluster_config_with_a_dlq_block_is_accepted() {
+    fn a_cluster_config_with_a_dlq_block_is_rejected() {
         let raw = r#"
 mode "cluster"
 
@@ -1710,8 +1854,94 @@ workflow "w" {
 }
 "#;
         let cfg = parse(raw).expect("parse should succeed");
-        cfg.validate()
-            .expect("cluster mode supports workflow dlq blocks");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "workflow 'w': a registered-batch workflow declares no sink node, so there \
+                 is nothing to dead-letter"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_cluster_dag_config_with_a_dlq_block_is_accepted() {
+        let workflow = r#"
+workflow "w" {
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out"
+    dlq "redb"
+}
+"#;
+        cluster_doc("", workflow)
+            .validate()
+            .expect("a cluster DAG has sinks to dead-letter from");
+    }
+
+    /// A cluster DAG workflow: one source linked to one sink.
+    const DAG_WORKFLOW: &str = r#"
+workflow "d" {
+    source "d_in" connector="noop" component="X"
+    sink "d_out" connector="noop" component="X"
+    link from="d_in" to="d_out"
+}
+"#;
+
+    /// A one-node bootstrap cluster config with `extra` top-level blocks and
+    /// the given workflows.
+    fn cluster_doc(extra: &str, workflows: &str) -> ServiceConfig {
+        let raw = format!(
+            "mode \"cluster\"\nnode id=1 data_dir=\"/tmp/saci-test\"\ncluster {{\n    \
+             bootstrap #true\n    peer id=1 addr=\"127.0.0.1:9000\"\n}}\n{extra}\n{workflows}"
+        );
+        parse(&raw).expect("parse should succeed")
+    }
+
+    #[test]
+    fn listen_addr_unspecified_ip_is_refused() {
+        let raw = r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-test"
+cluster {
+    bootstrap #true
+    listen_addr "0.0.0.0:9000"
+    peer id=1 addr="127.0.0.1:9000"
+}
+"#;
+        let err = parse(&format!("{raw}{DAG_WORKFLOW}"))
+            .expect("parse should succeed")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "invalid cluster.listen_addr \"0.0.0.0:9000\": it is the address peers dial, \
+                 so it must be a routable ip:port"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn peer_addr_without_port_is_refused() {
+        let raw = r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-test"
+cluster {
+    bootstrap #true
+    peer id=1 addr="localhost"
+}
+"#;
+        let err = parse(&format!("{raw}{DAG_WORKFLOW}"))
+            .expect("parse should succeed")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cluster peer id=1 has invalid addr: \"localhost\" has no port"),
+            "got: {err}"
+        );
     }
 
     // ── Writer ───────────────────────────────────────────────────────────────

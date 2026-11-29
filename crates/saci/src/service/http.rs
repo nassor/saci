@@ -15,6 +15,11 @@
 //! control is enabled, the workflow endpoints from
 //! [`lifecycle`].
 //!
+//! In `mode "cluster"`, `GET /api/cluster/members` is mounted too, and the
+//! `POST /api/cluster/{join,leave,rebalance}` routes when `http { control }`
+//! is on. A cluster router times a request out after 35 s instead of 10 s,
+//! because a membership change waits for a Raft commit.
+//!
 //! ## Usage
 //!
 //! ```rust,no_run
@@ -57,6 +62,8 @@
 //!         lineage: None,
 //!         #[cfg(feature = "service-cluster")]
 //!         cluster: std::sync::Arc::default(),
+//!         #[cfg(feature = "service-cluster")]
+//!         cluster_control: false,
 //!     };
 //!
 //!     let cancel = CancellationToken::new();
@@ -179,6 +186,10 @@ pub struct ServiceState {
     /// in `mode "cluster"`.
     #[cfg(feature = "service-cluster")]
     pub cluster: Arc<std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>>,
+    /// Mount `POST /api/cluster/{join,leave,rebalance}`, from
+    /// `http { control }`. Read only in `mode "cluster"`.
+    #[cfg(feature = "service-cluster")]
+    pub cluster_control: bool,
 }
 
 /// Build the axum [`Router`] with the origin and the five control-plane
@@ -187,7 +198,10 @@ pub struct ServiceState {
 ///
 /// Both optional groups are merged, not gated inside a handler, so a disabled
 /// inspector has no `/api/topology` and no `/ui` at all, and a service with no
-/// lifecycle registry has no `/api/workflows`.
+/// lifecycle registry has no `/api/workflows`. In `mode "cluster"` the router
+/// carries `GET /api/cluster/members`, the three `POST /api/cluster/*` routes
+/// when `ServiceState::cluster_control` is set, and a 35 s request timeout
+/// in place of 10 s.
 ///
 /// The router is not bound to a port here; call [`serve_http`] for that.
 pub fn build_router(state: ServiceState) -> Router {
@@ -225,7 +239,10 @@ pub fn build_router(state: ServiceState) -> Router {
 
     #[cfg(feature = "service-cluster")]
     if matches!(state.mode, ServiceModeLabel::Cluster) {
-        router = router.merge(cluster::routes());
+        router = router.merge(cluster::read_routes());
+        if state.cluster_control {
+            router = router.merge(cluster::control_routes());
+        }
     }
 
     let timeout = if matches!(state.mode, ServiceModeLabel::Cluster) {
@@ -311,11 +328,15 @@ async fn handle_root(State(state): State<ServiceState>) -> Response {
     #[cfg(feature = "service-cluster")]
     if matches!(state.mode, ServiceModeLabel::Cluster) {
         body.push_str(
-            "  GET  /api/cluster/members   active Raft voters, learners, leader, and partition assignment\n\
-             \x20 POST /api/cluster/join      add a node to the Raft cluster\n\
-             \x20 POST /api/cluster/leave     remove a node from the Raft cluster\n\
-             \x20 POST /api/cluster/rebalance trigger partition and window state rebalancing\n",
+            "  GET  /api/cluster/members   active Raft voters, learners, leader, and partition assignment\n",
         );
+        if state.cluster_control {
+            body.push_str(
+                "  POST /api/cluster/join      add a node to the Raft cluster\n\
+                 \x20 POST /api/cluster/leave     remove a node from the Raft cluster\n\
+                 \x20 POST /api/cluster/rebalance trigger partition and window state rebalancing\n",
+            );
+        }
     }
     if api_mounted {
         body.push_str(API_INDEX);
@@ -593,6 +614,8 @@ mod tests {
             lineage: None,
             #[cfg(feature = "service-cluster")]
             cluster: Arc::default(),
+            #[cfg(feature = "service-cluster")]
+            cluster_control: true,
         }
     }
 

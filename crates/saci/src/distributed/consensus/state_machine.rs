@@ -53,7 +53,7 @@ mod snapshot_io;
 use handlers::{
     apply_ack_claim, apply_checkpoint, apply_claim_row_range, apply_heartbeat, apply_poison_batch,
     apply_rebalance_partitions, apply_reclaim_expired, apply_register_master_batch,
-    apply_release_claim, apply_renew_claim,
+    apply_release_claim, apply_renew_claim, apply_save_accumulator,
 };
 
 pub use queries::{
@@ -167,6 +167,23 @@ pub fn apply(db: &Database, command: ConsensusCommand) -> SaciResult<ConsensusRe
         } => {
             apply_rebalance_partitions(db, new_num_instances, &removed_instance_ids, now_at_propose)
         }
+
+        ConsensusCommand::SaveAccumulator {
+            claim_id,
+            ipc_bytes,
+            schema_id,
+            supersedes,
+            consumed_shard,
+            now_at_propose,
+        } => apply_save_accumulator(
+            db,
+            claim_id,
+            ipc_bytes,
+            schema_id,
+            supersedes,
+            consumed_shard,
+            now_at_propose,
+        ),
     }
 }
 
@@ -219,6 +236,114 @@ mod tests {
             "seed_claimed_guard failed: {resp:?}"
         );
         (claim_id, instance_id)
+    }
+
+    /// Register master batch `batch_id` and claim its whole range for
+    /// `instance_id` at `now`, returning the claim id.
+    pub(super) fn register_and_claim(
+        db: &Database,
+        batch_id: u64,
+        instance_id: uuid::Uuid,
+        now: u64,
+    ) -> uuid::Uuid {
+        apply(
+            db,
+            ConsensusCommand::RegisterMasterBatch {
+                batch_id,
+                component: "Orders".to_string(),
+                schema_id: 1,
+                ipc_bytes: small_ipc(),
+                total_rows: 10,
+                now_at_propose: now,
+            },
+        )
+        .unwrap();
+        let claim_id = uuid::Uuid::now_v7();
+        let resp = apply(
+            db,
+            ConsensusCommand::ClaimRowRange {
+                batch_id,
+                row_range_start: 0,
+                row_range_end: 10,
+                claim_id,
+                instance_id,
+                lease_ttl_millis: 90_000,
+                now_at_propose: now,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(resp, ConsensusResponse::BatchClaimed { .. }),
+            "{resp:?}"
+        );
+        claim_id
+    }
+
+    /// Accumulator checkpoint payload holding one window-1 row per
+    /// `(key_hash, count, sum)`, tagged with `source`.
+    #[cfg(feature = "windows")]
+    pub(super) fn acc_ipc(source: &str, rows: &[(i64, i64, f64)]) -> Vec<u8> {
+        use crate::component::Component as _;
+        use crate::windows::{CURRENT_ACCUMULATOR_VERSION, WindowAccumulator};
+        let rows: Vec<WindowAccumulator> = rows
+            .iter()
+            .map(|&(key_hash, count, sum)| WindowAccumulator {
+                version: Some(CURRENT_ACCUMULATOR_VERSION),
+                source_component: source.to_string(),
+                window_id: 1,
+                key_hash,
+                count,
+                sum_f64: Some(sum),
+                min_f64: None,
+                max_f64: None,
+                session_start_ts: None,
+                session_end_ts: None,
+                finalized_at_watermark: None,
+            })
+            .collect();
+        let batch = WindowAccumulator::to_record_batch(&rows).unwrap();
+        crate::distributed::accumulator_store::encode_accumulator_ipc(&batch).unwrap()
+    }
+
+    /// Apply a `SaveAccumulator` for `claim_id`.
+    pub(super) fn save_acc(
+        db: &Database,
+        claim_id: uuid::Uuid,
+        ipc_bytes: Vec<u8>,
+        supersedes: Option<uuid::Uuid>,
+        consumed_shard: Option<crate::distributed::checkpoint::ConsumedShard>,
+        now: u64,
+    ) -> ConsensusResponse {
+        apply(
+            db,
+            ConsensusCommand::SaveAccumulator {
+                claim_id,
+                ipc_bytes,
+                schema_id: 1,
+                supersedes,
+                consumed_shard,
+                now_at_propose: now,
+            },
+        )
+        .unwrap()
+    }
+
+    /// Apply a `RebalancePartitions` to `width` partitions.
+    pub(super) fn rebalance(
+        db: &Database,
+        width: u32,
+        removed: Vec<uuid::Uuid>,
+        now: u64,
+    ) -> ConsensusResponse {
+        apply(
+            db,
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: width,
+                removed_instance_ids: removed,
+                now_at_propose: now,
+            },
+        )
+        .unwrap()
     }
 
     /// Applies one fixed command sequence into two independent redb databases and

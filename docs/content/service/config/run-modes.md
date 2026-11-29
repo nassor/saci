@@ -134,7 +134,7 @@ workflow "hourly_rollup" {
 }
 ```
 
-Cluster mode refuses per-workflow `run` overrides (`workflow '<id>' cannot override 'run' in cluster mode`).
+Cluster mode refuses a per-workflow `run` node (``workflow '<id>': mode "cluster" does not take a per-workflow `run` node``).
 
 The wait is skipped when a pass ends backlogged. A pass that spent its
 [flow-control](@/service/operate/flow-control.md) admission credit while a

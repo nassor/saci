@@ -24,6 +24,13 @@
 //! wrote a checkpoint and saving under the id it currently holds. A fresh
 //! claim's own id never has a checkpoint yet, because the state is saved
 //! before the claim is acked.
+//!
+//! ## Rebalanced shards
+//!
+//! A partition rebalance merges every accumulator checkpoint and writes one
+//! shard per partition ordinal under [`partition_accumulator_claim_id`]. A
+//! runner whose chain has no checkpoint loads its ordinal's shard with
+//! [`load_accumulator_shard`] and names it as consumed on the next save.
 
 #[cfg(feature = "windows")]
 use std::collections::BTreeMap;
@@ -38,10 +45,9 @@ use crate::component::Component;
 #[cfg(feature = "windows")]
 use crate::dataset::Dataset;
 #[cfg(feature = "windows")]
-use crate::distributed::checkpoint::{ACCUMULATOR_STAGE_SENTINEL, CheckpointStore};
+use crate::distributed::checkpoint::{ACCUMULATOR_STAGE_SENTINEL, CheckpointStore, ConsumedShard};
 #[cfg(feature = "windows")]
 use crate::windows::{CURRENT_ACCUMULATOR_VERSION, WindowAccumulator};
-#[cfg(feature = "windows")]
 use uuid::Uuid;
 
 /// Load the window accumulator state persisted under `claim_id` from `store`.
@@ -62,32 +68,36 @@ pub async fn load_accumulator_state(
     let checkpoint = store
         .load_checkpoint(claim_id, ACCUMULATOR_STAGE_SENTINEL)
         .await?;
-
-    let cp = match checkpoint {
-        None => return Ok(None),
-        Some(c) => c,
-    };
-
-    if cp.payload.is_empty() {
-        return Ok(None);
+    match checkpoint {
+        None => Ok(None),
+        Some(cp) => decode_accumulator_ipc(&cp.payload),
     }
+}
 
-    // Decode single-component IPC.
-    let dataset = Dataset::read_ipc(&mut cp.payload.as_slice())?;
-
-    let batch = match dataset.batch_named(WindowAccumulator::name()) {
-        Err(_) => return Ok(None),
-        Ok(b) if b.num_rows() == 0 => return Ok(None),
-        Ok(b) => b.clone(),
+/// Load partition `ordinal`'s rebalanced accumulator shard, with the
+/// checkpoint's `created_at`, which the next save passes back as a
+/// [`ConsumedShard`] so the store removes exactly the shard that was read.
+///
+/// Returns `Ok(None)` when no shard exists for the ordinal or it holds no rows.
+///
+/// # Errors
+///
+/// Returns an error when the store read fails or the payload does not decode.
+#[cfg(feature = "windows")]
+pub async fn load_accumulator_shard(
+    store: &(impl CheckpointStore + ?Sized),
+    ordinal: u32,
+) -> SaciResult<Option<(RecordBatch, u64)>> {
+    let checkpoint = store
+        .load_checkpoint(
+            partition_accumulator_claim_id(ordinal),
+            ACCUMULATOR_STAGE_SENTINEL,
+        )
+        .await?;
+    let Some(cp) = checkpoint else {
+        return Ok(None);
     };
-
-    // Migrate using the version embedded in the IPC metadata.
-    let on_disk_version = dataset
-        .schemas()
-        .get_version(WindowAccumulator::name())
-        .unwrap_or(1);
-    let migrated = WindowAccumulator::migrate(on_disk_version, batch)?;
-    Ok(Some(migrated))
+    Ok(decode_accumulator_ipc(&cp.payload)?.map(|batch| (batch, cp.created_at)))
 }
 
 /// Persist the window accumulator component from `data` to `store` under
@@ -97,11 +107,20 @@ pub async fn load_accumulator_state(
 /// The payload size is validated against the store's
 /// [`max_checkpoint_bytes`](CheckpointStore::max_checkpoint_bytes) before
 /// writing. If the component is not registered in `data`, the save is a no-op.
+/// `supersedes` and `consumed_shard` pass through to
+/// [`CheckpointStore::save_accumulator_checkpoint`].
+///
+/// # Errors
+///
+/// Returns a configuration error when the payload reaches the store cap, and
+/// whatever the store returns otherwise.
 #[cfg(feature = "windows")]
 pub async fn save_accumulator_state(
     store: &(impl CheckpointStore + ?Sized),
     claim_id: Uuid,
     data: &Dataset,
+    supersedes: Option<Uuid>,
+    consumed_shard: Option<ConsumedShard>,
 ) -> SaciResult<()> {
     use crate::SaciError;
 
@@ -123,18 +142,19 @@ pub async fn save_accumulator_state(
     }
 
     store
-        .save_checkpoint(
+        .save_accumulator_checkpoint(
             claim_id,
-            ACCUMULATOR_STAGE_SENTINEL,
             buf,
             CURRENT_ACCUMULATOR_VERSION,
+            supersedes,
+            consumed_shard,
         )
         .await
 }
 
 /// Deterministic synthetic claim identifier associated with a partition
-/// ordinal's rebalanced [`WindowAccumulator`] checkpoint.
-#[cfg(feature = "windows")]
+/// ordinal's rebalanced [`WindowAccumulator`]
+/// checkpoint.
 #[must_use]
 pub fn partition_accumulator_claim_id(partition_ordinal: u32) -> Uuid {
     let mut bytes = [0u8; 16];
@@ -336,7 +356,7 @@ mod tests {
         };
 
         let pipeline = make_world_with_accumulators(vec![acc.clone()]);
-        save_accumulator_state(&store, claim_id, &pipeline)
+        save_accumulator_state(&store, claim_id, &pipeline, None, None)
             .await
             .unwrap();
 
@@ -357,7 +377,7 @@ mod tests {
 
         // Dataset without WindowAccumulator registered.
         let data = Dataset::new();
-        save_accumulator_state(&store, claim_id, &data)
+        save_accumulator_state(&store, claim_id, &data, None, None)
             .await
             .unwrap();
 
@@ -383,7 +403,7 @@ mod tests {
             session_end_ts: None,
             finalized_at_watermark: None,
         }]);
-        save_accumulator_state(&store, claim_id, &pipeline)
+        save_accumulator_state(&store, claim_id, &pipeline, None, None)
             .await
             .unwrap();
 
@@ -403,7 +423,7 @@ mod tests {
 
         // Registered but no rows appended.
         let pipeline = make_world_with_accumulators(vec![]);
-        save_accumulator_state(&store, claim_id, &pipeline)
+        save_accumulator_state(&store, claim_id, &pipeline, None, None)
             .await
             .unwrap();
 

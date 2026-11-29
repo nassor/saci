@@ -47,7 +47,12 @@ impl KeyPartition {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PartitionMode {
     /// Deterministic hash partitioning by one or more key columns (`key_hash.rem_euclid(num_partitions)`).
-    Hash { keys: Vec<String> },
+    Hash {
+        /// Columns whose values, hashed together per row, choose the row's
+        /// partition. Every node must compute the same hash, so the hash
+        /// function is part of the cluster's wire contract.
+        keys: Vec<String>,
+    },
     /// Distribute rows across partitions in round-robin order.
     RoundRobin,
     /// Replicate the entire batch to all partitions (`0..num_partitions`).
@@ -261,5 +266,72 @@ mod tests {
 
         let err2 = partition_batch(&batch, &PartitionMode::RoundRobin, 0, 0).unwrap_err();
         assert_eq!(err2.category(), "configuration");
+    }
+
+    /// The partition of every row under fixed keys and widths. Nodes of
+    /// different versions must agree on these, or one key splits across two
+    /// owners; a change here is a breaking change to the cluster protocol.
+    #[test]
+    fn hash_partition_ordinals_are_pinned() {
+        fn ordinals(batch: &RecordBatch, keys: &[&str], width: u32) -> Vec<u32> {
+            let mode = PartitionMode::Hash {
+                keys: keys.iter().map(|k| (*k).to_string()).collect(),
+            };
+            let mut out = vec![u32::MAX; batch.num_rows()];
+            for (ord, part) in partition_batch(batch, &mode, width, 0).unwrap() {
+                let ids = part
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for id in ids.values() {
+                    out[*id as usize] = ord;
+                }
+            }
+            out
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sym", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("alpha"),
+                    Some("beta"),
+                    None,
+                    Some("gamma"),
+                    Some(""),
+                    Some("alpha"),
+                ])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let got = [
+            ordinals(&batch, &["sym"], 3),
+            ordinals(&batch, &["sym"], 4),
+            ordinals(&batch, &["id"], 3),
+            ordinals(&batch, &["id"], 4),
+            ordinals(&batch, &["sym", "id"], 3),
+            ordinals(&batch, &["sym", "id"], 4),
+        ];
+        assert_eq!(
+            got,
+            [
+                vec![2, 2, 1, 2, 1, 2],
+                vec![3, 3, 0, 2, 1, 3],
+                vec![1, 0, 0, 2, 0, 2],
+                vec![3, 0, 1, 2, 3, 0],
+                vec![0, 2, 1, 0, 2, 0],
+                vec![3, 0, 0, 1, 1, 0],
+            ]
+        );
+        // Both "alpha" rows land together at every width.
+        assert!(got.iter().take(2).all(|ords| ords[0] == ords[5]));
     }
 }

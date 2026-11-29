@@ -307,6 +307,8 @@ impl Harness {
             lineage: None,
             #[cfg(feature = "service-cluster")]
             cluster: Arc::default(),
+            #[cfg(feature = "service-cluster")]
+            cluster_control: false,
         };
 
         let cancel = CancellationToken::new();

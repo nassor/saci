@@ -345,7 +345,7 @@ instead: [Embedding saci-service](@/library/service/_index.md).
 | `to` | string | required | the downstream `operator`, `wasm`, `plugin` or `sink` node id |
 | `branch` | string | none | labels the edge, so the upstream processor or router can choose it per batch or row |
 | `schema_evolution` | string or block | inherits workflow `schema_evolution` | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
-| `partition_by` | string or block | none | distributed partitioning policy in cluster mode (`"customer_id"`, `"hash:a,b"`, `"round_robin"`, `"broadcast"`, `"gather:0"`, or block `{ mode=... keys=... target_ordinal=... }`) |
+| `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
 
 ### retry
 

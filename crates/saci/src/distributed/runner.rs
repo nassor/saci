@@ -70,10 +70,15 @@ pub struct RunnerConfig {
     /// every runner process every row.
     #[cfg(feature = "windows")]
     pub partition_mask: Option<KeyPartition>,
-    /// Optional dynamic partition provider evaluated per claimed batch so
-    /// membership changes immediately re-shard accumulator ownership.
+    /// Optional dynamic partition provider evaluated per claimed batch, so a
+    /// membership change moves accumulator shard ownership at once.
+    ///
+    /// `Some(kp)` selects the rebalanced accumulator shard of
+    /// `kp.instance_ordinal`; no [`KeyPartition`] resource is inserted, because
+    /// a claim already hands its rows to one runner exclusively. `None` means
+    /// this node is not a voter: the runner releases the claim and returns.
     #[cfg(feature = "windows")]
-    pub dynamic_partition: Option<Arc<dyn Fn() -> KeyPartition + Send + Sync>>,
+    pub dynamic_partition: Option<Arc<dyn Fn() -> Option<KeyPartition> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for RunnerConfig {
@@ -236,6 +241,21 @@ where
                 Some(c) => c,
             };
 
+            // A dynamic provider reports this node's voter ordinal; `None`
+            // means it is not a voter and owns no partition, so the claim goes
+            // back and the runner returns for its caller to wait for a role.
+            #[cfg(all(feature = "windows", feature = "distributed"))]
+            let shard_ordinal = match &self.config.dynamic_partition {
+                Some(current) => match current() {
+                    Some(kp) => Some(kp.instance_ordinal),
+                    None => {
+                        Self::release_with_log(&self.store, &claim).await;
+                        return Ok(processed);
+                    }
+                },
+                None => self.config.partition_mask.map(|kp| kp.instance_ordinal),
+            };
+
             // One root span per claimed batch, which is one trace in the
             // dashboard. Children are created inside
             // `batch_span.in_scope(...)`, so the batch span is their
@@ -260,68 +280,76 @@ where
 
             // Auto-hydrate claimed row-range payloads from the backing store
             // when the caller's world factory provides an empty shell Dataset.
-            if partition_data.rows() == 0
-                && let Ok(Some((_, claimed_batch))) =
-                    self.store.load_claimed_batch(claim.claim_id).await
-            {
-                let _ = partition_data.register_schema(&claim.component, claimed_batch.schema());
-                let _ = partition_data.set_batch_named(&claim.component, claimed_batch);
+            // A payload that exists but cannot be produced is never acked: the
+            // claim goes back to the queue, and the store's release counter
+            // bounds the retries.
+            if partition_data.rows() == 0 {
+                let hydrated = match self.store.load_claimed_batch(&claim).await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(batch)) => {
+                        let registered = if partition_data.schemas().contains(&claim.component) {
+                            Ok(())
+                        } else {
+                            partition_data.register_schema(&claim.component, batch.schema())
+                        };
+                        registered
+                            .and_then(|()| partition_data.set_batch_named(&claim.component, batch))
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(_e) = hydrated {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        parent: &batch_span,
+                        workflow = %self.config.workflow_id,
+                        claim_id = %claim.claim_id,
+                        error = %_e,
+                        "claimed batch hydration failed; releasing claim for retry"
+                    );
+                    Self::release_with_log(&self.store, &claim).await;
+                    continue;
+                }
             }
 
             #[cfg(all(feature = "windows", feature = "distributed"))]
-            let mut loaded_synth_acc_id: Option<Uuid> = None;
+            let mut consumed_shard: Option<
+                crate::distributed::checkpoint::ConsumedShard,
+            > = None;
 
             #[cfg(all(feature = "windows", feature = "distributed"))]
             {
-                let active_kp = self
-                    .config
-                    .dynamic_partition
-                    .as_ref()
-                    .map(|f| f())
-                    .or(self.config.partition_mask);
-                if let Some(kp) = active_kp {
+                // A static mask filters rows inside `WindowedSystem`, so it is
+                // inserted as a resource. A dynamic partition only picks the
+                // shard: the claim already gives this runner its rows
+                // exclusively, and filtering would drop rows no other node sees.
+                if self.config.dynamic_partition.is_none()
+                    && let Some(kp) = self.config.partition_mask
+                {
                     partition_data.insert_resource(kp);
                 }
 
                 use crate::component::Component as _;
-                use crate::distributed::accumulator_store::{
-                    load_accumulator_state, partition_accumulator_claim_id,
-                };
+                use crate::distributed::accumulator_store::load_accumulator_state;
                 use crate::windows::WindowAccumulator;
 
                 // Load under the claim that last wrote an accumulator
-                // checkpoint, mirroring the processor-state chain; if no prior
-                // claim exists (or none matched yet after a rebalance), fall back
-                // to the partition's deterministic rebalanced shard checkpoint.
-                let loaded_acc = match accumulator_claim_id {
-                    None => {
-                        if let Some(kp) = active_kp {
-                            let synth_id = partition_accumulator_claim_id(kp.instance_ordinal);
-                            let res = load_accumulator_state(&self.store, synth_id).await;
-                            if matches!(res, Ok(Some(_))) {
-                                loaded_synth_acc_id = Some(synth_id);
-                            }
-                            res
-                        } else {
-                            Ok(None)
+                // checkpoint, mirroring the processor-state chain; when that
+                // finds nothing (first claim, or a rebalance re-sharded it),
+                // fall back to this partition's rebalanced shard.
+                let prior = match accumulator_claim_id {
+                    Some(prior_id) => load_accumulator_state(&self.store, prior_id).await,
+                    None => Ok(None),
+                };
+                let loaded_acc = match prior {
+                    Ok(None) => match self.load_partition_shard(shard_ordinal).await {
+                        Ok(Some((batch, shard))) => {
+                            consumed_shard = Some(shard);
+                            Ok(Some(batch))
                         }
-                    }
-                    Some(prior_id) => match load_accumulator_state(&self.store, prior_id).await {
-                        Ok(Some(batch)) => Ok(Some(batch)),
-                        Ok(None) => {
-                            if let Some(kp) = active_kp {
-                                let synth_id = partition_accumulator_claim_id(kp.instance_ordinal);
-                                let res = load_accumulator_state(&self.store, synth_id).await;
-                                if matches!(res, Ok(Some(_))) {
-                                    loaded_synth_acc_id = Some(synth_id);
-                                }
-                                res
-                            } else {
-                                Ok(None)
-                            }
-                        }
+                        Ok(None) => Ok(None),
                         Err(e) => Err(e),
                     },
+                    other => other,
                 };
 
                 match loaded_acc {
@@ -516,23 +544,20 @@ where
             #[cfg(all(feature = "windows", feature = "distributed"))]
             if run_error.is_none() && !claim_released {
                 use crate::distributed::accumulator_store::save_accumulator_state;
-                match save_accumulator_state(&self.store, claim.claim_id, &partition_data).await {
+                // One store write replaces the chain's previous checkpoint and
+                // the shard this claim loaded, so neither outlives the save.
+                match save_accumulator_state(
+                    &self.store,
+                    claim.claim_id,
+                    &partition_data,
+                    accumulator_claim_id,
+                    consumed_shard,
+                )
+                .await
+                {
                     // Advance the chain only once the save is durable, same
                     // contract as the processor-state pointer below.
-                    Ok(()) => {
-                        accumulator_claim_id = Some(claim.claim_id);
-                        if let Some(synth_id) = loaded_synth_acc_id {
-                            let _ = self
-                                .store
-                                .save_checkpoint(
-                                    synth_id,
-                                    crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL,
-                                    Vec::new(),
-                                    crate::windows::CURRENT_ACCUMULATOR_VERSION,
-                                )
-                                .await;
-                        }
-                    }
+                    Ok(()) => accumulator_claim_id = Some(claim.claim_id),
                     Err(e) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
@@ -624,6 +649,35 @@ where
             #[cfg(not(feature = "tracing"))]
             eprintln!("release_claim failed for {}: {e}", claim.claim_id);
         }
+    }
+
+    /// Load `ordinal`'s rebalanced accumulator shard, naming it as the shard
+    /// the next save consumes.
+    #[cfg(all(feature = "windows", feature = "distributed"))]
+    async fn load_partition_shard(
+        &self,
+        ordinal: Option<u32>,
+    ) -> SaciResult<
+        Option<(
+            arrow_array::RecordBatch,
+            crate::distributed::checkpoint::ConsumedShard,
+        )>,
+    > {
+        let Some(ordinal) = ordinal else {
+            return Ok(None);
+        };
+        let shard =
+            crate::distributed::accumulator_store::load_accumulator_shard(&self.store, ordinal)
+                .await?;
+        Ok(shard.map(|(batch, created_at)| {
+            (
+                batch,
+                crate::distributed::checkpoint::ConsumedShard {
+                    ordinal,
+                    created_at,
+                },
+            )
+        }))
     }
 
     /// Serialize `data` as Arrow IPC and write a checkpoint.
@@ -1112,6 +1166,233 @@ mod tests {
             0,
             "must NOT ack a claim whose checkpoint failed"
         );
+    }
+
+    /// Store whose `load_claimed_batch` fails or reports no payload, issuing
+    /// one claim only so a released claim is not re-run forever.
+    struct HydrationSource {
+        inner: MemoryStore,
+        fail: bool,
+        release_count: Arc<AtomicUsize>,
+        ack_count: Arc<AtomicUsize>,
+        claims_issued: Arc<AtomicUsize>,
+    }
+
+    impl HydrationSource {
+        fn new(fail: bool) -> Self {
+            let inner = MemoryStore::new();
+            inner.register(0, 10);
+            Self {
+                inner,
+                fail,
+                release_count: Arc::new(AtomicUsize::new(0)),
+                ack_count: Arc::new(AtomicUsize::new(0)),
+                claims_issued: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PartitionSource for HydrationSource {
+        async fn claim_next_batch(&self, id: Uuid) -> SaciResult<Option<BatchClaim>> {
+            if self.claims_issued.fetch_add(1, AtomicOrdering::SeqCst) >= 1 {
+                return Ok(None);
+            }
+            self.inner.claim_next_batch(id).await
+        }
+        async fn renew_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<u64> {
+            self.inner.renew_claim(claim_id, instance_id).await
+        }
+        async fn ack_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.ack_count.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.ack_claim(claim_id, instance_id).await
+        }
+        async fn release_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.release_count.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.release_claim(claim_id, instance_id).await
+        }
+        fn should_renew(&self, _claim: &BatchClaim) -> bool {
+            false
+        }
+        async fn load_claimed_batch(
+            &self,
+            claim: &BatchClaim,
+        ) -> SaciResult<Option<arrow_array::RecordBatch>> {
+            if self.fail {
+                Err(SaciError::store(format!(
+                    "master batch {} not found on this replica",
+                    claim.batch_id
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CheckpointStore for HydrationSource {
+        async fn save_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+            ipc_bytes: Vec<u8>,
+            schema_id: u32,
+        ) -> SaciResult<()> {
+            self.inner
+                .save_checkpoint(claim_id, stage_idx, ipc_bytes, schema_id)
+                .await
+        }
+        async fn load_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+        ) -> SaciResult<Option<Checkpoint>> {
+            self.inner.load_checkpoint(claim_id, stage_idx).await
+        }
+    }
+
+    /// A payload the store holds but cannot produce must not be acked: the
+    /// runner would otherwise run an empty dataset and mark the rows done.
+    #[tokio::test]
+    async fn hydration_error_releases_claim_and_does_not_ack() {
+        let source = HydrationSource::new(true);
+        let release_count = Arc::clone(&source.release_count);
+        let ack_count = Arc::clone(&source.ack_count);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_system = Arc::clone(&ran);
+        let pipeline =
+            Pipeline::new("test").system(system_fn(SystemMeta::new("count"), move |_| {
+                ran_in_system.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(())
+            }));
+        let config = RunnerConfig {
+            checkpoint_strategy: CheckpointStrategy::None,
+            ..Default::default()
+        };
+        let runner = DistributedRunner::new(source, Box::new(pipeline), config);
+
+        let processed = runner.run(empty_data).await.unwrap();
+
+        assert_eq!(processed, 0);
+        assert_eq!(release_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(ack_count.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            ran.load(AtomicOrdering::SeqCst),
+            0,
+            "the runtime must not run"
+        );
+    }
+
+    /// `Ok(None)` means the store keeps no payload: the world factory's
+    /// dataset is what the runtime sees, and the claim is acked.
+    #[tokio::test]
+    async fn hydration_none_runs_world_factory_dataset() {
+        use arrow_schema::{DataType, Field, Schema};
+
+        let source = HydrationSource::new(false);
+        let release_count = Arc::clone(&source.release_count);
+        let ack_count = Arc::clone(&source.ack_count);
+        let saw_marker = Arc::new(AtomicUsize::new(0));
+        let saw_marker_in_system = Arc::clone(&saw_marker);
+        let pipeline = Pipeline::new("test").system(system_fn(
+            SystemMeta::new("observe"),
+            move |data: &mut Dataset| {
+                if data.schemas().contains("marker") {
+                    saw_marker_in_system.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                Ok(())
+            },
+        ));
+        let config = RunnerConfig {
+            checkpoint_strategy: CheckpointStrategy::None,
+            ..Default::default()
+        };
+        let runner = DistributedRunner::new(source, Box::new(pipeline), config);
+        let world_factory = || {
+            let mut data = Dataset::new();
+            data.register_schema(
+                "marker",
+                Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)])),
+            )
+            .unwrap();
+            data
+        };
+
+        let processed = runner.run(world_factory).await.unwrap();
+
+        assert_eq!(processed, 1);
+        assert_eq!(ack_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(release_count.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(saw_marker.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Run one batch with `config` and report whether the runtime saw a
+    /// `KeyPartition` resource.
+    #[cfg(feature = "windows")]
+    async fn saw_key_partition(config: RunnerConfig) -> bool {
+        let store = MemoryStore::new();
+        store.register(0, 10);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_in_system = Arc::clone(&seen);
+        let pipeline = Pipeline::new("test").system(system_fn(
+            SystemMeta::new("observe"),
+            move |data: &mut Dataset| {
+                if data.get_resource::<KeyPartition>().is_some() {
+                    seen_in_system.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                Ok(())
+            },
+        ));
+        let config = RunnerConfig {
+            max_batches: Some(1),
+            checkpoint_strategy: CheckpointStrategy::None,
+            ..config
+        };
+        let runner = DistributedRunner::new(store, Box::new(pipeline), config);
+        assert_eq!(runner.run(empty_data).await.unwrap(), 1);
+        seen.load(AtomicOrdering::SeqCst) == 1
+    }
+
+    /// A claim hands its rows to one runner, so a dynamic partition picks the
+    /// shard without filtering rows inside `WindowedSystem`.
+    #[cfg(feature = "windows")]
+    #[tokio::test]
+    async fn dynamic_partition_inserts_no_key_partition_resource() {
+        let config = RunnerConfig {
+            dynamic_partition: Some(Arc::new(|| Some(KeyPartition::new(1, 3)))),
+            ..Default::default()
+        };
+        assert!(!saw_key_partition(config).await);
+    }
+
+    #[cfg(feature = "windows")]
+    #[tokio::test]
+    async fn partition_mask_inserts_key_partition_resource() {
+        let config = RunnerConfig {
+            partition_mask: Some(KeyPartition::new(0, 2)),
+            ..Default::default()
+        };
+        assert!(saw_key_partition(config).await);
+    }
+
+    /// A node that is not a voter owns no partition: the claim goes back
+    /// unprocessed and the runner returns.
+    #[cfg(feature = "windows")]
+    #[tokio::test]
+    async fn dynamic_partition_none_releases_claim() {
+        let source = HydrationSource::new(false);
+        let release_count = Arc::clone(&source.release_count);
+        let ack_count = Arc::clone(&source.ack_count);
+        let config = RunnerConfig {
+            checkpoint_strategy: CheckpointStrategy::None,
+            dynamic_partition: Some(Arc::new(|| None)),
+            ..Default::default()
+        };
+        let runner = DistributedRunner::new(source, Box::new(Pipeline::new("test")), config);
+
+        assert_eq!(runner.run(empty_data).await.unwrap(), 0);
+        assert_eq!(release_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(ack_count.load(AtomicOrdering::SeqCst), 0);
     }
 
     /// Two-run scenario: the first run creates accumulator rows, the second loads them.

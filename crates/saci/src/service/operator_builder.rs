@@ -431,35 +431,7 @@ fn build_operator_pipeline(
             check_allowed_keys(cfg, &["mode", "keys", "partitions", "target_ordinal"], &ctx)?;
             let src = req_endpoint(spec.component.as_deref(), "component", &ctx)?;
             let dst = spec.into.as_deref().unwrap_or(src);
-            let keys = opt_ident_list(cfg, "keys");
-            let default_mode = if keys.is_empty() {
-                "round_robin"
-            } else {
-                "hash"
-            };
-            let mode_raw = opt_str(cfg, "mode").unwrap_or_else(|| default_mode.to_string());
-            let partition_mode = match mode_raw.to_ascii_lowercase().as_str() {
-                "hash" => crate::partition::PartitionMode::Hash { keys },
-                "round_robin" | "round-robin" => crate::partition::PartitionMode::RoundRobin,
-                "broadcast" => crate::partition::PartitionMode::Broadcast,
-                "gather" => {
-                    let target_ordinal = opt_usize(cfg, "target_ordinal", &ctx)?
-                        .map(u32::try_from)
-                        .transpose()
-                        .map_err(|_| {
-                            SaciError::configuration(format!(
-                                "{ctx}: 'target_ordinal' exceeds u32::MAX"
-                            ))
-                        })?
-                        .unwrap_or(0);
-                    crate::partition::PartitionMode::Gather { target_ordinal }
-                }
-                other => {
-                    return Err(SaciError::configuration(format!(
-                        "{ctx}: invalid exchange mode '{other}' (expected hash, round_robin, broadcast, or gather)"
-                    )));
-                }
-            };
+            let partition_mode = exchange_partition_mode(cfg, &ctx)?;
             if let crate::partition::PartitionMode::Hash { keys } = &partition_mode
                 && let Some(in_schema) = schemas.and_then(|m| m.get(src))
             {
@@ -1029,6 +1001,72 @@ fn req_endpoint<'a>(val: Option<&'a str>, field: &str, ctx: &str) -> SaciResult<
         .ok_or_else(|| SaciError::configuration(format!("{ctx}: missing '{field}'")))
 }
 
+/// Resolve an `exchange` operator's `mode`, `keys` and `target_ordinal`
+/// options. `mode` defaults to `hash` when `keys` is set and `round_robin`
+/// otherwise; a wrong-typed option or one the mode does not use is an error
+/// naming the key.
+fn exchange_partition_mode(
+    cfg: &crate::config::ConfigMap,
+    ctx: &str,
+) -> SaciResult<crate::partition::PartitionMode> {
+    use crate::partition::PartitionMode;
+
+    let keys = match cfg.get("keys") {
+        None => Vec::new(),
+        Some(ConfigValue::String(_)) => opt_ident_list(cfg, "keys"),
+        Some(ConfigValue::Array(arr))
+            if arr.iter().all(|v| matches!(v, ConfigValue::String(_))) =>
+        {
+            opt_ident_list(cfg, "keys")
+        }
+        Some(other) => {
+            return Err(SaciError::configuration(format!(
+                "{ctx}: 'keys' must be a string or a list of strings, got {other}"
+            )));
+        }
+    };
+    let mode = match cfg.get("mode") {
+        None if keys.is_empty() => "round_robin".to_string(),
+        None => "hash".to_string(),
+        Some(ConfigValue::String(s)) => s.to_ascii_lowercase(),
+        Some(other) => {
+            return Err(SaciError::configuration(format!(
+                "{ctx}: 'mode' must be a string, got {other}"
+            )));
+        }
+    };
+    let target_ordinal = opt_usize(cfg, "target_ordinal", ctx)?
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| {
+            SaciError::configuration(format!("{ctx}: 'target_ordinal' exceeds u32::MAX"))
+        })?;
+    if !keys.is_empty() && mode != "hash" {
+        return Err(SaciError::configuration(format!(
+            "{ctx}: 'keys' applies only to mode 'hash', not '{mode}'"
+        )));
+    }
+    if target_ordinal.is_some() && mode != "gather" {
+        return Err(SaciError::configuration(format!(
+            "{ctx}: 'target_ordinal' applies only to mode 'gather', not '{mode}'"
+        )));
+    }
+    match mode.as_str() {
+        "hash" if keys.is_empty() => Err(SaciError::configuration(format!(
+            "{ctx}: mode 'hash' needs a non-empty 'keys'"
+        ))),
+        "hash" => Ok(PartitionMode::Hash { keys }),
+        "round_robin" | "round-robin" => Ok(PartitionMode::RoundRobin),
+        "broadcast" => Ok(PartitionMode::Broadcast),
+        "gather" => Ok(PartitionMode::Gather {
+            target_ordinal: target_ordinal.unwrap_or(0),
+        }),
+        other => Err(SaciError::configuration(format!(
+            "{ctx}: invalid exchange mode '{other}' (expected hash, round_robin, broadcast, or gather)"
+        ))),
+    }
+}
+
 fn opt_str(cfg: &crate::config::ConfigMap, key: &str) -> Option<String> {
     cfg.get(key).and_then(|v| match v {
         ConfigValue::String(s) => Some(s.clone()),
@@ -1517,5 +1555,65 @@ workflow "w" {{
             err.to_string().contains("nonexistent_col"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn exchange_operator_options() {
+        use crate::partition::PartitionMode;
+
+        let spec = |kind: &str, cfg: &str| OperatorSpec {
+            id: "xchg".to_string(),
+            name: None,
+            kind: kind.to_string(),
+            component: Some("Order".to_string()),
+            left: None,
+            into: None,
+            right: None,
+            config: crate::config::from_kdl_str(cfg).expect("parse exchange config"),
+            window: None,
+        };
+        let mode = |cfg: &str| {
+            let spec = spec("exchange", cfg);
+            exchange_partition_mode(spec.config.as_object().expect("table"), "operator 'xchg'")
+        };
+
+        assert_eq!(
+            mode("keys \"id\"").unwrap(),
+            PartitionMode::Hash {
+                keys: vec!["id".to_string()]
+            }
+        );
+        assert_eq!(mode("").unwrap(), PartitionMode::RoundRobin);
+        assert_eq!(
+            mode("mode \"gather\"\ntarget_ordinal 3").unwrap(),
+            PartitionMode::Gather { target_ordinal: 3 }
+        );
+
+        for (cfg, key) in [
+            ("mode 7", "'mode'"),
+            ("keys 7", "'keys'"),
+            ("mode \"hash\"", "'keys'"),
+            ("mode \"broadcast\"\nkeys \"id\"", "'keys'"),
+            ("mode \"round_robin\"\ntarget_ordinal 1", "'target_ordinal'"),
+        ] {
+            let err = build_operator_pipeline(&spec("exchange", cfg), "w", None)
+                .err()
+                .unwrap_or_else(|| panic!("{cfg:?} must fail"))
+                .to_string();
+            assert!(err.contains("xchg") && err.contains(key), "{cfg:?}: {err}");
+        }
+        for cfg in ["mode \"bogus\"", "partitions 0"] {
+            let err = build_operator_pipeline(&spec("exchange", cfg), "w", None)
+                .err()
+                .unwrap_or_else(|| panic!("{cfg:?} must fail"))
+                .to_string();
+            assert!(err.contains("xchg"), "{cfg:?}: {err}");
+        }
+        for kind in ["repartition", "shuffle"] {
+            assert!(
+                build_operator_pipeline(&spec(kind, "keys \"id\""), "w", None).is_ok(),
+                "{kind} builds"
+            );
+        }
     }
 }

@@ -14,15 +14,16 @@ surviving members.
 
 <div class="dgm animate-in">
     <div class="dgm-scroll"><svg viewBox="0 0 660 250" role="img" aria-labelledby="svc-cl-t svc-cl-d">
-        <title id="svc-cl-t">Three nodes share one replicated log, and each runs the same processor</title>
+        <title id="svc-cl-t">Three nodes share one replicated log, and each runs the same registered-batch processor</title>
         <desc id="svc-cl-d">
             Three saci-service nodes are drawn as control-plane boxes, one on the left, one
             on the right and one below. Each carries the same wasm processor inside it,
             drawn on the WebAssembly boundary. All three point at one shared replicated
             log in the middle, which holds the registered batches, the row-range claims and
-            the checkpoints. A node claims a row range from that log, runs the processor
-            over it, and writes back a checkpoint, so no node reads its input from a source
-            node.
+            the checkpoints. On the registered-batch path a node claims a row range from
+            that log, runs the processor over it, and writes back a checkpoint, so no node
+            reads its input from a source node. A cluster DAG workflow is not drawn: there
+            each voter reads its own sources and shuffles rows to its peers directly.
         </desc>
         <g class="anim anim-1">
             <rect class="blk blk-ctl" x="0" y="30" width="170" height="76" rx="8"/>
@@ -78,18 +79,33 @@ surviving members.
 
 ## 1. What a cluster runs
 
-Cluster mode supports two execution shapes:
+Cluster mode runs two workflow shapes, side by side in one config:
 
-- **Multi-node workflow DAGs:** One or more `workflow` blocks declaring any
-  combination of `source`, `operator` (including `kind="exchange"`), `wasm`,
-  `plugin`, `sink`, and `link` nodes, alongside optional `window`,
-  `flow_control`, `heal`, and `dlq` configuration. Setting `partition_by="..."`
-  on a `link` or adding an `exchange` operator shuffles Arrow batches directly
-  between cluster peers over TCP without passing large payloads through Raft.
-- **Registered-batch processor pipelines:** A single `workflow` declaring one
-  `wasm` or `plugin` node (and no `source`, `sink`, or `link`), which claims
-  row ranges of pre-registered master batches from the Raft state machine and
-  re-shards keyed `WindowAccumulator` checkpoints across active voters.
+- **Cluster DAG workflows:** any `workflow` with at least one `source`, plus
+  any combination of `operator` (including `kind="exchange"`), `wasm`,
+  `plugin`, `sink` and `link` nodes, with optional `window`, `dlq` and
+  `flow_control`. Every voter reads the workflow's sources independently, and
+  those sources must reach EOF. `partition_by` on a `link`, or an `exchange`
+  operator, sends Arrow batches straight to the peer that owns each row over
+  TCP; the payload never passes through Raft.
+- **The registered-batch workflow:** a `workflow` of exactly one `wasm` or
+  `plugin` node and nothing else. It claims row ranges of master batches
+  registered in the Raft state machine. At most one such workflow runs per
+  config, because the replicated batch queue has no workflow dimension.
+
+The exchange between peers is at-least-once across a peer outage and a graceful
+stop. A sender keeps undelivered rows in an outbox, retries with a backoff from
+50 ms to 5 s, and pauses its sources while anything is queued; the receiver
+drops batches it has already accepted. Rows a peer has accepted into memory are
+lost if that peer crashes.
+
+Window and processor state in a cluster DAG lives in memory on each node. It
+does not survive a restart and does not move on a rebalance. Re-sharding of
+`WindowAccumulator` checkpoints across voters applies to the registered-batch
+workflow only.
+
+Only voters do work. A learner reads no source and claims nothing until it is
+promoted.
 
 Cluster mode is outside the `server` feature. Build it with
 `--features service-cluster`: [Install saci-service](@/service/install.md).
@@ -100,8 +116,11 @@ the claim loop, the leases and the checkpoints.
 
 `mode "cluster"` requires a `cluster { }` block and refuses `run` (both at top
 level and per workflow). There is no `store` block because cluster consensus and
-checkpoint state live in `node.data_dir`. Top-level and per-node `flow_control`,
-`heal`, `window`, and workflow `dlq` blocks work the same as in standalone mode.
+checkpoint state live in `node.data_dir`. `flow_control` paces the sources of
+cluster DAG workflows the way it paces sources in standalone mode. `window` and
+`dlq` blocks apply to cluster DAG workflows; the registered-batch workflow takes
+neither, and a top-level `flow_control` or `heal` block needs at least one DAG
+workflow.
 
 ```kdl,name=The cluster header
 mode "cluster"
@@ -142,8 +161,8 @@ Every key in the table below sits inside the `cluster` block.
 | `election_timeout_ms` | 1500 | the floor of the randomised election timeout; the ceiling is twice it |
 | `heartbeat_interval_ms` | 300 | heartbeat interval in milliseconds |
 | `snapshot_log_interval` | 10000 | snapshot the state machine, and purge the log behind it, every N committed entries; must be at least 1 |
-| `listen_addr` | none | socket bind address (`host:port`) for a node joining an existing cluster dynamically when absent from `peer` |
-| `auto_rebalance` | `#true` | automatically sync exchange tables and rebalance partition claims and `WindowAccumulator` shards when voter membership changes |
+| `listen_addr` | none | the routable `ip:port` this node binds and advertises; needed when `node.id` is not in the `peer` list |
+| `auto_rebalance` | `#true` | the leader re-shards `WindowAccumulator` checkpoints when the voter set changes. Every node resyncs its exchange ring regardless of this key. Claims of a departed node return by lease expiry or `cluster rebalance --removed-instance` |
 
 `lease_ttl_ms` must be at least three election timeouts, or a leader change
 alone would let a second node claim a range that is still being processed.
@@ -301,33 +320,97 @@ saci-service cluster members --url http://10.0.0.1:8080
 
 ## 5. Add or remove a node
 
-Cluster membership supports both **live dynamic updates** over Raft/HTTP and
-**static rolling restarts**:
+Membership changes live over Raft, without restarting the surviving nodes.
 
-**Joining dynamically without restarting surviving nodes:**
+**Join a new node:**
 
-1. Give the new node an empty `node.data_dir`, `bootstrap #false`, `cluster.listen_addr` set to its reachable `host:port`, and at least one existing seed `peer` in its `cluster` block.
-2. Start the new node: `saci-service serve --config new-node.kdl`. It automatically registers itself with an existing peer and syncs partition state.
+1. Give the new node an empty `node.data_dir`, `bootstrap #false`,
+   `cluster.listen_addr` set to its routable `ip:port`, and at least one
+   existing node as a seed `peer`. A seed need not be the leader: a follower
+   forwards the join to the leader.
+2. Start it: `saci-service serve --config new-node.kdl`. It asks each seed in
+   turn to add it. If no seed accepts within 30 seconds, `serve` fails with
+   `dynamic node {id} failed to join through any seed within 30s`, followed by
+   the last error from each seed, and deletes the half-written Raft files so the
+   next start can retry.
 
-You can also add or promote a running peer explicitly via the CLI or HTTP control plane:
+To add or promote a node that is already running:
 
 ```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
 saci-service cluster join --node-id 4 --addr 10.0.0.4:9000 --url http://10.0.0.1:8080
-# Pass --learner to add as a non-voting learner without changing partition_count
 ```
 
-**Removing a node live:**
+`--learner` adds the node as a non-voting learner. A learner reads no source,
+claims nothing, and does not change `partition_count`.
+
+**Remove a node:**
 
 ```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
 saci-service cluster leave --node-id 4 --url http://10.0.0.1:8080
-saci-service cluster rebalance --removed-instance <uuid> --url http://10.0.0.1:8080
 ```
 
-The same operations are exposed on the HTTP control plane (`GET /api/cluster/members`,
-`POST /api/cluster/join`, `POST /api/cluster/leave`, `POST /api/cluster/rebalance`).
-With `auto_rebalance #true` (the default), voter additions and removals also
-trigger `exchange` ring sync and `WindowAccumulator` shard rebalancing automatically
-on the leader. Removing the last remaining voter is refused (`400 Bad Request`).
+The removed node drains what it holds, finishes its sinks, writes `removed.lock`
+into its `data_dir` and exits 0. That directory refuses every later start;
+delete it before the node rejoins.
+
+Claims the removed node still held return to pending when their lease expires.
+To return them at once, pass the node's `instance` value from `cluster members`:
+
+```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
+saci-service cluster rebalance --removed-instance 0193a7c2-5f1e-7b3a-9c4d-2e8f6a1b0c3d --url http://10.0.0.1:8080
+```
+
+`cluster members` prints one line per node, with `partition=-/N` on a node that
+owns no partition:
+
+```text
+node 1  listen=10.0.0.1:9000  leader=Some(1)  term=2  partition=0/3  instance=0193a7c2-5f1e-7b3a-9c4d-2e8f6a1b0c3d
+  voter   id=1 addr=10.0.0.1:9000
+  voter   id=2 addr=10.0.0.2:9000
+  voter   id=3 addr=10.0.0.3:9000
+```
+
+The CLI waits 40 seconds. When a `join`, `leave` or `rebalance` gets no answer
+in that time it prints `no response within 40s; the change may have been
+applied, check 'cluster members'`.
+
+### The HTTP control plane
+
+`GET /api/cluster/members` answers on every cluster node and returns `503`
+until the node's coordinator is up. The three `POST` routes exist only when
+`http { control #true }`; otherwise they are not mounted.
+
+| Route | Body |
+|---|---|
+| `POST /api/cluster/join` | `{"node_id": 4, "addr": "10.0.0.4:9000", "voter": true}`; `voter` defaults to `true` |
+| `POST /api/cluster/leave` | `{"node_id": 4}` |
+| `POST /api/cluster/rebalance` | `{"removed_instances": ["<uuid>"]}`; the body is optional |
+
+A success is `200` with `status`, `message` and the updated `members`. A
+refusal carries one of these codes:
+
+| Code | When |
+|---|---|
+| `400` | `addr` is blank, has no port, or is an unspecified IP such as `0.0.0.0`; an instance id is not a UUID; the change would remove the last voter |
+| `404` | `leave` names a node that is not a member |
+| `409` | `join` names a node id that is already a member at another address |
+| `502` | Raft or the peer transport failed |
+| `503` | there is no leader, or the coordinator is not up yet |
+| `504` | the change did not commit within 25 seconds; the node may already be a learner |
+
+In cluster mode every HTTP request has a 35-second timeout.
+
+### Upgrading a running cluster
+
+Upgrade every node before changing membership, or set `auto_rebalance #false`
+during the upgrade. A node on an older version cannot decode the rebalance and
+accumulator-save log entries a newer leader writes.
+
+## Security
+
+The peer port carries Raft, membership changes and exchange batches with no
+authentication and no encryption. Anything that can reach it can join the
+cluster, evict a node or inject rows. Keep it on an isolated network.
 
 ## 6. Stop it
 
@@ -337,13 +420,16 @@ it prints is `saci-service stopped cleanly`. If it was the leader, a remaining
 node calls an election once its own randomised timeout expires, which falls
 between one and two times `election_timeout_ms`.
 
-`SIGKILL` bypasses that. The claim's lease expires and another node reclaims
-the range, so processing pauses by up to one lease plus one sweep interval for
-any range in flight. Nothing is lost.
+`SIGKILL` bypasses that. On the registered-batch path the claim's lease expires
+and another node reclaims the range, so processing pauses by up to one lease
+plus one sweep interval for any range in flight, and nothing is lost. In a
+cluster DAG, exchange rows held in the killed node's memory are lost, and its
+sources start over from their last committed position.
 
 ## What the node keeps on disk
 
-Everything lives under `node.data_dir`, in four files.
+Everything lives under `node.data_dir`, in four files, plus a fifth on a
+removed node.
 
 - `raft-log.redb` holds this node's own log: its vote, its entries and its view
   of the membership.
@@ -351,6 +437,8 @@ Everything lives under `node.data_dir`, in four files.
   row-range claims, the checkpoints and the per-instance heartbeats.
 - `bootstrap.lock` records that a cluster was deliberately created here.
 - `node-id` records which node the directory belongs to.
+- `removed.lock` records that this node was removed from membership; its
+  presence refuses a start.
 
 Every node carries a full copy of the replicated state, so a three-node cluster
 keeps three copies. Recover a lost node by starting it with an empty data
@@ -367,13 +455,13 @@ compaction command.
 
 ### One node crashed permanently
 
-1. Stop the failed node if it is still running.
-2. Remove its `peer` node from the config on every surviving node.
-3. On the replacement machine, write a config with `bootstrap #false`, a `peer`
-   node carrying the new address, and an empty `data_dir`.
-4. Restart every surviving node with the updated config.
-5. Start the replacement. It joins as a follower and the leader replicates the
-   state into it.
+1. On a surviving node, remove it from membership:
+   `saci-service cluster leave --node-id 3 --url http://10.0.0.1:8080`.
+2. On the replacement machine, write a config with `bootstrap #false`, an empty
+   `data_dir`, `cluster.listen_addr` set to its routable `ip:port`, and a
+   surviving node as a seed `peer`.
+3. Start the replacement. It joins as a learner, the leader replicates the
+   state into it, and it is promoted to voter.
 
 ### The leader is degraded
 
@@ -410,7 +498,7 @@ action is required.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `id` | integer | required | this node's id, stable across restarts, and it must appear in the peer list |
+| `id` | integer | required | this node's id, stable across restarts; it must be in the peer list, or `listen_addr` must be set |
 | `name` | string | none | display name on the dashboard and in `/status` |
 | `data_dir` | string | required | where this node keeps its four files; must not be empty |
 
@@ -424,8 +512,8 @@ action is required.
 | `election_timeout_ms` | integer | 1500 | the floor of each node's randomised election timeout; the ceiling is twice it |
 | `heartbeat_interval_ms` | integer | 300 | heartbeat interval in milliseconds |
 | `snapshot_log_interval` | integer | 10000 | snapshot the state machine, and purge the log behind it, every N committed entries; must be at least 1 |
-| `listen_addr` | string | none | socket bind address (`host:port`) for dynamic node join when `node.id` is omitted from `peer` |
-| `auto_rebalance` | boolean | `#true` | automatically sync exchange members and rebalance partition claims and accumulator shards when voters change |
+| `listen_addr` | string | none | the routable `ip:port` this node binds and advertises |
+| `auto_rebalance` | boolean | `#true` | the leader re-shards `WindowAccumulator` checkpoints when the voter set changes; every node resyncs its exchange ring regardless |
 
 ### peer
 
@@ -450,10 +538,16 @@ action is required.
 | `cluster peers contain duplicate id: 2` | Give each `peer` a distinct `id`. |
 | `node id 4 is not listed in cluster.peers and cluster.listen_addr is not set` | Add a `peer` for this node, set `cluster.listen_addr`, or correct `node.id`. |
 | `node id 4 is not listed in cluster.peers and cannot set cluster.bootstrap=#true` | Set `bootstrap #false` on dynamically joining nodes. |
-| `invalid cluster.listen_addr "..."` | Provide a valid `ip:port` socket bind address. |
+| `invalid cluster.listen_addr "0.0.0.0:9000": it is the address peers dial, so it must be a routable ip:port` | Set the address peers reach this node on, such as `10.0.0.4:9000`. |
+| ``workflow 'orders': a cluster DAG workflow needs at least one source; only a workflow of exactly one 'wasm' or 'plugin' node and nothing else runs the registered-batch path`` | Add a `source`, or reduce the workflow to one `wasm` or `plugin` node. |
+| `cluster mode runs at most one registered-batch workflow (found 2: a, b); the replicated batch queue has no workflow dimension` | Merge the processors into one workflow, or give the others a source. |
+| ``workflow 'settle': a registered-batch workflow declares no sink node, so there is nothing to dead-letter`` | Delete the `dlq` block. |
+| ``workflow 'settle': cluster mode cannot honour wasm node 'settle' window block; cluster-mode windowing lives in the processor's own pipeline (WindowedSystem + WindowAccumulator)`` | Delete the `window` block from the registered-batch node, or make the workflow a DAG with a source. |
+| ``source connector 'kafka' never reaches EOF; mode "cluster" runs every workflow continuously and cannot host it`` | Use a source that reaches EOF, or run that workflow in standalone mode. |
 | `lease_ttl_ms (1000) must be >= 3 × election_timeout_ms (1000) = 3000` | Raise `lease_ttl_ms`, or lower `election_timeout_ms`. |
 | `snapshot_log_interval must be at least 1; a zero interval snapshots on every committed entry` | Set an interval of 1 or more; the default is 10000. |
 | `data_dir "/var/lib/saci/data" contains 'raft-log.redb' but no 'bootstrap.lock'. This indicates an unclean shutdown before bootstrap completed. Restore from backup or delete the data directory to reinitialise.` | Restore the directory from a backup, or empty it and bootstrap again. |
+| `data_dir "/var/lib/saci/data" belongs to a node that was removed from the cluster; delete the data directory before rejoining` | Empty the directory, then start the node to join again. |
 | `node-id file contains 2 but config has node.id=1. Data directory belongs to a different node. Use the correct data_dir or update node.id.` | Point `data_dir` at this node's own directory, or correct `node.id`. |
 | `node.data_dir must not be empty` | Set `data_dir`; a cluster node writes there. |
 

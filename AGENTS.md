@@ -51,6 +51,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps  # Rus
 cargo fmt --all -- --check                                   # Check formatting
 cargo clippy --all-targets --all-features -- -D warnings     # Lint (warnings are errors)
 cargo clippy -p saci --no-default-features --features service --all-targets -- -D warnings  # Same gate on the narrowest runnable service; catches an item that is dead only when a feature is off
+cargo clippy -p saci --no-default-features --features service-cluster --all-targets -- -D warnings  # The cluster node alone; catches a cfg mismatch between service-cluster and the features it does not imply
 cargo nextest run -p saci --no-default-features --features service,connector-channel --lib  # Runs that build plus the channel connector its unit tests drive; the only place the cfg(not(feature = ...)) tests needing neither processor host execute
 cargo nextest run -p saci --no-default-features --features service,wasm-host,plugin-host,connector-channel --lib  # Both hosts, no windowing engine; the only place the three window-block refusal tests execute
 cargo nextest run --workspace --lib                          # The library default: the engine alone
@@ -114,7 +115,9 @@ alone; which to reach for depends on why you're running tests:
   embedded store suite (`redb_store`) and the other distributed suites (`distributed_scheduler`,
   `runner_chaos`, `checkpoint_chaos`, `wasm_chaos`, `distributed_processor_state`) need no daemon
   either: the first drives a local redb file, the rest the in-memory store fixture in
-  `tests/common/memory_store.rs`.
+  `tests/common/memory_store.rs`. Neither does `distributed_cluster_dag`, which starts real
+  two- to four-node Raft clusters in-process, each node binding its Raft, exchange and HTTP
+  listeners on `127.0.0.1` ports the OS assigns.
 - `cargo nextest run --workspace --all-features --profile ci --run-ignored all` (the `ci`
   profile): the full suite, including everything `default` skips and any `#[ignore]`d test (today,
   `saci`'s lib unit test `test_second_init_returns_error` (a global-tracing-subscriber
@@ -160,9 +163,9 @@ is off that line entirely: both processor hosts with no `windows`, the only conf
 `window` block sits on a node the build can host and finds no engine, which is what the three
 window-block refusal tests need. A unit test that drives a connector or a byte format through a
 module other than its own is gated on that feature, so each rung compiles. Current scale at the
-four `--lib` rungs is 419, 801, 1338 and 890 tests. Every count here is what nextest runs under
-the `default` profile, which `cargo nextest list` reports too; the profile's excluded tests are
-in neither.
+four `--lib` rungs, in the order above, is 391, 1013, 1697 and 2987 tests, and 1105 at the fifth.
+Every count here is what nextest runs under the `default` profile, which `cargo nextest list`
+reports too; the profile's excluded tests are in neither.
 
 Docker-backed tests soft-skip rather than fail when no daemon is reachable: each connector's
 `crates/saci/tests/common/<connector>.rs`, included as that suite's `common` module, exposes a
@@ -210,6 +213,10 @@ though `default` never reaches that binary, because `ci` does. Adding another he
 to the group means adding it to both `filter` expressions. The connector matrix's slices are
 outside the group on purpose: they start no container of their own, so they run in parallel
 against the ones `cargo xtask matrix` started.
+
+`distributed_cluster_dag` has a group of its own, `cluster-loopback`, also `max-threads = 1` and
+applied in both profiles. It needs no Docker, but two of its multi-node clusters at once contend
+for enough CPU to miss election and delivery deadlines.
 
 ## Workspace layout
 
@@ -316,8 +323,9 @@ TLS is always compiled into the PostgreSQL, MariaDB and ClickHouse connectors.
 Host: `service` (KDL config, Registry, runners, HTTP control plane, the `saci-service` binary),
 `wasm-host` and `plugin-host` (the two processor hosts, `saci::wasm_host` and
 `saci::plugin_host`), `distributed`, `distributed-raft`, `service-cluster`, `inspector`,
-`parquet-checkpoint`, `trace-context`, `mimalloc`. A `connector-*` feature registers its
-connector only when `service` is on too. The full table and what each implies is in skill
+`parquet-checkpoint`, `trace-context`, `mimalloc`. `distributed-raft` implies `windows`, so every
+Raft replica can decode the window accumulators it re-shards. A `connector-*` feature registers
+its connector only when `service` is on too. The full table and what each implies is in skill
 `saci-service`.
 
 Bundles: `server` is what `cargo install saci --features server` builds: `service`, `wasm-host`,

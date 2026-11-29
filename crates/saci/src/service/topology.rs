@@ -75,18 +75,29 @@ fn append_operator_detail(spec: &super::config::OperatorSpec, detail: &mut Vec<(
     if !matches!(spec.kind.as_str(), "exchange" | "repartition" | "shuffle") {
         return;
     }
-    if let Some(mode) = scalar_at(&spec.config, "mode") {
-        detail.push(("exchange.mode".to_string(), mode));
-    }
-    if let Some(keys) = scalar_at(&spec.config, "keys")
-        .or_else(|| scalar_at(&spec.config, "partition_by"))
-        .or_else(|| scalar_at(&spec.config, "key"))
-    {
+    let keys = match spec.config.get("keys") {
+        Some(ConfigValue::Array(items)) => {
+            let joined: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+            (!joined.is_empty()).then(|| joined.join(", "))
+        }
+        _ => scalar_at(&spec.config, "keys"),
+    };
+    // Same default as the operator builder: `hash` when `keys` is set,
+    // `round_robin` otherwise.
+    let mode = scalar_at(&spec.config, "mode").unwrap_or_else(|| {
+        if keys.is_some() {
+            "hash".to_string()
+        } else {
+            "round_robin".to_string()
+        }
+    });
+    detail.push(("exchange.mode".to_string(), mode));
+    if let Some(keys) = keys {
         detail.push(("exchange.keys".to_string(), keys));
-    } else if let Some(ConfigValue::Array(items)) = spec.config.get("keys") {
-        let joined: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
-        if !joined.is_empty() {
-            detail.push(("exchange.keys".to_string(), joined.join(", ")));
+    }
+    for key in ["partitions", "target_ordinal"] {
+        if let Some(value) = scalar_at(&spec.config, key) {
+            detail.push((format!("exchange.{key}"), value));
         }
     }
 }

@@ -136,6 +136,8 @@ fn state_with(inspector: Option<Inspector>) -> ServiceState {
         lineage: None,
         #[cfg(feature = "service-cluster")]
         cluster: Arc::default(),
+        #[cfg(feature = "service-cluster")]
+        cluster_control: false,
     }
 }
 

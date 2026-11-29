@@ -107,6 +107,11 @@ pub struct ClaimRecord {
     pub instance_id: [u8; 16],
     pub lease_expires_at: u64,
     pub status: ClaimStatus,
+    /// Set by a partition rebalance that re-sharded window accumulators while
+    /// this claim was held: the claim's accumulator save is refused, because
+    /// the state it loaded no longer exists in that shape.
+    #[serde(default)]
+    pub accumulator_fenced: bool,
 }
 
 /// Stored checkpoint record.

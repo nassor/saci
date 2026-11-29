@@ -6,6 +6,8 @@
 //! | `POST /api/cluster/join` | [`handle_join`] | [`ClusterMutationResponse`] |
 //! | `POST /api/cluster/leave` | [`handle_leave`] | [`ClusterMutationResponse`] |
 //! | `POST /api/cluster/rebalance` | [`handle_rebalance`] | [`ClusterMutationResponse`] |
+//!
+//! The three `POST` routes are mounted only under `http { control #true }`.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -13,21 +15,26 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
+use crate::distributed::consensus::driver::{MembershipError, voter_partition};
 use crate::distributed::consensus::transport::ClusterMembershipWire;
 use crate::inspector_wire::{
     ClusterJoinRequest, ClusterLeaveRequest, ClusterMemberWire, ClusterMembersResponse,
     ClusterMutationResponse, ClusterRebalanceRequest,
 };
-use crate::partition::KeyPartition;
 use crate::service::cluster::ClusterController;
+use crate::service::config::validate_peer_addr;
 
 use super::{ServiceState, refuse};
 
-/// Cluster membership and rebalance router merged only in `mode "cluster"`
-/// builds with `service-cluster` enabled.
-pub(super) fn routes() -> Router<ServiceState> {
+/// `GET /api/cluster/members`, merged in every `mode "cluster"` router.
+pub(super) fn read_routes() -> Router<ServiceState> {
+    Router::new().route("/api/cluster/members", get(handle_members))
+}
+
+/// The membership and rebalance `POST`s, merged in `mode "cluster"` only
+/// when `http { control }` is on.
+pub(super) fn control_routes() -> Router<ServiceState> {
     Router::new()
-        .route("/api/cluster/members", get(handle_members))
         .route("/api/cluster/join", post(handle_join))
         .route("/api/cluster/leave", post(handle_leave))
         .route("/api/cluster/rebalance", post(handle_rebalance))
@@ -41,17 +48,8 @@ fn build_members_response_from_wire(
     ctrl: &ClusterController,
     wire: ClusterMembershipWire,
 ) -> ClusterMembersResponse {
-    let local_id = ctrl.node_id();
-    let kp = if wire.voters.is_empty() {
-        ctrl.key_partition()
-    } else {
-        let mut voter_ids: Vec<u64> = wire.voters.iter().map(|(id, _)| *id).collect();
-        voter_ids.sort_unstable();
-        voter_ids.dedup();
-        let width = voter_ids.len().max(1) as u32;
-        let ord = voter_ids.iter().position(|&id| id == local_id).unwrap_or(0) as u32;
-        KeyPartition::new(ord, width)
-    };
+    let kp = voter_partition(&wire.voters, ctrl.node_id());
+    let partition_count = wire.voters.len() as u32;
     let voters = wire
         .voters
         .into_iter()
@@ -75,8 +73,9 @@ fn build_members_response_from_wire(
         listen_addr: ctrl.listen_addr().to_string(),
         leader_id: wire.leader_id,
         term: wire.term,
-        partition_ordinal: kp.instance_ordinal,
-        partition_count: kp.num_instances,
+        partition_ordinal: kp.map(|kp| kp.instance_ordinal),
+        partition_count: kp.map_or(partition_count, |kp| kp.num_instances),
+        instance_id: Some(ctrl.instance_id().to_string()),
         voters,
         learners,
     }
@@ -108,16 +107,16 @@ async fn handle_join(
     State(state): State<ServiceState>,
     Json(req): Json<ClusterJoinRequest>,
 ) -> impl IntoResponse {
+    if let Err(reason) = validate_peer_addr(&req.addr) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("cluster join needs a routable 'addr': {reason}"),
+        );
+    }
     let ctrl = match require_controller(&state) {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    if req.addr.trim().is_empty() {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "cluster join requires a non-empty 'addr'".to_string(),
-        );
-    }
     match ctrl.join(req.node_id, req.addr.clone(), req.voter).await {
         Ok(wire) => (
             StatusCode::OK,
@@ -131,7 +130,7 @@ async fn handle_join(
             }),
         )
             .into_response(),
-        Err(e) => refuse(StatusCode::BAD_GATEWAY, format!("cluster join failed: {e}")),
+        Err(e) => refuse(membership_status(&e), format!("cluster join failed: {e}")),
     }
 }
 
@@ -153,17 +152,21 @@ async fn handle_leave(
             }),
         )
             .into_response(),
-        Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.contains("not a member of the cluster") {
-                StatusCode::NOT_FOUND
-            } else if msg.contains("last remaining voter") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            refuse(status, format!("cluster leave failed: {msg}"))
-        }
+        Err(e) => refuse(membership_status(&e), format!("cluster leave failed: {e}")),
+    }
+}
+
+/// The status a refused membership change answers with.
+fn membership_status(e: &MembershipError) -> StatusCode {
+    match e {
+        MembershipError::NotMember(_) => StatusCode::NOT_FOUND,
+        MembershipError::LastVoter => StatusCode::BAD_REQUEST,
+        MembershipError::Conflict(_) => StatusCode::CONFLICT,
+        MembershipError::NoLeader => StatusCode::SERVICE_UNAVAILABLE,
+        MembershipError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        MembershipError::NotLeader { .. }
+        | MembershipError::Raft(_)
+        | MembershipError::Transport(_) => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -171,11 +174,24 @@ async fn handle_rebalance(
     State(state): State<ServiceState>,
     req: Option<Json<ClusterRebalanceRequest>>,
 ) -> impl IntoResponse {
+    let removed = req.map(|Json(r)| r.removed_instances).unwrap_or_default();
+    let mut removed_ids = Vec::with_capacity(removed.len());
+    for raw in &removed {
+        match uuid::Uuid::parse_str(raw) {
+            Ok(id) => removed_ids.push(id),
+            Err(_) => {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid instance id '{raw}'"),
+                );
+            }
+        }
+    }
     let ctrl = match require_controller(&state) {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let removed = req.map(|Json(r)| r.removed_instances).unwrap_or_default();
+    let removed = removed_ids;
     match ctrl.rebalance(removed).await {
         Ok((released_claims, rebalanced_accumulators)) => (
             StatusCode::OK,
@@ -192,5 +208,163 @@ async fn handle_rebalance(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cluster rebalance failed: {e}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::{Duration, Instant};
+
+    use super::super::{ServiceModeLabel, build_router};
+    use super::*;
+
+    fn state(mode: ServiceModeLabel, control: bool) -> ServiceState {
+        ServiceState {
+            node_id: 1,
+            node_name: None,
+            mode,
+            started_at: Instant::now(),
+            prometheus_registry: Arc::new(prometheus::Registry::new()),
+            liveness: Arc::new(AtomicU64::new(0)),
+            ready: Arc::new(AtomicBool::new(true)),
+            standalone_stats: None,
+            inspector: None,
+            lifecycle: None,
+            dlq: None,
+            lineage: None,
+            cluster: Arc::default(),
+            cluster_control: control,
+        }
+    }
+
+    /// Bind the router on an ephemeral port and answer its base URL.
+    async fn serve(state: ServiceState) -> String {
+        crate::service::install_ring_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        format!("http://{addr}")
+    }
+
+    async fn get(base: &str, path: &str) -> (u16, String) {
+        let response = reqwest::get(format!("{base}{path}"))
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.expect("body"))
+    }
+
+    async fn post(base: &str, path: &str, body: serde_json::Value) -> (u16, String) {
+        let response = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.expect("body"))
+    }
+
+    #[tokio::test]
+    async fn members_is_503_before_the_controller_is_set() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = get(&base, "/api/cluster/members").await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("not initialised"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn post_routes_are_absent_when_control_is_off() {
+        let base = serve(state(ServiceModeLabel::Cluster, false)).await;
+        for path in [
+            "/api/cluster/join",
+            "/api/cluster/leave",
+            "/api/cluster/rebalance",
+        ] {
+            let (status, _) = post(&base, path, serde_json::json!({})).await;
+            assert!(status == 404 || status == 405, "{path} answered {status}");
+        }
+        let (status, _) = get(&base, "/api/cluster/members").await;
+        assert_eq!(status, 503, "the read route stays mounted");
+    }
+
+    #[tokio::test]
+    async fn cluster_routes_are_absent_in_standalone() {
+        let base = serve(state(ServiceModeLabel::Standalone, true)).await;
+        let (status, _) = get(&base, "/api/cluster/members").await;
+        assert_eq!(status, 404);
+        let (status, _) = post(
+            &base,
+            "/api/cluster/join",
+            serde_json::json!({"node_id": 2, "addr": "127.0.0.1:9001"}),
+        )
+        .await;
+        assert!(status == 404 || status == 405, "join answered {status}");
+    }
+
+    #[tokio::test]
+    async fn join_rejects_blank_and_unspecified_addr() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        for addr in [
+            "",
+            "   ",
+            "0.0.0.0:9001",
+            "[::]:9001",
+            "10.0.0.2",
+            "10.0.0.2:0",
+        ] {
+            let (status, body) = post(
+                &base,
+                "/api/cluster/join",
+                serde_json::json!({"node_id": 2, "addr": addr}),
+            )
+            .await;
+            assert_eq!(status, 400, "{addr:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rebalance_rejects_non_uuid_instance() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post(
+            &base,
+            "/api/cluster/rebalance",
+            serde_json::json!({"removed_instances": ["node-3"]}),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("invalid instance id 'node-3'"), "{body}");
+    }
+
+    #[test]
+    fn join_request_voter_defaults_to_true() {
+        let req: ClusterJoinRequest =
+            serde_json::from_str(r#"{"node_id": 4, "addr": "10.0.0.4:9000"}"#).unwrap();
+        assert!(req.voter);
+    }
+
+    #[tokio::test]
+    async fn root_lists_cluster_routes_only_in_cluster_mode() {
+        let (_, standalone) =
+            get(&serve(state(ServiceModeLabel::Standalone, true)).await, "/").await;
+        assert!(!standalone.contains("/api/cluster"), "{standalone}");
+
+        let (_, read_only) = get(&serve(state(ServiceModeLabel::Cluster, false)).await, "/").await;
+        assert!(
+            read_only.contains("GET  /api/cluster/members"),
+            "{read_only}"
+        );
+        assert!(!read_only.contains("POST /api/cluster"), "{read_only}");
+
+        let (_, control) = get(&serve(state(ServiceModeLabel::Cluster, true)).await, "/").await;
+        assert!(control.contains("POST /api/cluster/join"), "{control}");
+        assert!(control.contains("POST /api/cluster/rebalance"), "{control}");
     }
 }

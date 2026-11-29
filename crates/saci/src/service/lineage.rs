@@ -707,7 +707,8 @@ fn propagate_operator_lineage(
 ) {
     let cfg = op.config.as_object();
     match op.kind.as_str() {
-        "filter" | "deduplicate" | "sort" | "top_n" | "route" | "branch" | "quality" | "assert" => {
+        "filter" | "deduplicate" | "sort" | "top_n" | "route" | "branch" | "quality" | "assert"
+        | "exchange" | "repartition" | "shuffle" => {
             let Some(src) = op.component.as_deref() else {
                 return;
             };

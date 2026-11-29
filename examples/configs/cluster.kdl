@@ -54,13 +54,13 @@ cluster {
 // SACI_NODE_ID is 1, 2, or 3, set per instance via env var.
 node id="${SACI_NODE_ID}" name="saci-node-${SACI_NODE_ID}" data_dir="${SACI_DATA_DIR:-/tmp/saci-cluster}"
 
-// Cluster mode runs both single-node Raft `DistributedRunner` pipelines and full
-// multi-node `source -> operator/processor -> sink` workflow DAGs (including
-// `link ... partition_by="..."` peer-to-peer Arrow IPC shuffle edges,
-// `operator kind="exchange"`, and service-level `flow_control`, `heal`, `window`,
-// and `dlq` blocks). This minimal fixture declares one processor node so
-// `validate` can parse-check it without external broker fixtures. Build the
-// module with `cargo build --release --target wasm32-wasip3`.
+// Cluster mode runs one registered-batch processor pipeline (a workflow of
+// exactly one wasm or plugin node) beside any number of multi-node
+// `source -> operator/processor -> sink` workflow DAGs, whose
+// `link ... partition_by="..."` edges shuffle rows peer to peer. This minimal
+// fixture declares the registered-batch processor pipeline, so `validate` can
+// parse-check it without external broker fixtures. Build the module with
+// `cargo build --release --target wasm32-wasip3`.
 workflow "events" {
     wasm "process_events" path="pipelines/events.wasm"
 }

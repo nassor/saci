@@ -278,6 +278,8 @@ pub async fn serve(
         lineage: Some(lineage.clone()),
         #[cfg(feature = "service-cluster")]
         cluster: cluster_controller_slot.clone(),
+        #[cfg(feature = "service-cluster")]
+        cluster_control: config.http.control,
     };
 
     let watchdog_handle = spawn_watchdog(state.clone(), coord.child());

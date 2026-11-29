@@ -110,6 +110,8 @@ workflow "wf1" {
             lineage: Some(dispatcher),
             #[cfg(feature = "service-cluster")]
             cluster: Arc::default(),
+            #[cfg(feature = "service-cluster")]
+            cluster_control: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

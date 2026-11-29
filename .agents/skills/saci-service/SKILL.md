@@ -119,7 +119,10 @@ and `service-cluster` stay opt-in because a cluster node is a deliberate deploym
   `ArrowRedbLogStore` (the raft log in its own redb file), `ArrowRedbStateMachine` (the
   application tables in `cluster-app.redb`), the driver, and the request/response TCP peer
   transport. `RedbSharedStore::multi_node` proposes every mutation through it (implies
-  `distributed`).
+  `distributed` and `windows`: `windows` adds no dependency, and every replica of the state
+  machine must decode `WindowAccumulator` shards whatever else the build carries).
+  `cargo clippy -q -p saci --no-default-features --features service-cluster --all-targets -- -D warnings`
+  (CI step `Clippy, service-cluster alone`) holds the narrowest cluster build.
 - `service`: KDL configuration through `config`, the factory `Registry`, the axum HTTP control
   plane, the standalone runner, the CLI and the `saci-service` binary (implies `connector-api`,
   `distributed`, `parquet-checkpoint`, `tracing`, `metrics`, `inspector`, `trace-context`). Also
@@ -166,12 +169,27 @@ itself and applied into each node's own redb file.
   runtime's opaque state blob, calls `runtime.run_batch(&mut partition_data, prior)` and takes `.state` of the `RuntimeOutput`, then
   checkpoints and acks. The template's own data, sources, and sinks are never used.
 - `CheckpointStrategy`: `EveryStage`, `EveryNStages`, `None`
+- `PartitionSource::load_claimed_batch(&claim) -> SaciResult<Option<RecordBatch>>`: the claimed
+  row range of the master batch. `Ok(None)` means the store keeps no payload, and the runner
+  runs the world-factory dataset; `Err` (missing record, undecodable bytes, a row range past the
+  batch) makes the runner log `claimed batch hydration failed; releasing claim for retry` and
+  release the claim, whose `release_attempts` poison path bounds the retries. It never acks
+  unprocessed rows.
+- `RunnerConfig::dynamic_partition: Option<Arc<dyn Fn() -> Option<KeyPartition>>>`: read per
+  claim. `None` from the closure (a learner or removed node) releases the claim; `Some` selects
+  the accumulator shard ordinal and inserts no `KeyPartition` resource, because a claimed range
+  is exclusive. `partition_mask` still inserts the resource.
 - `MAX_LOG_ENTRY_BYTES` (1 MiB, `partition.rs`): caps the Arrow IPC payload of a registered master
   batch, and is the `CheckpointStore::max_checkpoint_bytes` trait default, which
   `RedbSharedStore` does not raise because a checkpoint travels inside a raft log entry
 - `accumulator_store` and `processor_state_store`: free functions that park the window accumulator and
   the runtime state blob under reserved `stage_idx` sentinels (`ACCUMULATOR_STAGE_SENTINEL`,
-  `PROCESSOR_STATE_STAGE_SENTINEL`)
+  `PROCESSOR_STATE_STAGE_SENTINEL`). `save_accumulator_state(store, claim_id, data, supersedes,
+  consumed_shard)` goes through `CheckpointStore::save_accumulator_checkpoint`, whose trait
+  default is a plain `save_checkpoint`; `RedbSharedStore` proposes one
+  `ConsensusCommand::SaveAccumulator` instead. `load_accumulator_shard(store, ordinal)` returns a
+  re-sharded batch and its `created_at`, which the runner hands back as
+  `ConsumedShard { ordinal, created_at }`
 - `ParquetCheckpointStore`: archival checkpoint store (needs `parquet-checkpoint`)
 
 **`distributed-raft` feature** (`src/distributed/consensus/`), the openraft node and everything it
@@ -182,7 +200,21 @@ replicates:
 - `state_machine/`: the redb application tables (`arrow_master_batches`, `arrow_claims`,
   `arrow_claims_by_batch`, `arrow_checkpoints`, `arrow_instances`, `arrow_pending_batches`,
   `arrow_sm_meta`) plus the apply handlers, queries and snapshot IO. Records are JSON-encoded;
-  only openraft-native persistence uses postcard
+  only openraft-native persistence uses postcard, and `ConsensusCommand` is postcard-encoded by
+  variant index, so a new variant is appended last. No apply handler is `cfg`-gated: every
+  build writes the same bytes.
+  `SaveAccumulator { claim_id, ipc_bytes, schema_id, supersedes, consumed_shard, now_at_propose }`
+  writes the accumulator checkpoint in one transaction, removes the `supersedes` checkpoint when
+  it belongs to the same instance, and removes the consumed shard only when its `created_at`
+  still matches. It refuses a missing or non-`Claimed` claim, and a claim with
+  `ClaimRecord::accumulator_fenced` (`accumulator checkpoint refused: claim {id} predates a
+  partition rebalance`).
+  `RebalancePartitions { new_num_instances, removed_instance_ids: Vec<Uuid> }` releases the
+  removed instances' claims, merges the latest accumulator per instance in `BTreeMap` order (so
+  the non-associative f64 merge is byte-identical on every replica), re-shards it across the new
+  width, fences every other in-flight claim, and refuses the whole command when a shard would
+  reach `MAX_LOG_ENTRY_BYTES` (`rebalance refused: accumulator shard {ord} would be {n} bytes,
+  at or over the {MAX} byte checkpoint cap`)
 - `storage/`: `ArrowRedbLogStore` (`RaftLogReader` + `RaftLogStorage`, calling
   `IOFlushed::io_completed` only after the redb commit) and `ArrowRedbStateMachine`
   (`RaftStateMachine`, `SnapshotData = Cursor<Vec<u8>>`), plus `validate_store_consistency`
@@ -195,13 +227,45 @@ replicates:
   openraft's documented `replication_lag_threshold > LogsSinceLast` relation for any configured
   interval instead of leaving the library default of 5000 below it, with a cluster node filling it
   in through `driver_config` (`src/service/cluster.rs`) from the `cluster` block. The handle exposes
-  `propose`, `app_db`, `metrics`, `initialize`, `spawn_tcp_server` and `shutdown`
+  `propose`, `app_db`, `metrics`, `initialize`, `spawn_tcp_server`,
+  `spawn_tcp_server_with_listener`, `shutdown`, `exchange_router`, `shared_peers`, `evicted`,
+  `membership`, `sync_exchange_members`, `apply_membership_wire`, `key_partition` (through
+  `voter_partition`: sorted voter ids, `None` for a learner or absent node), `join_member` and
+  `remove_member`. Membership calls return `MembershipError` (`NotLeader`, `NoLeader`,
+  `NotMember`, `LastVoter`, `Conflict`, `Timeout`, `Raft`, `Transport`); `add_learner` plus
+  `change_membership` run under `MEMBERSHIP_CHANGE_TIMEOUT` (25 s), and a join of a known id at
+  another address is `Conflict`. After a leave the leader sends the removed node one best-effort
+  `MembershipNotice`, which sets its `evicted` flag
 - `transport.rs` and `transport/`: length-prefixed request/response TCP with a `serde_json` body,
   `MAX_FRAME_BYTES` 16 MiB. `TcpNetworkFactory`/`TcpNetwork` implement `RaftNetworkV2` over a
   peer pool with a circuit breaker; `RaftTcpServer` answers `AppendEntries`, `Vote`, snapshot
-  chunks and `ProposalForward`. The wire carries openraft's `AppendEntriesResponse`, which names no
+  chunks, `ProposalForward`, `ExchangeBatch` (`ExchangeAck`), `ClusterJoin`, `ClusterLeave` and
+  `MembershipNotice` (`Ack`). `ClusterJoin`/`ClusterLeave` carry `forwarded`: a follower that
+  is not the leader forwards once to the leader with `forwarded = true`, and a forwarded request
+  that lands on a non-leader answers `not_leader`, so a request hops at most once. Errors cross
+  the wire as `MembershipErrorWire { kind, message }`. Exchange frames use a separate connection
+  pool and one attempt under `EXCHANGE_READ_TIMEOUT` (10 s). The wire carries openraft's `AppendEntriesResponse`, which names no
   log ids, so the server converts its `AppendResult` into one and `TcpNetwork::append_entries`
   rebuilds the `AppendResult` from the request's `prev_log_id` and `last_log_id()`
+- `exchange` (`src/distributed/exchange.rs`): `ExchangeRouter`, the peer-to-peer Arrow IPC
+  shuffle that bypasses Raft. `enqueue_partitioned` partitions a batch over the ring, pushes the
+  local slice to the local inbox and queues remote slices, chunked by `split_batch_for_frame` to
+  `DEFAULT_EXCHANGE_CHUNK_BYTES` (4 MiB), in a per-workflow, per-target outbox; Broadcast
+  encodes once and shares the bytes. `shuffle_batch` is the synchronous enqueue-then-drain-local
+  form `ExchangeSystem` calls. `flush_outbox(wf)` re-routes entries queued under an older ring
+  hash, then sends each target's queue strictly in order, with exponential backoff from 50 ms to
+  a 5 s cap per failing target; it never holds the outbox lock across an await.
+  `outbox_bytes`/`outbox_entries`/`outbox_rows` report what is queued. Each envelope carries
+  `sender_epoch` (random per router) and `ring_hash` (FNV-1a over sorted member ids);
+  `sequence` is per-sender and strictly increasing per workflow, and the receiver drops any
+  value it has already accepted for `(source_node_id, sender_epoch, workflow_id)`, counted as
+  `duplicates_dropped`. `ingest_envelope` refuses, in order, an unregistered or closed workflow,
+  a non-member sender, a ring mismatch, an undeclared `link:` stage and a new inbox past
+  `MAX_INBOXES` (4096), then decodes every batch and pushes all or none. Inboxes are bounded at
+  `DEFAULT_INBOX_BYTES` (256 MiB) and always admit one batch into an empty queue.
+  `register_workflow`, `register_link_stage` and `close_workflow` gate ingest;
+  `subscribe_activity` is a `watch` that cannot lose a wakeup. Link stage ids are
+  `link:{from_id}:{to_id}`, so they agree across nodes
 - `RedbSharedStore` (`consensus/store.rs`): `SingleNode` applies commands to the local redb file,
   `MultiNode` proposes through the driver and reads from the state machine's own database. Claim
   leases default to `DEFAULT_LEASE_TTL_MILLIS` (90 s), which only a library caller sees: a cluster
@@ -272,9 +336,11 @@ Key types:
   a `store` block, because a cluster node's state is the raft-replicated `cluster-app.redb` under
   `node.data_dir`
 - `ClusterConfig` (`mode.rs`): `peer` entries, `bootstrap`, `lease_ttl_ms`, `election_timeout_ms`,
-  `heartbeat_interval_ms`, `snapshot_log_interval`, optional `listen_addr` (allows dynamic
-  joiners omitted from the initial `peer` table), and `auto_rebalance` (defaults to `true`,
-  triggering automatic accumulator re-sharding when voter membership changes).
+  `heartbeat_interval_ms`, `snapshot_log_interval`, optional `listen_addr` (the routable
+  `ip:port` the node binds and advertises, checked by `validate_peer_addr` in `mode.rs`, as is
+  every `peer.addr`; it lets a dynamic joiner sit outside the initial `peer` table), and
+  `auto_rebalance` (defaults to `true`: the leader proposes `RebalancePartitions` when the voter
+  set changes; the exchange ring resyncs on every node regardless).
 - `WorkflowSpec`: one or more declared workflows (both standalone and cluster mode allow multiple
   workflows). Declares `codec`, `source` (with optional `on_corrupt` and `schema_evolution`), `wasm`,
   `plugin`, `operator` (`OperatorSpec`), and `sink` nodes (each with a mandatory id and an optional
@@ -447,22 +513,48 @@ Key types:
   what sizes a chunk. `WorkflowStats` and `NodeStats { id: Arc<str>, kind: &'static str, .. }` are
   the result and the per-node counters; the vector of node stats is cloned into a live handle
   only when the throttled publish fires, and into the result at each exit.
-  `run_cluster` / `run_cluster_workflows` validate `node.data_dir`, whose four files are `bootstrap.lock`,
-  `raft-log.redb`, `cluster-app.redb` and `node-id`, start `ArrowRaftDriver`, bind the
-  peer listener (which also ingests `RpcEnvelope::ExchangeBatch`, `ClusterJoin`, and
-  `ClusterLeave`), auto-join seed peers when `listen_addr` is not in initial `peers`, expose
-  `ClusterController` (`members`, `join`, `leave`, `rebalance`, `exchange_router`), spawn the
-  optional `auto_rebalance` membership watcher, and execute either legacy single-processor
-  `DistributedRunner` (with `dynamic_partition` + `load_claimed_batch` hydration) or multi-node
-  DAG workflows (using `ExchangeRouter` peer-to-peer Arrow IPC shuffle on `partition_by` links
-  and `DistributedExchangeResource` in `ExchangeSystem`, bypassing Raft's 1 MiB cap). Cluster
-  HTTP control routes (`src/service/http/cluster.rs`: `GET /api/cluster/members`, `POST
-  /api/cluster/{join,leave,rebalance}`) merge when `service-cluster` is enabled and `mode ==
-  Cluster`, keeping `/status` JSON free of any `cluster` object.erator
-  registered anything. `bootstrap.lock` and `node-id` are written on **every** node once it
-  first reports a leader, which is what makes a follower's own restart pass
-  `validate_data_dir`. Shutdown aborts the listener, signals the driver and awaits its task,
-  because that task is what closes both redb files.
+  `run_cluster` / `run_cluster_workflows` validate `node.data_dir` (`validate_data_dir`: a
+  `raft-log.redb` without `bootstrap.lock`, a `node-id` naming another node, or a `removed.lock`
+  refuses the start), start `ArrowRaftDriver`, and bind the peer listener eagerly, so a taken
+  address fails at startup. A node whose `listen_addr` is not in `peers` joins through each seed
+  in turn, raced against cancel, for up to 30 s; on timeout or cancel `abort_unjoined_start`
+  stops the driver and deletes `raft-log.redb` and `cluster-app.redb` when no `bootstrap.lock`
+  exists, so the next start passes `validate_data_dir`. `bootstrap.lock` and `node-id` are
+  written on **every** node once it first reports a leader, which is what makes a follower's own
+  restart pass `validate_data_dir`. `ClusterController` exposes `members`, `join`, `leave`,
+  `rebalance(Vec<Uuid>)`, `exchange_router` and `instance_id` (one `Uuid::now_v7` per process,
+  the registered-batch runner's `RunnerConfig::instance_id`, reported by
+  `GET /api/cluster/members`). `service/cluster/membership.rs` holds `NodeRole { Pending,
+  Learner, Voter, Removed }`, `node_role` (voter, else learner, else `Removed` once the node was
+  a member or its `evicted` flag is set, else `Pending`), `rebalance_due`, and
+  `spawn_membership_watcher`, spawned unconditionally: every 500 ms it resyncs the exchange ring
+  when voters or addresses change, publishes the role on a `watch`, and, under
+  `auto_rebalance` on the leader, proposes a rebalance, recording the voter set only on success
+  so a failure is retried. The config's workflows split into at most one registered-batch
+  workflow (exactly one `wasm` or `plugin` node and nothing else), run by `run_registered_batch`
+  as a `DistributedRunner` loop only while the role is `Voter` (at-least-once, so the processor
+  must be idempotent), and DAG workflows, each a `ClusterDagWorkflow::run` in
+  `service/cluster/dag.rs`; all run under one `join_all` and sum through `ClusterStats::merge`
+  (`iteration_errors` counts errors the DAG runner continued past). A DAG workflow reads its own
+  sources on every voter, polling each in an owned future raced only against the stop token, so
+  a blocked source stalls nothing; it arms a source only when its outbox is empty and the role is
+  `Voter`, paces sources with `FlowController` exactly like `continuous`, skips link drains and
+  processors while the outbox is over `OUTBOX_HIGH_WATER` (64 MiB), counts and continues past
+  source, processor and append errors, delivers processor-to-processor edges with the same
+  component selection as `forward_into_evolved`/`forward_with_branch_override`, and inserts only
+  `DistributedExchangeResource` (never `KeyPartition`). On stop it closes the workflow on the
+  router, drains for up to `DRAIN_BUDGET` (10 s), finishes sinks, and finishes sources only when
+  the outbox emptied and no carry remains (else it logs `exchange outbox not empty at shutdown;
+  sources not finished`, so the input is read again on the next start). On `NodeRole::Removed`
+  the node logs `node {id} was removed from cluster membership; draining and stopping`, writes
+  `removed.lock`, drains, and `serve` exits clean. Cluster HTTP routes
+  (`src/service/http/cluster.rs`): `GET /api/cluster/members` is always mounted in cluster
+  mode (503 before the controller is set); `POST /api/cluster/{join,leave,rebalance}` only when
+  `ServiceState::cluster_control` (from `http.control`); `MembershipError` maps to 404
+  `NotMember`, 400 `LastVoter`, 409 `Conflict`, 503 `NoLeader`, 504 `Timeout`, 502 otherwise;
+  a bad join `addr` or a non-UUID instance id is 400. `/status` JSON carries no `cluster`
+  object. Shutdown aborts the listener, signals the driver and awaits its task, because that
+  task is what closes both redb files.
 - `serve`, `ServeOptions` and `ServeExit` (`src/service/serve.rs`, re-exported from
   `saci::service`): `serve(config, builder, options) -> SaciResult<ServeExit>` is the whole startup
   the `serve` subcommand runs after it has loaded and checked the config: logging and the meter
@@ -552,7 +644,9 @@ Key types:
   weight, or `SinkBacklog` with the newest backlog. That is what the runners turn into a
   `saci::inspector_wire::FlowDecision`; `flow.rs` itself stays pure arithmetic and formats no
   string.
-  `ServiceConfig::validate` allows `flow_control` in both standalone and cluster DAG modes; `RunMode::Once`
+  `FlowPlan::from_config` builds a plan in both modes, and the cluster DAG runner paces each
+  source with one `FlowController` and the batch defaults, as `continuous` does; a cluster config
+  whose only workflow is the registered-batch one refuses a non-default `flow_control`. `RunMode::Once`
   engages no controller, because a single pass must drain every source by definition.
   `flow_control { enabled #false }` restores drain-to-EOF iterations; `flow_control { rows N }`
   pins a fixed size and disables the search entirely. `Source::request_batch_rows` is the
@@ -1094,7 +1188,11 @@ both sides on the next `cargo xtask ui`.
 Profiles, the Docker soft-skip convention and the `heavy-docker` group are in `AGENTS.md`'s Testing
 section. Every integration suite lives under `crates/saci/tests/` (nextest binary ids are
 `saci::<file stem>`; connector suites are `<connector>_<name>.rs` with their helpers in
-`tests/common/<connector>.rs`). Service suites: the in-memory store fixture
+`tests/common/<connector>.rs`). `distributed_cluster_dag` (needs `service-cluster` and
+`connector-channel`) runs real multi-node clusters over loopback TCP: Raft listeners, exchange
+shuffles, membership HTTP routes and the CLI. `.config/nextest.toml` puts that binary in the
+`cluster-loopback` test group with `max-threads = 1` in both the `default` and `ci` profiles,
+so its clusters never compete for ports or election timing. Service suites: the in-memory store fixture
 `tests/common/memory_store.rs` backs `distributed_scheduler`, `runner_chaos`, `checkpoint_chaos`,
 `wasm_chaos` and `distributed_processor_state`; `redb_store` drives a local redb file;
 `transport_chaos`, `raft_consensus_chaos`, `distributed_harness_smoke` and

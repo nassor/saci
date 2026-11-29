@@ -32,8 +32,12 @@ pub struct DistributedExchangeResource {
 ///   `ExchangeRouter` without going through Raft consensus.
 /// - When a [`KeyPartition`] resource is present without a router, rows are
 ///   partitioned locally and filtered to `KeyPartition::instance_ordinal`.
-/// - In standalone local mode, rows are partitioned into `num_partitions`
-///   buckets and coalesced in partition order.
+///   Round-robin seeds from 0 there, so every instance buckets the same input
+///   the same way and together they keep each row exactly once.
+/// - In standalone local mode, `hash` and `round_robin` rows are partitioned
+///   into `num_partitions` buckets and coalesced in partition order, while
+///   `broadcast` and `gather` pass the input through: one process holds every
+///   partition, so replicating or routing rows to it would only copy them.
 #[derive(Debug)]
 pub struct ExchangeSystem {
     source_component: &'static str,
@@ -106,6 +110,9 @@ impl ExchangeSystem {
 
     /// Set the logical stage identifier used to disambiguate exchange inboxes
     /// within a workflow.
+    ///
+    /// The id must be unique per workflow: two exchange systems sharing one
+    /// share an inbox, and each would drain the other's rows.
     #[must_use]
     pub fn with_stage_id(mut self, stage_id: impl Into<String>) -> Self {
         self.stage_id = stage_id.into();
@@ -131,30 +138,72 @@ impl ExchangeSystem {
             return data.put_batch_named(self.target_component, RecordBatch::new_empty(schema));
         }
 
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         let kp = data.get_resource::<KeyPartition>().copied();
         let out = if let Some(kp) = kp {
-            let buckets = partition_batch(&input, &self.mode, kp.num_instances.max(1), seq)?;
+            let seed = if matches!(self.mode, PartitionMode::RoundRobin) {
+                0
+            } else {
+                self.sequence.fetch_add(1, Ordering::Relaxed)
+            };
+            let buckets = partition_batch(&input, &self.mode, kp.num_instances.max(1), seed)?;
             buckets
                 .into_iter()
                 .find(|(ord, _)| *ord == kp.instance_ordinal)
                 .map(|(_, b)| b)
                 .unwrap_or_else(|| RecordBatch::new_empty(schema))
+        } else if matches!(
+            self.mode,
+            PartitionMode::Broadcast | PartitionMode::Gather { .. }
+        ) {
+            input
         } else {
+            let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
             let width = self.num_partitions.unwrap_or(1).max(1);
             let buckets = partition_batch(&input, &self.mode, width, seq)?;
             let batches: Vec<RecordBatch> = buckets.into_iter().map(|(_, b)| b).collect();
-            if batches.is_empty() {
-                RecordBatch::new_empty(schema)
-            } else if batches.len() == 1 {
-                batches.into_iter().next().expect("len == 1")
-            } else {
-                concat_batches(&schema, &batches)
-                    .map_err(|e| SaciError::generic(format!("ExchangeSystem concat failed: {e}")))?
-            }
+            concat_or_empty(&schema, batches)?
         };
 
         data.put_batch_named(self.target_component, out)
+    }
+
+    /// Ship this node's input through the cluster router and keep what the
+    /// router's local inbox holds for this stage: this node's own slice plus
+    /// anything peers delivered.
+    #[cfg(feature = "distributed")]
+    fn run_distributed(
+        &self,
+        ctx: &DistributedExchangeResource,
+        data: &mut Dataset,
+    ) -> SaciResult<()> {
+        let input = data.batch_named(self.source_component)?.clone();
+        let schema = input.schema();
+        let received = if input.num_rows() == 0 {
+            ctx.router
+                .inbox(&ctx.workflow_id, &self.stage_id, self.source_component)
+                .drain()
+        } else {
+            ctx.router.shuffle_batch(
+                &ctx.workflow_id,
+                &self.stage_id,
+                self.source_component,
+                &input,
+                &self.mode,
+            )?
+        };
+        data.put_batch_named(self.target_component, concat_or_empty(&schema, received)?)
+    }
+}
+
+fn concat_or_empty(
+    schema: &arrow_schema::SchemaRef,
+    mut batches: Vec<RecordBatch>,
+) -> SaciResult<RecordBatch> {
+    match batches.len() {
+        0 => Ok(RecordBatch::new_empty(schema.clone())),
+        1 => Ok(batches.pop().expect("len == 1")),
+        _ => concat_batches(schema, &batches)
+            .map_err(|e| SaciError::generic(format!("ExchangeSystem concat failed: {e}"))),
     }
 }
 
@@ -176,50 +225,15 @@ impl System for ExchangeSystem {
     async fn run(&self, data: &mut Dataset) -> Result<(), SaciError> {
         #[cfg(feature = "distributed")]
         if let Some(ctx) = data.get_resource::<DistributedExchangeResource>().cloned() {
-            let input = data.batch_named(self.source_component)?.clone();
-            let schema = input.schema();
-            if input.num_rows() == 0 {
-                let drained = ctx
-                    .router
-                    .inbox(&ctx.workflow_id, &self.stage_id, self.source_component)
-                    .drain();
-                let out = if drained.is_empty() {
-                    RecordBatch::new_empty(schema)
-                } else {
-                    concat_batches(&schema, &drained).map_err(|e| {
-                        SaciError::generic(format!("ExchangeSystem concat failed: {e}"))
-                    })?
-                };
-                return data.put_batch_named(self.target_component, out);
-            }
-            let received = ctx
-                .router
-                .shuffle_batch(
-                    &ctx.workflow_id,
-                    &self.stage_id,
-                    self.source_component,
-                    &input,
-                    &self.mode,
-                )
-                .await?;
-            let out = if received.is_empty() {
-                RecordBatch::new_empty(schema)
-            } else if received.len() == 1 {
-                received.into_iter().next().expect("len == 1")
-            } else {
-                concat_batches(&schema, &received)
-                    .map_err(|e| SaciError::generic(format!("ExchangeSystem concat failed: {e}")))?
-            };
-            return data.put_batch_named(self.target_component, out);
+            return self.run_distributed(&ctx, data);
         }
-
         self.run_local(data)
     }
 
     fn run_sync(&self, data: &mut Dataset) -> Option<Result<(), SaciError>> {
         #[cfg(feature = "distributed")]
-        if data.get_resource::<DistributedExchangeResource>().is_some() {
-            return None;
+        if let Some(ctx) = data.get_resource::<DistributedExchangeResource>().cloned() {
+            return Some(self.run_distributed(&ctx, data));
         }
         Some(self.run_local(data))
     }
@@ -345,8 +359,14 @@ mod tests {
             sample_batch(&[("alpha", 1), ("beta", 2), ("gamma", 3)]),
         )
         .unwrap();
+        r2.register_workflow("wf");
         sys.run(&mut ds1).await.unwrap();
         let out1 = ds1.batch_named("Item").unwrap().clone();
+        assert_eq!(
+            r1.flush_outbox("wf").await,
+            0,
+            "every remote slice delivered"
+        );
 
         let mut ds2 = Dataset::new();
         ds2.insert_resource(DistributedExchangeResource {
@@ -359,5 +379,59 @@ mod tests {
         let out2 = ds2.batch_named("Item").unwrap().clone();
 
         assert_eq!(out1.num_rows() + out2.num_rows(), 3);
+    }
+
+    /// One process holds every partition, so broadcasting to them must not
+    /// multiply the rows.
+    #[tokio::test]
+    async fn standalone_broadcast_with_partitions_is_identity() {
+        let sys = ExchangeSystem::in_place("Item", PartitionMode::Broadcast)
+            .unwrap()
+            .with_partitions(4);
+        let mut ds = Dataset::new();
+        ds.register_schema("Item", sample_schema()).unwrap();
+        ds.append_record_batch(
+            "Item",
+            sample_batch(&[("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5)]),
+        )
+        .unwrap();
+
+        sys.run(&mut ds).await.unwrap();
+
+        assert_eq!(ds.batch_named("Item").unwrap().num_rows(), 5);
+    }
+
+    /// Instances that each keep their ordinal of a round-robin split must
+    /// bucket the same input identically, or rows repeat and vanish.
+    #[tokio::test]
+    async fn round_robin_key_partition_is_disjoint_and_complete() {
+        let batch = sample_batch(&[("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)]);
+        let mut seen = Vec::new();
+        for ord in 0..3 {
+            // A separate operator instance per node, as each node builds its own.
+            let sys = ExchangeSystem::in_place("Item", PartitionMode::RoundRobin).unwrap();
+            // Advance this instance's counter so a per-instance seed would differ.
+            for _ in 0..ord {
+                let mut warm = Dataset::new();
+                warm.register_schema("Item", sample_schema()).unwrap();
+                warm.append_record_batch("Item", batch.clone()).unwrap();
+                sys.run(&mut warm).await.unwrap();
+            }
+            let mut ds = Dataset::new();
+            ds.insert_resource(KeyPartition::new(ord, 3));
+            ds.register_schema("Item", sample_schema()).unwrap();
+            ds.append_record_batch("Item", batch.clone()).unwrap();
+            sys.run(&mut ds).await.unwrap();
+            let out = ds.batch_named("Item").unwrap();
+            let v = out
+                .column_by_name("v")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            seen.extend(v.values().iter().copied());
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=6).collect::<Vec<i64>>());
     }
 }

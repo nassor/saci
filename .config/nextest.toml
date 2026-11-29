@@ -149,3 +149,19 @@ test-group = "heavy-docker"
 [[profile.ci.overrides]]
 filter = 'binary_id(=saci::transport_chaos) or (binary_id(=saci::raft_consensus_chaos) and not (test(/^unit::/) or test(/^idempotency::/))) or binary_id(=saci::distributed_harness_smoke) or binary_id(=saci::distributed_integration_chaos)'
 test-group = "heavy-docker"
+
+# distributed_cluster_dag starts real multi-node Raft clusters on loopback,
+# each node with its own Raft, exchange and HTTP listeners, and asserts on
+# election, membership and delivery deadlines. Two of them at once contend for
+# CPU enough to miss an election timeout, so the binary runs one test at a
+# time. It needs no Docker daemon.
+[test-groups.cluster-loopback]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary_id(=saci::distributed_cluster_dag)'
+test-group = "cluster-loopback"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=saci::distributed_cluster_dag)'
+test-group = "cluster-loopback"

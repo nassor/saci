@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 #[cfg(feature = "distributed-raft")]
 use std::sync::Arc;
 #[cfg(feature = "distributed-raft")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "distributed-raft")]
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "distributed-raft")]
@@ -50,6 +52,7 @@ pub struct RaftTcpServer {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     exchange_router: Option<Arc<ExchangeRouter>>,
     shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
+    evicted: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(feature = "distributed-raft")]
@@ -67,6 +70,7 @@ impl RaftTcpServer {
             shutdown_rx,
             exchange_router: None,
             shared_peers: None,
+            evicted: None,
         }
     }
 
@@ -86,6 +90,14 @@ impl RaftTcpServer {
         peers: Arc<std::sync::RwLock<HashMap<u64, String>>>,
     ) -> Self {
         self.shared_peers = Some(peers);
+        self
+    }
+
+    /// Attach the flag a `MembershipNotice` sets when the leader reports this
+    /// node removed from membership.
+    #[must_use]
+    pub fn with_evicted(mut self, evicted: Arc<AtomicBool>) -> Self {
+        self.evicted = Some(evicted);
         self
     }
 
@@ -121,12 +133,19 @@ impl RaftTcpServer {
 
     async fn run(mut self, listener: tokio::net::TcpListener) -> io::Result<()> {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_ACCEPTED_CONNECTIONS));
+        // Owned by this loop, so stopping the server (shutdown or an abort of
+        // its task) also drops every open connection. A connection that
+        // outlived its server would keep answering a peer's pooled stream with
+        // the stopped node's raft and exchange router, and a restart of the
+        // node on the same port would never be seen.
+        let mut connections = tokio::task::JoinSet::new();
 
         #[cfg(feature = "tracing")]
         tracing::info!(addr = %self.listen_addr, "RaftTcpServer listening");
 
         loop {
             tokio::select! {
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accept_result = listener.accept() => {
                     let (stream, _peer_addr) = match accept_result {
                         Ok(pair) => pair,
@@ -155,9 +174,10 @@ impl RaftTcpServer {
                     let raft = self.raft.clone();
                     let exchange_router = self.exchange_router.clone();
                     let shared_peers = self.shared_peers.clone();
-                    tokio::spawn(async move {
+                    let evicted = self.evicted.clone();
+                    connections.spawn(async move {
                         let _permit = permit;
-                        handle_connection(raft, exchange_router, shared_peers, stream).await;
+                        handle_connection(raft, exchange_router, shared_peers, evicted, stream).await;
                         #[cfg(feature = "tracing")]
                         tracing::debug!(peer = %_peer_addr, "RaftTcpServer: connection closed");
                     });
@@ -182,6 +202,7 @@ async fn handle_connection(
     raft: crate::distributed::consensus::driver::raft_impl::ArrowSaciRaft,
     exchange_router: Option<Arc<ExchangeRouter>>,
     shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
+    evicted: Option<Arc<AtomicBool>>,
     mut stream: TcpStream,
 ) {
     // Per-connection reassembly state for snapshot transfers.
@@ -219,6 +240,7 @@ async fn handle_connection(
             &raft,
             exchange_router.as_ref(),
             shared_peers.as_ref(),
+            evicted.as_deref(),
             envelope,
             &mut snapshot_transfers,
         )
@@ -245,6 +267,7 @@ async fn handle_envelope(
     raft: &crate::distributed::consensus::driver::raft_impl::ArrowSaciRaft,
     exchange_router: Option<&Arc<ExchangeRouter>>,
     shared_peers: Option<&Arc<std::sync::RwLock<HashMap<u64, String>>>>,
+    evicted: Option<&AtomicBool>,
     envelope: RpcEnvelope,
     snapshot_transfers: &mut HashMap<u64, InFlightSnapshot>,
 ) -> RpcResponse {
@@ -378,29 +401,33 @@ async fn handle_envelope(
             node_id,
             addr,
             voter,
+            forwarded,
         } => {
-            match crate::distributed::consensus::driver::raft_impl::apply_local_join(
+            use crate::distributed::consensus::driver::MembershipError;
+            let result = match crate::distributed::consensus::driver::raft_impl::apply_local_join(
                 raft,
                 shared_peers,
                 exchange_router,
                 node_id,
-                addr,
+                addr.clone(),
                 voter,
             )
             .await
             {
-                Ok(wire) => RpcResponse::ClusterMembershipResult {
-                    ok: Some(wire),
-                    err: None,
-                },
-                Err(err) => RpcResponse::ClusterMembershipResult {
-                    ok: None,
-                    err: Some(err),
-                },
-            }
+                // One hop to the leader at most: a forwarded request that
+                // lands on a non-leader reports it rather than bouncing.
+                Err(MembershipError::NotLeader {
+                    leader_addr: Some(leader),
+                }) if !forwarded => {
+                    super::request_cluster_join(&leader, node_id, addr, voter, true).await
+                }
+                other => other,
+            };
+            membership_response(result)
         }
-        RpcEnvelope::ClusterLeave { node_id } => {
-            match crate::distributed::consensus::driver::raft_impl::apply_local_leave(
+        RpcEnvelope::ClusterLeave { node_id, forwarded } => {
+            use crate::distributed::consensus::driver::MembershipError;
+            let result = match crate::distributed::consensus::driver::raft_impl::apply_local_leave(
                 raft,
                 shared_peers,
                 exchange_router,
@@ -408,16 +435,45 @@ async fn handle_envelope(
             )
             .await
             {
-                Ok(wire) => RpcResponse::ClusterMembershipResult {
-                    ok: Some(wire),
-                    err: None,
-                },
-                Err(err) => RpcResponse::ClusterMembershipResult {
-                    ok: None,
-                    err: Some(err),
-                },
-            }
+                Err(MembershipError::NotLeader {
+                    leader_addr: Some(leader),
+                }) if !forwarded => super::request_cluster_leave(&leader, node_id, true).await,
+                other => other,
+            };
+            membership_response(result)
         }
+        RpcEnvelope::MembershipNotice { wire } => {
+            use openraft::async_runtime::WatchReceiver;
+            let me = raft.metrics().borrow_watched().id;
+            let still_member = wire
+                .voters
+                .iter()
+                .chain(wire.learners.iter())
+                .any(|(id, _)| *id == me);
+            if !still_member && let Some(flag) = evicted {
+                flag.store(true, Ordering::SeqCst);
+            }
+            RpcResponse::Ack
+        }
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+fn membership_response(
+    result: Result<
+        super::ClusterMembershipWire,
+        crate::distributed::consensus::driver::MembershipError,
+    >,
+) -> RpcResponse {
+    match result {
+        Ok(wire) => RpcResponse::ClusterMembershipResult {
+            ok: Some(wire),
+            err: None,
+        },
+        Err(e) => RpcResponse::ClusterMembershipResult {
+            ok: None,
+            err: Some(e.to_wire()),
+        },
     }
 }
 
@@ -468,5 +524,65 @@ mod tests {
             new_size > SNAPSHOT_MAX_TRANSFER_BYTES,
             "size check should detect overflow"
         );
+    }
+
+    /// A node started without an exchange router refuses a batch with an
+    /// error the sender keeps the batch for, rather than acking it.
+    #[tokio::test]
+    async fn exchange_batch_without_router_reports_error() {
+        use crate::distributed::consensus::driver::{ArrowRaftDriver, ArrowRaftDriverConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let config = ArrowRaftDriverConfig {
+            node_id: 1,
+            listen_addr: addr,
+            peers: HashMap::new(),
+            heartbeat_interval_ms: 30,
+            election_timeout_min_ms: 100,
+            election_timeout_max_ms: 200,
+            snapshot_log_interval: 1_000,
+        };
+        let (handle, task) = ArrowRaftDriver::start(
+            config,
+            dir.path().join("log.redb"),
+            dir.path().join("app.redb"),
+        )
+        .await
+        .unwrap();
+
+        let env = crate::distributed::exchange::ExchangeEnvelope {
+            workflow_id: "wf".to_string(),
+            stage_id: "s".to_string(),
+            component: "C".to_string(),
+            source_node_id: 2,
+            sender_epoch: 1,
+            ring_hash: 0,
+            target_ordinal: 0,
+            sequence: 1,
+            ipc_bytes: vec![1, 2, 3],
+        };
+        let resp = handle_envelope(
+            handle.raft(),
+            None,
+            None,
+            None,
+            RpcEnvelope::ExchangeBatch(env),
+            &mut HashMap::new(),
+        )
+        .await;
+        match resp {
+            RpcResponse::ExchangeAck {
+                rows_ingested: 0,
+                err: Some(msg),
+            } => assert!(msg.contains("exchange router not configured"), "{msg}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        handle.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 }

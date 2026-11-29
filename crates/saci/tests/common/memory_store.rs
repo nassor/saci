@@ -2,9 +2,11 @@
 //!
 //! The runner suites need a store whose claim bookkeeping is real but whose
 //! backing is a `Mutex<HashMap>`, so they can assert runner semantics — claim,
-//! renew, ack, release, checkpoint resume — without a cluster. Semantics
-//! mirror `RedbSharedStore`: one claimable row range per registered batch,
-//! `Pending → Claimed → Completed`, and an expired lease is reclaimable.
+//! renew, ack, release, checkpoint resume — without a cluster. Claim semantics
+//! follow `RedbSharedStore`: one claimable row range per registered batch,
+//! `Pending → Claimed → Completed`, and an expired lease is reclaimable. The
+//! fixture omits the payload size cap, release counting and poisoning,
+//! partition rebalance and accumulator fencing.
 //!
 //! ```rust,ignore
 //! let store = MemoryStore::new();
@@ -90,8 +92,9 @@ impl MemoryStore {
 
     /// Register a master batch whose whole row range becomes claimable.
     ///
-    /// The payload is dropped: the runner builds each partition dataset from
-    /// its own world factory and never reads the master batch back.
+    /// A non-empty payload must be an Arrow IPC stream: `load_claimed_batch`
+    /// decodes it and hands the claimed rows to a runner whose world factory
+    /// built an empty dataset. An empty payload hydrates nothing.
     pub async fn register_master_batch(
         &self,
         batch_id: u64,
@@ -199,46 +202,39 @@ impl PartitionSource for MemoryStore {
 
     async fn load_claimed_batch(
         &self,
-        claim_id: Uuid,
-    ) -> SaciResult<Option<(u64, arrow_array::RecordBatch)>> {
-        let ipc = {
+        claim: &BatchClaim,
+    ) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        let bytes = {
             let inner = self.lock();
-            inner
+            let batch = inner
                 .batches
                 .iter()
-                .find(|b| b.claim_id == claim_id)
-                .map(|b| (b.batch_id, b.ipc_bytes.clone()))
-        };
-        let Some((batch_id, bytes)) = ipc else {
-            return Ok(None);
+                .find(|b| b.batch_id == claim.batch_id)
+                .ok_or_else(|| {
+                    SaciError::store(format!("master batch {} not found", claim.batch_id))
+                })?;
+            batch.ipc_bytes.clone()
         };
         if bytes.is_empty() {
             return Ok(None);
         }
-        let Ok(reader) =
+        let reader =
             arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&bytes), None)
-        else {
-            return Ok(None);
-        };
-        let mut parts = Vec::new();
-        for item in reader {
-            parts.push(
-                item.map_err(|e| {
-                    SaciError::generic(format!("memory_store IPC decode failed: {e}"))
-                })?,
-            );
+                .map_err(|e| SaciError::store(format!("memory_store IPC decode failed: {e}")))?;
+        let schema = reader.schema();
+        let parts = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SaciError::store(format!("memory_store IPC decode failed: {e}")))?;
+        let batch = arrow_select::concat::concat_batches(&schema, &parts)
+            .map_err(|e| SaciError::store(format!("memory_store IPC concat failed: {e}")))?;
+        let (start, end) = (claim.row_range.start as usize, claim.row_range.end as usize);
+        if end > batch.num_rows() {
+            return Err(SaciError::store(format!(
+                "claim row range {start}..{end} exceeds master batch rows {}",
+                batch.num_rows()
+            )));
         }
-        let Some(first) = parts.first() else {
-            return Ok(None);
-        };
-        let schema = first.schema();
-        let batch = if parts.len() == 1 {
-            parts.into_iter().next().expect("len == 1")
-        } else {
-            arrow_select::concat::concat_batches(&schema, &parts)
-                .map_err(|e| SaciError::generic(format!("memory_store IPC concat failed: {e}")))?
-        };
-        Ok(Some((batch_id, batch)))
+        Ok(Some(batch.slice(start, end.saturating_sub(start))))
     }
 }
 

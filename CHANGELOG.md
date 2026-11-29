@@ -31,6 +31,45 @@
 - `service`: declarative `operator "<id>" kind="<kind>"` workflow nodes (`OperatorSpec`) executing
   `sql`, `filter`, `project`, `group_by`, `sort`, `top_n`, `unnest`, `join`, `interval_join`,
   `lookup_join`, and `deduplicate` natively inside a `saci-service` workflow DAG.
+- `distributed::exchange`: `ExchangeRouter`, a peer-to-peer Arrow IPC shuffle between cluster
+  nodes that bypasses Raft, with a per-target outbox, receiver deduplication and byte-bounded
+  inboxes. `partition::PartitionMode` and `partition_batch` split a batch by hash, round-robin,
+  broadcast or gather.
+- `operators::ExchangeSystem` and the `operator kind="exchange"` node (aliases `repartition`,
+  `shuffle`).
+- `service`: cluster DAG workflows (sources, operators, processors and sinks run on every voter)
+  and `link ... partition_by` (`PartitionBySpec`), which shuffles an edge's rows to the owning peer.
+- `service`: `cluster { listen_addr auto_rebalance }`, dynamic membership through
+  `GET /api/cluster/members` and `POST /api/cluster/{join,leave,rebalance}`, and the
+  `saci-service cluster members|join|leave|rebalance` subcommands.
+- `PartitionSource::load_claimed_batch`, which hydrates a claimed row range, and
+  `CheckpointStore::save_accumulator_checkpoint`, which saves a window accumulator in one
+  fenced, atomic command on `RedbSharedStore`.
+- `service`: `ClusterController::instance_id`, reported as `instance=` by `cluster members`, and
+  `ClusterStats::iteration_errors`.
+
+### Changed
+
+- `mode "cluster"` accepts DAG workflows, several workflows beside at most one registered-batch
+  workflow, and `flow_control`, which paces cluster DAG sources.
+- `distributed-raft` implies `windows`.
+- In cluster mode every HTTP request has a 35-second timeout.
+
+### Fixed
+
+- `distributed-raft`: stopping a `RaftTcpServer` also closes the connections it accepted, so a
+  node restarted on the same port inside one process is reached instead of its stopped
+  predecessor.
+
+### Breaking
+
+- New public fields: `ServiceState::cluster_control` (with `service-cluster`), `ClusterConfig::{listen_addr, auto_rebalance}`,
+  `LinkSpec::partition_by`, `BuiltEdge::partition_by`, `RunnerConfig::dynamic_partition`. Struct
+  literals naming these types need the new fields.
+- `POST /api/cluster/{join,leave,rebalance}` answer only with `http { control #true }`.
+- `saci-service cluster rebalance --removed-instance` takes a UUID and refuses anything else.
+- The Raft log gains `RebalancePartitions` and `SaveAccumulator` entries that older nodes cannot
+  decode: upgrade every node before changing membership, or set `auto_rebalance #false`.
 
 ## 0.3.1 - 2026-11-21
 

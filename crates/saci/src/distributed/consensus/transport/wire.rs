@@ -47,14 +47,38 @@ pub(crate) enum RpcEnvelope {
     ProposalForward { command: ConsensusCommand },
     /// Direct peer-to-peer Arrow IPC exchange batch (bypasses Raft log).
     ExchangeBatch(ExchangeEnvelope),
-    /// Dynamic cluster join request sent to a node (forwarded to leader if needed).
+    /// Membership join request. A node that is not the leader forwards it
+    /// once to the leader with `forwarded` set; a forwarded request is never
+    /// forwarded again, so a leadership change cannot bounce it.
     ClusterJoin {
         node_id: u64,
         addr: String,
         voter: bool,
+        #[serde(default)]
+        forwarded: bool,
     },
-    /// Dynamic cluster leave request sent to a node (forwarded to leader if needed).
-    ClusterLeave { node_id: u64 },
+    /// Membership leave request, forwarded the same way as `ClusterJoin`.
+    ClusterLeave {
+        node_id: u64,
+        #[serde(default)]
+        forwarded: bool,
+    },
+    /// The leader's membership after it removed the receiving node, sent
+    /// because a removed node is not guaranteed to receive the log entry that
+    /// removes it.
+    MembershipNotice { wire: ClusterMembershipWire },
+}
+
+/// Why a membership request failed, as carried in
+/// [`RpcResponse::ClusterMembershipResult`].
+#[cfg(feature = "distributed-raft")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MembershipErrorWire {
+    /// One of `not_leader`, `no_leader`, `not_member`, `last_voter`,
+    /// `conflict`, `timeout`, `raft`, `transport`.
+    pub kind: String,
+    /// Human-readable detail.
+    pub message: String,
 }
 
 /// Wire snapshot of live Raft cluster membership returned by join/leave RPCs.
@@ -131,8 +155,10 @@ pub(crate) enum RpcResponse {
     /// Result of [`RpcEnvelope::ClusterJoin`] / [`RpcEnvelope::ClusterLeave`].
     ClusterMembershipResult {
         ok: Option<ClusterMembershipWire>,
-        err: Option<String>,
+        err: Option<MembershipErrorWire>,
     },
+    /// Acknowledgement carrying no data, for [`RpcEnvelope::MembershipNotice`].
+    Ack,
 }
 
 /// Read one length-prefixed frame from `stream`.
@@ -326,5 +352,115 @@ mod tests {
             ),
             "should decode back to ProposalResult with ok"
         );
+    }
+
+    #[cfg(feature = "distributed-raft")]
+    fn sample_membership() -> ClusterMembershipWire {
+        ClusterMembershipWire {
+            voters: vec![(1, "127.0.0.1:9001".to_string())],
+            learners: vec![(2, "127.0.0.1:9002".to_string())],
+            leader_id: Some(1),
+            term: 3,
+        }
+    }
+
+    #[cfg(feature = "distributed-raft")]
+    fn round_trip<T: Serialize + for<'de> Deserialize<'de>>(value: &T) -> T {
+        serde_json::from_slice(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    #[cfg(feature = "distributed-raft")]
+    #[test]
+    fn membership_and_exchange_envelopes_round_trip_via_json() {
+        let env = ExchangeEnvelope {
+            workflow_id: "wf".to_string(),
+            stage_id: "link:a:b".to_string(),
+            component: "C".to_string(),
+            source_node_id: 4,
+            sender_epoch: 99,
+            ring_hash: 7,
+            target_ordinal: 1,
+            sequence: 12,
+            ipc_bytes: vec![0, 1, 2, 255],
+        };
+        match round_trip(&RpcEnvelope::ExchangeBatch(env)) {
+            RpcEnvelope::ExchangeBatch(d) => {
+                assert_eq!(
+                    (d.source_node_id, d.sender_epoch, d.ring_hash, d.sequence),
+                    (4, 99, 7, 12)
+                );
+                assert_eq!(d.ipc_bytes, vec![0, 1, 2, 255]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let join = RpcEnvelope::ClusterJoin {
+            node_id: 5,
+            addr: "10.0.0.5:9000".to_string(),
+            voter: false,
+            forwarded: true,
+        };
+        assert!(matches!(
+            round_trip(&join),
+            RpcEnvelope::ClusterJoin { node_id: 5, voter: false, forwarded: true, ref addr } if addr == "10.0.0.5:9000"
+        ));
+        assert!(matches!(
+            round_trip(&RpcEnvelope::ClusterLeave {
+                node_id: 5,
+                forwarded: true
+            }),
+            RpcEnvelope::ClusterLeave {
+                node_id: 5,
+                forwarded: true
+            }
+        ));
+        match round_trip(&RpcEnvelope::MembershipNotice {
+            wire: sample_membership(),
+        }) {
+            RpcEnvelope::MembershipNotice { wire } => assert_eq!(wire, sample_membership()),
+            other => panic!("{other:?}"),
+        }
+
+        assert!(matches!(
+            round_trip(&RpcResponse::ExchangeAck {
+                rows_ingested: 3,
+                err: None
+            }),
+            RpcResponse::ExchangeAck {
+                rows_ingested: 3,
+                err: None
+            }
+        ));
+        let err = MembershipErrorWire {
+            kind: "conflict".to_string(),
+            message: "node 5 is already a member at 10.0.0.6:9000".to_string(),
+        };
+        match round_trip(&RpcResponse::ClusterMembershipResult {
+            ok: None,
+            err: Some(err.clone()),
+        }) {
+            RpcResponse::ClusterMembershipResult {
+                ok: None,
+                err: Some(d),
+            } => assert_eq!(d, err),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(round_trip(&RpcResponse::Ack), RpcResponse::Ack));
+    }
+
+    /// A request from a node that predates forwarding carries no `forwarded`
+    /// key; it reads as a first hop.
+    #[cfg(feature = "distributed-raft")]
+    #[test]
+    fn cluster_join_without_forwarded_decodes_as_first_hop() {
+        let json = br#"{"ClusterJoin":{"node_id":3,"addr":"h:1","voter":true}}"#;
+        let decoded: RpcEnvelope = serde_json::from_slice(json).unwrap();
+        assert!(matches!(
+            decoded,
+            RpcEnvelope::ClusterJoin {
+                forwarded: false,
+                ..
+            }
+        ));
     }
 }

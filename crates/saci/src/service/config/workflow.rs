@@ -287,9 +287,11 @@ impl SinkSpec {
 /// Declarative partitioning strategy on a [`LinkSpec`] (`partition_by`).
 ///
 /// Accepts either a shorthand string (`"customer_id"`, `"round_robin"`,
-/// `"broadcast"`, `"hash:a,b"`, `"gather"`, `"gather:0"`) or a structured block
-/// with explicit `mode`, `keys`, and optional `target_ordinal`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+/// `"broadcast"`, `"hash:a,b"`, `"gather"`, `"gather:0"`) or a block with
+/// explicit `mode`, `keys`, and optional `target_ordinal`:
+/// `partition_by mode="hash" { keys "a" "b" }`. A block key the mode does not
+/// use is an error.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum PartitionBySpec {
     /// Shorthand string form.
@@ -376,24 +378,70 @@ impl PartitionBySpec {
                     "hash"
                 };
                 let mode_str = mode.as_deref().unwrap_or(default_mode);
-                match mode_str.to_ascii_lowercase().as_str() {
+                let mode_lower = mode_str.to_ascii_lowercase();
+                let resolved = match mode_lower.as_str() {
                     "hash" => {
                         if keys.is_empty() {
                             return Err(SaciError::configuration(
                                 "structured hash partition_by requires non-empty 'keys'",
                             ));
                         }
-                        Ok(PartitionMode::Hash { keys: keys.clone() })
+                        PartitionMode::Hash { keys: keys.clone() }
                     }
-                    "round_robin" | "round-robin" => Ok(PartitionMode::RoundRobin),
-                    "broadcast" => Ok(PartitionMode::Broadcast),
-                    "gather" => Ok(PartitionMode::Gather {
+                    "round_robin" | "round-robin" => PartitionMode::RoundRobin,
+                    "broadcast" => PartitionMode::Broadcast,
+                    "gather" => PartitionMode::Gather {
                         target_ordinal: target_ordinal.unwrap_or(0),
-                    }),
-                    other => Err(SaciError::configuration(format!(
-                        "invalid link partition_by mode '{other}' (expected hash, round_robin, broadcast, or gather)"
-                    ))),
+                    },
+                    other => {
+                        return Err(SaciError::configuration(format!(
+                            "invalid link partition_by mode '{other}' (expected hash, round_robin, broadcast, or gather)"
+                        )));
+                    }
+                };
+                if !keys.is_empty() && !matches!(resolved, PartitionMode::Hash { .. }) {
+                    return Err(SaciError::configuration(format!(
+                        "partition_by mode '{mode_lower}' does not use 'keys'; only mode 'hash' does"
+                    )));
                 }
+                if target_ordinal.is_some() && !matches!(resolved, PartitionMode::Gather { .. }) {
+                    return Err(SaciError::configuration(format!(
+                        "partition_by mode '{mode_lower}' does not use 'target_ordinal'; only mode 'gather' does"
+                    )));
+                }
+                Ok(resolved)
+            }
+        }
+    }
+}
+
+/// The block form of `partition_by`, read with `deny_unknown_fields` so a
+/// misspelt key (`key "x"`) is an error instead of a silent round robin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionByBlock {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    keys: Vec<String>,
+    #[serde(default)]
+    target_ordinal: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for PartitionBySpec {
+    /// Goes through [`ConfigValue`] rather than an untagged enum so an
+    /// unknown key inside the block is reported by name.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        match ConfigValue::deserialize(deserializer)? {
+            ConfigValue::String(name) => Ok(Self::Shorthand(name)),
+            other => {
+                let block = PartitionByBlock::deserialize(other).map_err(D::Error::custom)?;
+                Ok(Self::Structured {
+                    mode: block.mode,
+                    keys: block.keys,
+                    target_ordinal: block.target_ordinal,
+                })
             }
         }
     }
@@ -650,6 +698,17 @@ fn is_valid_id(id: &str) -> bool {
 }
 
 impl WorkflowSpec {
+    /// Whether cluster mode runs this workflow on the registered-batch path:
+    /// no source, sink, link or operator, and exactly one `wasm` or `plugin`
+    /// node.
+    pub(crate) fn is_registered_batch(&self) -> bool {
+        self.sources.is_empty()
+            && self.sinks.is_empty()
+            && self.links.is_empty()
+            && self.operator.is_empty()
+            && self.wasm.len() + self.plugin.len() == 1
+    }
+
     /// Every declared node's id and kind, in declaration order: sources, then
     /// wasm processors, then plugin processors, then sinks.
     pub(crate) fn nodes(&self) -> Vec<(&str, NodeKind)> {
@@ -904,12 +963,30 @@ impl WorkflowSpec {
             }
         }
 
-        // 10. Cluster mode supports both legacy single-processor pipelines
-        //     and full multi-node source -> processor/operator -> sink DAGs.
-        let _ = nodes
-            .iter()
-            .filter(|&&(_, kind)| kind == NodeKind::Processor)
-            .count();
+        // 10. Cluster mode runs a registered-batch workflow (see
+        //     `is_registered_batch`) or a source -> processor -> sink DAG.
+        //     The service-level window block tracks a watermark from the
+        //     node's inbound links, and a registered-batch node has none: the
+        //     distributed runner drives it straight from partition claims.
+        //     Reject the block rather than silently not tracking anything.
+        if matches!(mode, ServiceMode::Cluster { .. }) && self.is_registered_batch() {
+            if let Some(w) = self.wasm.iter().find(|w| w.window.is_some()) {
+                return Err(SaciError::configuration(format!(
+                    "workflow '{wf}': cluster mode cannot honour wasm node '{}' window \
+                     block; cluster-mode windowing lives in the processor's own pipeline \
+                     (WindowedSystem + WindowAccumulator)",
+                    w.id
+                )));
+            }
+            if let Some(p) = self.plugin.iter().find(|p| p.window.is_some()) {
+                return Err(SaciError::configuration(format!(
+                    "workflow '{wf}': cluster mode cannot honour plugin node '{}' window \
+                     block; cluster-mode windowing lives in the processor's own pipeline \
+                     (WindowedSystem + WindowAccumulator)",
+                    p.id
+                )));
+            }
+        }
 
         // 10b. Per-workflow `run` is standalone-only, and any cron expression
         //      is validated even if constructed programmatically.
@@ -951,11 +1028,21 @@ impl WorkflowSpec {
                     .is_some_and(|connector| connector.live(&s.config))
             })
         {
-            return Err(SaciError::configuration(format!(
-                "source connector '{}' never reaches EOF; it requires standalone mode \
-                 with run \"stream\"",
-                live.connector
-            )));
+            return Err(SaciError::configuration(
+                if matches!(mode, ServiceMode::Cluster { .. }) {
+                    format!(
+                        "source connector '{}' never reaches EOF; mode \"cluster\" runs every \
+                         workflow continuously and cannot host it",
+                        live.connector
+                    )
+                } else {
+                    format!(
+                        "source connector '{}' never reaches EOF; it requires standalone mode \
+                         with run \"stream\"",
+                        live.connector
+                    )
+                },
+            ));
         }
 
         // Every declared source and sink carries a valid retry block.
@@ -1141,7 +1228,6 @@ fn validate_window_block(
 #[cfg(all(test, feature = "service"))]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "connector-file", feature = "codec-ndjson"))]
     use crate::service::config::ServiceConfig;
     use crate::service::config::test_support::{parse, workflow_err, workflow_kdl};
 
@@ -1204,6 +1290,106 @@ workflow "w" {
         let cfg = parse(raw).expect("parse should succeed");
         cfg.validate()
             .expect("cluster mode supports source/sink DAGs with partition_by links");
+    }
+
+    #[test]
+    fn partition_by_shorthand_resolves_every_form() {
+        use crate::partition::PartitionMode;
+        let resolve = |raw: &str| PartitionBySpec::Shorthand(raw.to_string()).to_partition_mode();
+        let hash = |keys: &[&str]| PartitionMode::Hash {
+            keys: keys.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(resolve("customer_id").unwrap(), hash(&["customer_id"]));
+        assert_eq!(resolve("HASH:a, b").unwrap(), hash(&["a", "b"]));
+        assert_eq!(resolve("round-robin").unwrap(), PartitionMode::RoundRobin);
+        assert_eq!(resolve("broadcast").unwrap(), PartitionMode::Broadcast);
+        assert_eq!(
+            resolve("gather").unwrap(),
+            PartitionMode::Gather { target_ordinal: 0 }
+        );
+        assert_eq!(
+            resolve("gather:2").unwrap(),
+            PartitionMode::Gather { target_ordinal: 2 }
+        );
+        let err = resolve("gather:x").unwrap_err().to_string();
+        assert!(err.contains("invalid gather target ordinal 'x'"), "{err}");
+        let err = resolve("").unwrap_err().to_string();
+        assert!(err.contains("partition_by cannot be empty"), "{err}");
+        let err = resolve("hash:").unwrap_err().to_string();
+        assert!(err.contains("requires at least one key field"), "{err}");
+    }
+
+    #[test]
+    fn partition_by_block_parses_from_kdl() {
+        use crate::partition::PartitionMode;
+        let doc = |block: &str| {
+            format!(
+                r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci"
+cluster {{
+    bootstrap #true
+    peer id=1 addr="127.0.0.1:9000"
+}}
+workflow "w" {{
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out" {{
+        {block}
+    }}
+}}
+"#
+            )
+        };
+        let mode_of = |cfg: &ServiceConfig| {
+            cfg.workflows[0].links[0]
+                .partition_mode()
+                .expect("valid partition_by")
+        };
+
+        let one = parse(&doc(r#"partition_by { keys "a" }"#)).expect("one key parses");
+        assert_eq!(
+            mode_of(&one),
+            Some(PartitionMode::Hash {
+                keys: vec!["a".to_string()]
+            })
+        );
+        one.validate().expect("one-key block validates");
+
+        let many = parse(&doc(r#"partition_by mode="hash" { keys "a" "b" }"#))
+            .expect("several keys parse");
+        assert_eq!(
+            mode_of(&many),
+            Some(PartitionMode::Hash {
+                keys: vec!["a".to_string(), "b".to_string()]
+            })
+        );
+        let written = many.to_kdl().expect("writes");
+        let reread = parse(&written).expect("reads back");
+        assert_eq!(
+            reread.workflows[0].links[0].partition_by,
+            many.workflows[0].links[0].partition_by
+        );
+
+        let err = parse(&doc(r#"partition_by { key "a" }"#))
+            .expect_err("a misspelt key is an error, not round robin");
+        assert!(err.contains("unknown field `key`"), "{err}");
+
+        let err = parse(&doc(r#"partition_by mode="broadcast" { keys "a" }"#))
+            .expect("parses")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not use 'keys'"), "{err}");
+
+        let err = parse(&doc(
+            r#"partition_by mode="hash" target_ordinal=1 { keys "a" }"#,
+        ))
+        .expect("parses")
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not use 'target_ordinal'"), "{err}");
     }
 
     fn stream_kdl(sources: &str, sinks: &str, links: &str) -> String {

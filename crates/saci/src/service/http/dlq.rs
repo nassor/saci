@@ -232,6 +232,8 @@ workflow "plain" {
             lineage: None,
             #[cfg(feature = "service-cluster")]
             cluster: Arc::default(),
+            #[cfg(feature = "service-cluster")]
+            cluster_control: false,
         }
     }
 

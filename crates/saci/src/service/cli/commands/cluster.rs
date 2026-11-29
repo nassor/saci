@@ -101,12 +101,31 @@ async fn cmd_init(global: &GlobalOpts) -> Result<(), SaciError> {
     Ok(())
 }
 
+/// The CLI's request timeout, above the cluster router's 35 s, so a slow
+/// membership change answers before the client gives up.
+#[cfg(feature = "service-cluster")]
+const CLIENT_TIMEOUT_SECS: u64 = 40;
+
 #[cfg(feature = "service-cluster")]
 fn http_client() -> Result<reqwest::Client, SaciError> {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(CLIENT_TIMEOUT_SECS))
         .build()
         .map_err(|e| SaciError::generic(format!("failed to build HTTP client: {e}")))
+}
+
+/// The error for a mutating request that got no answer. A timeout says the
+/// change may still have committed, so the operator checks before retrying.
+#[cfg(feature = "service-cluster")]
+fn mutation_send_error(base: &str, e: &reqwest::Error) -> SaciError {
+    if e.is_timeout() {
+        SaciError::generic(format!(
+            "no response within {CLIENT_TIMEOUT_SECS}s; the change may have been applied, \
+             check 'cluster members'"
+        ))
+    } else {
+        SaciError::generic(format!("failed to reach {base}: {e}"))
+    }
 }
 
 /// Show cluster status from the running node's HTTP API.
@@ -153,14 +172,23 @@ async fn cmd_status(global: &GlobalOpts, url: Option<&str>) -> Result<(), SaciEr
 
 #[cfg(feature = "service-cluster")]
 fn print_members(members: &ClusterMembersResponse) {
+    let ordinal = members
+        .partition_ordinal
+        .map_or_else(|| "-".to_string(), |o| o.to_string());
+    let instance = members
+        .instance_id
+        .as_deref()
+        .map(|id| format!("  instance={id}"))
+        .unwrap_or_default();
     println!(
-        "node {}  listen={}  leader={:?}  term={}  partition={}/{}",
+        "node {}  listen={}  leader={:?}  term={}  partition={}/{}{}",
         members.node_id,
         members.listen_addr,
         members.leader_id,
         members.term,
-        members.partition_ordinal,
-        members.partition_count
+        ordinal,
+        members.partition_count,
+        instance
     );
     for v in &members.voters {
         println!("  voter   id={} addr={}", v.node_id, v.addr);
@@ -213,7 +241,7 @@ async fn cmd_join(
         })
         .send()
         .await
-        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+        .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -239,7 +267,7 @@ async fn cmd_leave(global: &GlobalOpts, node_id: u64, url: Option<&str>) -> Resu
         .json(&ClusterLeaveRequest { node_id })
         .send()
         .await
-        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+        .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -259,17 +287,19 @@ async fn cmd_leave(global: &GlobalOpts, node_id: u64, url: Option<&str>) -> Resu
 #[cfg(feature = "service-cluster")]
 async fn cmd_rebalance(
     global: &GlobalOpts,
-    removed_instances: Vec<String>,
+    removed_instances: Vec<uuid::Uuid>,
     url: Option<&str>,
 ) -> Result<(), SaciError> {
     let base = super::status::resolve_url(global, url)?;
     let client = http_client()?;
     let resp = client
         .post(format!("{base}/api/cluster/rebalance"))
-        .json(&ClusterRebalanceRequest { removed_instances })
+        .json(&ClusterRebalanceRequest {
+            removed_instances: removed_instances.iter().map(ToString::to_string).collect(),
+        })
         .send()
         .await
-        .map_err(|e| SaciError::generic(format!("failed to reach {base}: {e}")))?;
+        .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();

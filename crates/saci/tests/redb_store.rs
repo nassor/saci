@@ -377,7 +377,7 @@ async fn runner_window_accumulator_carries_across_claims() {
     // from the first claim to the second.
     for batch_id in 0u64..2 {
         store
-            .register_master_batch(batch_id, "test".to_string(), 1, vec![0u8; 64], 10)
+            .register_master_batch(batch_id, "test".to_string(), 1, Vec::new(), 10)
             .await
             .expect("register");
     }

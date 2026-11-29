@@ -1385,4 +1385,87 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    fn hash_on(key: &str) -> Option<crate::partition::PartitionMode> {
+        Some(crate::partition::PartitionMode::Hash {
+            keys: vec![key.to_string()],
+        })
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn partition_by_missing_key_on_processor_to_sink_is_rejected() {
+        let mut pipeline = Pipeline::new("p");
+        pipeline.data_mut().register::<Order>().unwrap();
+        let mut proc = processor_node("p", pipeline);
+        proc.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("missing_col"),
+        });
+        let sink = sink_node("out", "Order", order_schema());
+        let err = validate_workflow_graph("w", &[proc, sink]).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "link 'p' -> 'out': partition_by column 'missing_col' not found in component 'Order' schema"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn partition_by_missing_key_on_processor_to_processor_is_rejected() {
+        let mut upstream = Pipeline::new("up");
+        upstream.data_mut().register::<Order>().unwrap();
+        let mut downstream = Pipeline::new("down");
+        downstream.data_mut().register::<Order>().unwrap();
+        let mut up_node = processor_node("up", upstream);
+        up_node.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("missing_col"),
+        });
+        let down_node = processor_node("down", downstream);
+        let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "link 'up' -> 'down': partition_by column 'missing_col' not found in component 'Order' schema"
+            ),
+            "{err}"
+        );
+
+        let mut upstream = Pipeline::new("up");
+        upstream.data_mut().register::<Order>().unwrap();
+        let mut downstream = Pipeline::new("down");
+        downstream.data_mut().register::<Order>().unwrap();
+        let mut up_node = processor_node("up", upstream);
+        up_node.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("id"),
+        });
+        let down_node = processor_node("down", downstream);
+        validate_workflow_graph("w", &[up_node, down_node]).expect("a present key validates");
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn partition_by_dq_rule_on_quarantine_edge_validates() {
+        let in_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut proc_pipeline = Pipeline::new("dq");
+        proc_pipeline
+            .data_mut()
+            .register_schema("Order", in_schema.clone())
+            .unwrap();
+        let mut dq = processor_node("dq", proc_pipeline);
+        dq.connector = "operator:quality".to_string();
+        dq.downstream.push(BuiltEdge {
+            node: 1,
+            branch: Some("quarantine".to_string()),
+            partition_by: hash_on("__dq_rule"),
+        });
+        let q_sink = sink_node("bad_out", "Order", in_schema);
+        validate_workflow_graph("w", &[dq, q_sink])
+            .expect("a quarantine edge may be keyed on a diagnostic column");
+    }
 }

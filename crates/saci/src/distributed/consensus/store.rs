@@ -37,9 +37,9 @@ use crate::SaciError;
 use crate::SaciResult;
 use crate::distributed::checkpoint::{Checkpoint, CheckpointStore};
 use crate::distributed::consensus::state_machine::{
-    apply as sm_apply, find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id,
-    find_first_pending_batch, read_checkpoint as sm_read_checkpoint, read_claim as sm_read_claim,
-    read_master_batch as sm_read_master_batch,
+    MasterBatchRecord, apply as sm_apply,
+    find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id, find_first_pending_batch,
+    read_checkpoint as sm_read_checkpoint, read_master_batch as sm_read_master_batch,
 };
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse};
 use crate::distributed::partition::{
@@ -149,39 +149,15 @@ impl SingleNodeStore {
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
 
-    async fn load_claimed_batch_record(
+    async fn load_master_batch_record(
         &self,
-        claim_id: Uuid,
-    ) -> SaciResult<Option<ClaimedBatchData>> {
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || read_claimed_batch_sync(&db, claim_id))
+        tokio::task::spawn_blocking(move || sm_read_master_batch(&db, batch_id))
             .await
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
-}
-
-struct ClaimedBatchData {
-    batch_id: u64,
-    component: String,
-    row_start: u32,
-    row_end: u32,
-    ipc_bytes: Vec<u8>,
-}
-
-fn read_claimed_batch_sync(db: &Database, claim_id: Uuid) -> SaciResult<Option<ClaimedBatchData>> {
-    let Some(claim) = sm_read_claim(db, claim_id)? else {
-        return Ok(None);
-    };
-    let Some(batch) = sm_read_master_batch(db, claim.batch_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(ClaimedBatchData {
-        batch_id: claim.batch_id,
-        component: batch.component,
-        row_start: claim.row_range_start,
-        row_end: claim.row_range_end,
-        ipc_bytes: batch.ipc_bytes,
-    }))
 }
 
 /// Internal storage for the multi-node (Raft) variant.
@@ -251,16 +227,16 @@ impl MultiNodeStore {
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
 
-    async fn load_claimed_batch_record(
+    async fn load_master_batch_record(
         &self,
-        claim_id: Uuid,
-    ) -> SaciResult<Option<ClaimedBatchData>> {
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
         let db = Arc::clone(&self.read_db);
         tokio::task::spawn_blocking(move || {
             let db = db
                 .lock()
                 .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
-            read_claimed_batch_sync(&db, claim_id)
+            sm_read_master_batch(&db, batch_id)
         })
         .await
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
@@ -431,13 +407,20 @@ impl RedbSharedStore {
     /// across `0..new_num_instances` when cluster membership changes.
     ///
     /// Releases all `Claimed` ranges owned by `removed_instance_ids` back to
-    /// `Pending` and re-shards accumulator rows by
-    /// `key_hash.rem_euclid(new_num_instances)`. Returns
+    /// `Pending`, re-shards accumulator rows by
+    /// `key_hash.rem_euclid(new_num_instances)`, and fences every other live
+    /// claim's accumulator save. Returns
     /// `(released_claims, rebalanced_accumulators)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the propose fails or the state machine refuses
+    /// the rebalance, as it does when a merged shard would reach the
+    /// checkpoint cap.
     pub async fn rebalance_partitions(
         &self,
         new_num_instances: u32,
-        removed_instance_ids: Vec<String>,
+        removed_instance_ids: Vec<Uuid>,
     ) -> SaciResult<(u32, u32)> {
         let cmd = ConsensusCommand::RebalancePartitions {
             new_num_instances: new_num_instances.max(1),
@@ -498,14 +481,14 @@ impl RedbSharedStore {
         }
     }
 
-    async fn load_claimed_batch_record(
+    async fn load_master_batch_record(
         &self,
-        claim_id: Uuid,
-    ) -> SaciResult<Option<ClaimedBatchData>> {
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
         match self {
-            Self::SingleNode(s) => s.load_claimed_batch_record(claim_id).await,
+            Self::SingleNode(s) => s.load_master_batch_record(batch_id).await,
             #[cfg(feature = "distributed-raft")]
-            Self::MultiNode(m) => m.load_claimed_batch_record(claim_id).await,
+            Self::MultiNode(m) => m.load_master_batch_record(batch_id).await,
         }
     }
 }
@@ -647,23 +630,24 @@ impl PartitionSource for RedbSharedStore {
         self.propose_reclaim_expired(now_millis).await
     }
 
+    /// Reads the master batch from this node's own replica: `scan_pending` found
+    /// it there before the claim was proposed, so it is present.
     async fn load_claimed_batch(
         &self,
-        claim_id: Uuid,
-    ) -> SaciResult<Option<(u64, arrow_array::RecordBatch)>> {
-        let Some(data) = self.load_claimed_batch_record(claim_id).await? else {
-            return Ok(None);
+        claim: &BatchClaim,
+    ) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        let Some(batch) = self.load_master_batch_record(claim.batch_id).await? else {
+            return Err(SaciError::store(format!(
+                "master batch {} not found on this replica",
+                claim.batch_id
+            )));
         };
-        let Some(slice) = decode_master_batch_slice(
-            &data.component,
-            &data.ipc_bytes,
-            data.row_start,
-            data.row_end,
-        )?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((data.batch_id, slice)))
+        decode_master_batch_slice(
+            &batch.component,
+            &batch.ipc_bytes,
+            claim.row_range.start,
+            claim.row_range.end,
+        )
     }
 }
 
@@ -696,6 +680,41 @@ impl CheckpointStore for RedbSharedStore {
             ))),
             other => Err(SaciError::generic(format!(
                 "save_checkpoint unexpected response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Proposes one `SaveAccumulator` command, so the new checkpoint, the
+    /// superseded one and the consumed shard change in a single apply.
+    async fn save_accumulator_checkpoint(
+        &self,
+        claim_id: Uuid,
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+        supersedes: Option<Uuid>,
+        consumed_shard: Option<crate::distributed::checkpoint::ConsumedShard>,
+    ) -> SaciResult<()> {
+        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+            return Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES",
+                ipc_bytes.len()
+            )));
+        }
+        let cmd = ConsensusCommand::SaveAccumulator {
+            claim_id,
+            ipc_bytes,
+            schema_id,
+            supersedes,
+            consumed_shard,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::CheckpointWritten { .. } => Ok(()),
+            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint failed: {message}"
+            ))),
+            other => Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint unexpected response: {other:?}"
             ))),
         }
     }

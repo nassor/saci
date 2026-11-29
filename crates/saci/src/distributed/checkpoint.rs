@@ -5,6 +5,7 @@
 //! lease expiry.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::SaciResult;
@@ -44,6 +45,20 @@ pub struct Checkpoint {
     pub created_at: u64,
 }
 
+/// The rebalanced window accumulator shard a runner loaded before a save.
+///
+/// A rebalance writes one shard per partition ordinal under
+/// [`partition_accumulator_claim_id`](crate::distributed::accumulator_store::partition_accumulator_claim_id).
+/// The save that follows names the shard and the `created_at` it read, so the
+/// store removes that shard only if no later rebalance has rewritten it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedShard {
+    /// Partition ordinal of the shard.
+    pub ordinal: u32,
+    /// `created_at` of the shard checkpoint the runner loaded.
+    pub created_at: u64,
+}
+
 /// Persistent storage for Arrow-IPC pipeline checkpoints.
 ///
 /// In multi-node mode each mutation is committed through Raft before
@@ -74,6 +89,33 @@ pub trait CheckpointStore: Send + Sync {
         claim_id: Uuid,
         stage_idx: u32,
     ) -> SaciResult<Option<Checkpoint>>;
+
+    /// Save a window accumulator checkpoint for `claim_id` under
+    /// [`ACCUMULATOR_STAGE_SENTINEL`].
+    ///
+    /// `supersedes` is the claim whose accumulator checkpoint this save
+    /// replaces, and `consumed_shard` the rebalanced shard the caller loaded. A
+    /// store that writes all three changes atomically, as
+    /// [`RedbSharedStore`](crate::distributed::RedbSharedStore) does, overrides
+    /// this; the default ignores both and calls
+    /// [`save_checkpoint`](Self::save_checkpoint).
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever the underlying write returns. `RedbSharedStore` also
+    /// refuses a claim taken before a partition rebalance re-sharded the state.
+    async fn save_accumulator_checkpoint(
+        &self,
+        claim_id: Uuid,
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+        supersedes: Option<Uuid>,
+        consumed_shard: Option<ConsumedShard>,
+    ) -> SaciResult<()> {
+        let _ = (supersedes, consumed_shard);
+        self.save_checkpoint(claim_id, ACCUMULATOR_STAGE_SENTINEL, ipc_bytes, schema_id)
+            .await
+    }
 
     /// Largest `ipc_bytes` this store accepts per checkpoint.
     ///

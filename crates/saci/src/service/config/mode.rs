@@ -222,6 +222,42 @@ pub struct PeerSpec {
     pub addr: String,
 }
 
+/// Check that `addr` is one a peer can dial: `host:port` with a non-empty
+/// host, a port from 1 to 65535, and a host that is not an unspecified IP
+/// (`0.0.0.0`, `::`), which binds every interface but reaches none.
+///
+/// # Errors
+///
+/// A message naming the part of `addr` that is wrong.
+pub(crate) fn validate_peer_addr(addr: &str) -> Result<(), String> {
+    let trimmed = addr.trim();
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        return Err(format!("{addr:?} has no port; expected host:port"));
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err(format!("{addr:?} has an empty host; expected host:port"));
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => {
+            return Err(format!("{addr:?} has port {port:?}; expected 1 to 65535"));
+        }
+        Ok(_) => {}
+    }
+    if host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+    {
+        return Err(format!(
+            "{addr:?} is an unspecified address, which peers cannot dial"
+        ));
+    }
+    Ok(())
+}
+
 fn default_election_timeout() -> u64 {
     1_500
 }
@@ -548,5 +584,42 @@ cluster {{
         assert!(parse_run(r#"run "cron" expr="invalid""#).is_err());
         assert!(parse_run(r#"run "cron" expr="* * * * *" timezone="Mars/Base""#).is_err());
         assert!(parse_run(r#"run "cron" expr="* * * * *" every_ms=100"#).is_err());
+    }
+
+    #[test]
+    fn auto_rebalance_defaults_true_parses_flexibly_and_is_omitted_by_to_kdl() {
+        let with = |line: &str| {
+            format!(
+                r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-cluster"
+cluster {{
+    bootstrap #true
+    peer id=1 addr="127.0.0.1:9000"
+    {line}
+}}
+{TRIVIAL_WORKFLOW}
+"#
+            )
+        };
+        let auto = |raw: &str| match parse(raw).expect("parse").mode {
+            ServiceMode::Cluster { config } => config.auto_rebalance,
+            ServiceMode::Standalone { .. } => panic!("expected cluster mode"),
+        };
+        assert!(auto(&with("")), "auto_rebalance defaults to true");
+        assert!(!auto(&with("auto_rebalance #false")));
+        assert!(!auto(&with(r#"auto_rebalance "false""#)));
+        assert!(auto(&with(r#"auto_rebalance " true ""#)));
+
+        let default_written = parse(&with("")).unwrap().to_kdl().expect("writes");
+        assert!(
+            !default_written.contains("auto_rebalance"),
+            "the default is omitted: {default_written}"
+        );
+        let off_written = parse(&with("auto_rebalance #false"))
+            .unwrap()
+            .to_kdl()
+            .expect("writes");
+        assert!(!auto(&off_written), "#false survives a round trip");
     }
 }

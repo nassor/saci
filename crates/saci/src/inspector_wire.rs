@@ -859,10 +859,16 @@ pub struct ClusterMembersResponse {
     pub leader_id: Option<u64>,
     /// Current Raft term.
     pub term: u64,
-    /// This node's current zero-based partition ordinal among sorted voters.
-    pub partition_ordinal: u32,
+    /// This node's zero-based partition ordinal among sorted voters, or `None`
+    /// when it is not a voter (a learner, or a node being removed).
+    #[serde(default)]
+    pub partition_ordinal: Option<u32>,
     /// Total active voter count used as partition width.
     pub partition_count: u32,
+    /// This node's registered-batch runner instance id, the value
+    /// `POST /api/cluster/rebalance` takes in `removed_instances`.
+    #[serde(default)]
+    pub instance_id: Option<String>,
     /// Voting members.
     pub voters: Vec<ClusterMemberWire>,
     /// Non-voting learner members.

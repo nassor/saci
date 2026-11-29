@@ -32,15 +32,17 @@ pub struct HttpConfig {
     /// Serve the HTTP control plane. `enabled=#false` turns it off entirely.
     #[serde(default = "default_http_enabled", skip_serializing_if = "is_true")]
     pub enabled: bool,
-    /// Mount the workflow lifecycle endpoints (`/api/workflows*`).
+    /// Mount the control endpoints: in standalone mode the workflow lifecycle
+    /// routes (`/api/workflows*`), in cluster mode
+    /// `POST /api/cluster/{join,leave,rebalance}`.
     ///
     /// On by default, for the same reason `observability.inspector.enabled`
     /// and `.ui` are: this port already serves the topology, the connector
     /// option allowlist and the whole log tail unauthenticated, so the
     /// exposure posture is unchanged. `control #false` is the documented
-    /// opt-out and drops the routes from the router entirely. Standalone mode
-    /// only: a cluster node declares one workflow and stopping it is stopping
-    /// the node, so the routes are never mounted there.
+    /// opt-out and drops the routes from the router entirely. A cluster node
+    /// never mounts the lifecycle routes: stopping a workflow there is
+    /// stopping the node.
     #[serde(default = "default_http_control", skip_serializing_if = "is_true")]
     pub control: bool,
 }

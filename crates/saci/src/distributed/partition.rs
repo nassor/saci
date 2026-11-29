@@ -154,17 +154,33 @@ pub trait PartitionSource: Send + Sync {
         Ok(0)
     }
 
-    /// Load and slice the Arrow [`RecordBatch`] covered by an active `claim_id`,
-    /// returning `(batch_id, slice)` when the backing store carries master-batch
-    /// IPC payloads. Stores that rely on external data hooks return `Ok(None)`.
-    async fn load_claimed_batch(&self, _claim_id: Uuid) -> SaciResult<Option<(u64, RecordBatch)>> {
+    /// Load the rows `claim` covers from the master batch this store holds.
+    ///
+    /// `Ok(None)` means the store keeps no payload for the batch, so the
+    /// caller's world factory supplies the data. The default implementation
+    /// returns `Ok(None)`, which suits a source fed by an external data hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a payload exists but its rows cannot be produced:
+    /// the master batch is missing, its bytes do not decode, or the claimed
+    /// range runs past its rows. The caller must not ack such a claim.
+    async fn load_claimed_batch(&self, _claim: &BatchClaim) -> SaciResult<Option<RecordBatch>> {
         Ok(None)
     }
 }
 
 /// Decode a master batch's stored IPC bytes and slice rows
-/// `[row_start, row_end)`. Returns `Ok(None)` when `ipc_bytes` is empty or does
-/// not carry an Arrow IPC payload (e.g. unit-test synthetic byte stubs).
+/// `[row_start, row_end)`.
+///
+/// Empty `ipc_bytes` means the batch carries no payload and returns `Ok(None)`.
+/// The bytes are read as an Arrow IPC stream first, then as a
+/// [`Dataset`](crate::dataset::Dataset) IPC image holding `component`.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Store`] when non-empty bytes decode as neither form, when
+/// a dataset image lacks `component`, or when `row_end` exceeds the batch's rows.
 pub(crate) fn decode_master_batch_slice(
     component: &str,
     ipc_bytes: &[u8],
@@ -175,38 +191,41 @@ pub(crate) fn decode_master_batch_slice(
         return Ok(None);
     }
     let full = if let Ok(reader) = StreamReader::try_new(Cursor::new(ipc_bytes), None) {
+        let schema = reader.schema();
         let mut parts = Vec::new();
         for item in reader {
             parts.push(item.map_err(|e| {
-                SaciError::generic(format!("master batch IPC stream decode failed: {e}"))
+                SaciError::store(format!("master batch IPC stream decode failed: {e}"))
             })?);
         }
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        let schema = parts[0].schema();
         if parts.len() == 1 {
-            parts.into_iter().next().expect("len == 1")
+            parts.pop().expect("len == 1")
         } else {
             concat_batches(&schema, &parts)
-                .map_err(|e| SaciError::generic(format!("master batch IPC concat failed: {e}")))?
+                .map_err(|e| SaciError::store(format!("master batch IPC concat failed: {e}")))?
         }
     } else if let Ok(dataset) = crate::dataset::Dataset::read_ipc(&mut &*ipc_bytes) {
-        match dataset.batch_named(component) {
-            Ok(b) => b.clone(),
-            Err(_) => return Ok(None),
-        }
+        dataset.batch_named(component).cloned().map_err(|_| {
+            SaciError::store(format!(
+                "master batch dataset image holds no component '{component}'"
+            ))
+        })?
     } else {
-        return Ok(None);
+        return Err(SaciError::store(
+            "master batch payload is neither an Arrow IPC stream nor a dataset image",
+        ));
     };
 
     let total = full.num_rows();
-    let start = (row_start as usize).min(total);
-    let end = (row_end as usize).min(total);
-    if end <= start {
-        return Ok(Some(RecordBatch::new_empty(full.schema())));
+    if row_end as usize > total {
+        return Err(SaciError::store(format!(
+            "claim row range {row_start}..{row_end} exceeds master batch rows {total}"
+        )));
     }
-    Ok(Some(full.slice(start, end - start)))
+    let start = row_start as usize;
+    Ok(Some(
+        full.slice(start, (row_end as usize).saturating_sub(start)),
+    ))
 }
 
 #[cfg(test)]
@@ -320,5 +339,54 @@ mod tests {
     #[test]
     fn test_max_log_entry_bytes_is_one_mib() {
         assert_eq!(MAX_LOG_ENTRY_BYTES, 1_048_576);
+    }
+
+    fn ipc_stream(batch: &RecordBatch) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        buf
+    }
+
+    #[test]
+    fn decode_master_batch_slice_rejects_garbage_and_out_of_range() {
+        use std::sync::Arc;
+
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30, 40]))],
+        )
+        .unwrap();
+        let bytes = ipc_stream(&batch);
+
+        assert!(decode_master_batch_slice("c", &[], 0, 4).unwrap().is_none());
+
+        let slice = decode_master_batch_slice("c", &bytes, 1, 3)
+            .unwrap()
+            .expect("payload present");
+        let values = slice
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[20, 30]);
+
+        let garbage = decode_master_batch_slice("c", &[0u8; 64], 0, 4).unwrap_err();
+        assert!(matches!(garbage, SaciError::Store(_)), "{garbage}");
+
+        let past_end = decode_master_batch_slice("c", &bytes, 2, 5).unwrap_err();
+        assert!(
+            past_end
+                .to_string()
+                .contains("claim row range 2..5 exceeds master batch rows 4"),
+            "{past_end}"
+        );
     }
 }
