@@ -1,0 +1,56 @@
+// SACI standalone service configuration forwarding OpenTelemetry logs and
+// traces over OTLP/HTTP.
+//
+// Run:
+//   cargo run --features server,connector-otlp --bin saci-service -- validate \
+//     --config examples/configs/otlp_observability.kdl --connectors-only
+
+mode "standalone"
+
+node id=1 name="saci-otel-obs" data_dir="${SACI_DATA_DIR:-/tmp/saci-otel-obs}"
+
+run "stream"
+
+workflow "logs_pipeline" {
+    source "logs_in" connector="otlp-logs" component="LogRecord" {
+        config {
+            bind "${SACI_OTLP_LOGS_BIND:-127.0.0.1:0}"
+            path "/v1/logs"
+            buffer 64
+        }
+    }
+
+    sink "logs_out" connector="otlp-logs" component="LogRecord" {
+        config {
+            url "${SACI_OTLP_LOGS_ENDPOINT:-http://127.0.0.1:14318}"
+            encoding "protobuf"
+            service_name "saci-logs"
+            batch_rows 4096
+            timeout_ms 10000
+        }
+    }
+
+    link from="logs_in" to="logs_out"
+}
+
+workflow "traces_pipeline" {
+    source "traces_in" connector="otlp-traces" component="TraceSpan" {
+        config {
+            bind "${SACI_OTLP_TRACES_BIND:-127.0.0.1:0}"
+            path "/v1/traces"
+            buffer 64
+        }
+    }
+
+    sink "traces_out" connector="otlp-traces" component="TraceSpan" {
+        config {
+            url "${SACI_OTLP_TRACES_ENDPOINT:-http://127.0.0.1:14319}"
+            encoding "json"
+            service_name "saci-traces"
+            batch_rows 4096
+            timeout_ms 10000
+        }
+    }
+
+    link from="traces_in" to="traces_out"
+}

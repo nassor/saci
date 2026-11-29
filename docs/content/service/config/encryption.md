@@ -13,37 +13,39 @@ SACI separates encryption into three layers you can turn on together or independ
         <title id="enc-t">Three composable encryption layers between a sending SACI sink and a receiving SACI source</title>
         <desc id="enc-d">On the left, service A holds a RecordBatch inside a sink node. An optional node encrypt block seals chosen columns or the whole batch into AEAD envelopes. An optional codec encryption block seals the encoded byte stream or message. A transport tls block wraps the TCP, HTTP, OTLP, or peer socket in TLS or mutual TLS. On the right, service B reverses those layers in order: transport TLS unwraps the socket, the encrypted codec decrypts the bytes, and the source decrypt block restores the original Arrow columns.</desc>
         <g class="anim anim-1">
-            <rect class="blk blk-data" x="0" y="34" width="154" height="128" rx="8"/>
-            <rect class="hd hd-data" x="0" y="34" width="154" height="20" rx="8"/>
-            <rect class="hd hd-data" x="0" y="46" width="154" height="8"/>
-            <text class="t-lbl t-data" x="10" y="49">sink node</text>
-            <text class="t-sm" x="10" y="74">1. plain RecordBatch</text>
-            <rect class="row" x="8" y="84" width="138" height="30" rx="4"/>
-            <text class="t-sm" x="14" y="103">encrypt (fields / payload)</text>
-            <rect class="row-w" x="8" y="122" width="138" height="30" rx="4"/>
-            <text class="t-sm" x="14" y="141">codec encryption</text>
+            <rect class="blk blk-data" x="0" y="30" width="196" height="136" rx="8"/>
+            <rect class="hd hd-data" x="0" y="30" width="196" height="20" rx="8"/>
+            <rect class="hd hd-data" x="0" y="42" width="196" height="8"/>
+            <text class="t-lbl t-data" x="10" y="45">sink node</text>
+            <rect class="row" x="10" y="60" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="18" y="77">1. plain RecordBatch</text>
+            <rect class="row-r" x="10" y="92" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="18" y="109">2. encrypt fields/batch</text>
+            <rect class="row-w" x="10" y="124" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="18" y="141">3. codec AEAD framing</text>
         </g>
         <g class="anim anim-2">
-            <path class="arw arw-ctl" d="M154 98 H222" marker-end="url(#enc-c)"/>
-            <rect class="blk blk-bnd" x="226" y="48" width="208" height="100" rx="8"/>
-            <rect class="hd hd-bnd" x="226" y="48" width="208" height="20" rx="8"/>
-            <rect class="hd hd-bnd" x="226" y="60" width="208" height="8"/>
-            <text class="t-lbl t-bnd" x="236" y="63">transport TLS / mTLS</text>
-            <text class="t-sm" x="238" y="92">rustls (ring provider)</text>
-            <text class="t-sm" x="238" y="112">peer, tcp, http, otlp-metrics,</text>
-            <text class="t-sm" x="238" y="128">postgresql, mariadb, nats</text>
-            <path class="arw arw-ctl" d="M434 98 H502" marker-end="url(#enc-c)"/>
+            <path class="arw arw-ctl" d="M196 98 H230" marker-end="url(#enc-c)"/>
+            <rect class="blk blk-bnd" x="234" y="42" width="192" height="112" rx="8"/>
+            <rect class="hd hd-bnd" x="234" y="42" width="192" height="20" rx="8"/>
+            <rect class="hd hd-bnd" x="234" y="54" width="192" height="8"/>
+            <text class="t-lbl t-bnd" x="244" y="57">transport TLS / mTLS</text>
+            <text class="t-sm" x="244" y="88">rustls (ring provider)</text>
+            <text class="t-sm" x="244" y="110">peer, tcp, http, otlp-*,</text>
+            <text class="t-sm" x="244" y="128">postgresql, mariadb, nats</text>
+            <path class="arw arw-ctl" d="M426 98 H460" marker-end="url(#enc-c)"/>
         </g>
         <g class="anim anim-3">
-            <rect class="blk blk-data" x="506" y="34" width="154" height="128" rx="8"/>
-            <rect class="hd hd-data" x="506" y="34" width="154" height="20" rx="8"/>
-            <rect class="hd hd-data" x="506" y="46" width="154" height="8"/>
-            <text class="t-lbl t-data" x="516" y="49">source node</text>
-            <rect class="row-w" x="514" y="66" width="138" height="30" rx="4"/>
-            <text class="t-sm" x="520" y="85">codec decryption</text>
-            <rect class="row" x="514" y="104" width="138" height="30" rx="4"/>
-            <text class="t-sm" x="520" y="123">decrypt (fields / payload)</text>
-            <text class="t-sm" x="516" y="152">original Arrow types</text>
+            <rect class="blk blk-data" x="464" y="30" width="196" height="136" rx="8"/>
+            <rect class="hd hd-data" x="464" y="30" width="196" height="20" rx="8"/>
+            <rect class="hd hd-data" x="464" y="42" width="196" height="8"/>
+            <text class="t-lbl t-data" x="474" y="45">source node</text>
+            <rect class="row-w" x="474" y="60" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="482" y="77">1. codec AEAD decrypt</text>
+            <rect class="row-r" x="474" y="92" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="482" y="109">2. decrypt fields/batch</text>
+            <rect class="row" x="474" y="124" width="176" height="26" rx="4"/>
+            <text class="t-sm" x="482" y="141">3. original Arrow types</text>
         </g>
         <g class="anim anim-4">
             <path class="ln" d="M0 182 H660"/>
@@ -157,7 +159,7 @@ Connectors that speak TLS share `rustls` with the `ring` crypto provider and kee
 | `peer` | `config.tls` on source and sink | `client_ca_file` + client `cert_file`/`key_file` | [Peer](@/service/connectors/peer.md) |
 | `tcp` | `config.tls` on source and sink | `client_ca_file` + client `cert_file`/`key_file` | [TCP](@/service/connectors/tcp.md) |
 | `http` / `http-listen` | `config.tls` (`cert_file`, `key_file`, optional `client_ca_file` on listener) | `client_ca_file` + client `cert_file`/`key_file` | [HTTP](@/service/connectors/http.md) |
-| `otlp-metrics` | `config.tls` or `config.mode.tls` | `client_ca_file` + client `cert_file`/`key_file` | [OTLP metrics](@/service/connectors/otlp-metrics.md) |
+| `otlp-metrics` / `otlp-logs` / `otlp-traces` | `config.tls` or `config.mode.tls` | `client_ca_file` + client `cert_file`/`key_file` | [OTLP metrics](@/service/connectors/otlp-metrics.md), [OTLP logs](@/service/connectors/otlp-logs.md), [OTLP traces](@/service/connectors/otlp-traces.md) |
 | `postgresql` | `connection.sslmode`, `sslrootcert`, `sslcert`, `sslkey` | client cert + `verify-ca` / `verify-full` | [PostgreSQL](@/service/connectors/postgresql.md) |
 | `mariadb` / MySQL | `connection.ssl_mode`, `ssl_ca` | TLS identity verification | [MariaDB](@/service/connectors/mariadb.md) |
 | `nats` | `connection.tls_*` and `tls_first` | client cert + CA verification | [NATS](@/service/connectors/nats.md) |

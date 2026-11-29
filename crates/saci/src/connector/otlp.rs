@@ -1,14 +1,15 @@
-//! The OTLP connector: an OpenTelemetry metrics [`Source`] and
-//! [`Sink`] for SACI.
+//! The OTLP connector (`otlp-metrics`, `otlp-logs`, `otlp-traces`):
+//! OpenTelemetry signals over OTLP/HTTP.
 //!
 //! [`Source`]: crate::io::Source
 //! [`Sink`]: crate::io::Sink
 //!
-//! `OtlpMetricsSource` reads OTLP/HTTP metrics into Arrow rows, either
-//! by listening for requests or by reading a url; `OtlpMetricsSink`
-//! posts the rows of a batch back as one OTLP/HTTP request. Both speak
-//! Protobuf and JSON, and neither resolves a codec: an OTLP request is
-//! the wire format, so the connector owns its own decoding and encoding.
+//! `OtlpMetricsSource`, `OtlpLogsSource`, and `OtlpTracesSource` read
+//! OTLP/HTTP metrics, logs, and trace spans into Arrow rows, either by
+//! listening for requests or by reading a url; `OtlpMetricsSink`,
+//! `OtlpLogsSink`, and `OtlpTracesSink` post batches back out as OTLP/HTTP
+//! requests. All six speak Protobuf and JSON with no external codec: an OTLP
+//! request is the wire format, so this module owns its decoding and encoding.
 //!
 //! # Source modes
 //!
@@ -53,17 +54,24 @@ pub const NAME: &str = "otlp-metrics";
 
 pub mod config;
 pub mod factory;
+pub mod logs;
 pub mod schema;
 pub mod sink;
 pub mod source;
+pub mod traces;
 
 pub use config::{
-    AuthConfig, Encoding, OtlpMetricsSinkConfig, OtlpMetricsSourceConfig, PullMode, PushMode,
+    AuthConfig, Encoding, OtlpLogsSinkConfig, OtlpLogsSourceConfig, OtlpMetricsSinkConfig,
+    OtlpMetricsSourceConfig, OtlpTracesSinkConfig, OtlpTracesSourceConfig, PullMode, PushMode,
     SourceMode,
 };
 pub use factory::OtlpMetricsConnector;
+pub use logs::{LOGS_NAME, OtlpLogsConnector, OtlpLogsSink, OtlpLogsSource, logs_schema};
 pub use sink::OtlpMetricsSink;
 pub use source::OtlpMetricsSource;
+pub use traces::{
+    OtlpTracesConnector, OtlpTracesSink, OtlpTracesSource, TRACES_NAME, traces_schema,
+};
 
 use std::sync::LazyLock;
 

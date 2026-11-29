@@ -1,15 +1,9 @@
-//! Serde-derived configuration for the S3 source and sink.
+//! Serde-derived configuration for the cloud object store (`s3`, `gcs`, `azure`)
+//! source and sink.
 //!
 //! Every struct and enum here carries `#[serde(deny_unknown_fields)]`: a key
 //! the connector cannot honour is a configuration error, not something to drop
-//! silently. `object_store`'s `AmazonS3Builder` is string-keyed, so the
-//! passthrough `options` table carries every option that is not a named key
-//! here, and an unrecognised key there is an error too.
-//!
-//! [`ConnectionConfig::build_store`] constructs the client and is the one
-//! place either half builds one. It is synchronous and opens no connection, so
-//! `saci-service validate` and a `serve` that cannot reach the endpoint stay
-//! load-time-safe: the first request happens inside `next_batch`/`write_batch`.
+//! silently.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -17,10 +11,34 @@ use std::sync::Arc;
 
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
+use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use serde::Deserialize;
 
 use crate::connector::SchemaFrom;
+use crate::connector::compression::FileCompression;
+use crate::connector::table_format::{TableFormatSinkConfig, TableFormatSourceConfig};
 use crate::error::SaciError;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Cloud object-store backend selected on [`ConnectionConfig`].
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectStoreProvider {
+    /// AWS S3 and S3-compatible services (MinIO, RustFS, R2, Ceph).
+    #[default]
+    #[serde(alias = "aws")]
+    S3,
+    /// Google Cloud Storage (`gs://`).
+    #[serde(alias = "gcp")]
+    Gcs,
+    /// Azure Blob Storage / Azure Data Lake Storage Gen2 (`abfs://` / `az://`).
+    #[serde(alias = "adls", alias = "azblob")]
+    Azure,
+}
 
 /// Typed server-side encryption configuration for S3 objects.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -49,52 +67,73 @@ pub enum S3EncryptionConfig {
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionConfig {
-    /// Bucket both halves address. Required; `object_store` has no bucket
-    /// creation API, so the bucket must already exist.
+    /// Cloud object store backend (`"s3"` default, `"gcs"`, or `"azure"`).
+    #[serde(default)]
+    pub provider: ObjectStoreProvider,
+    /// Bucket (S3/GCS) or container (Azure) name. Required.
     pub bucket: String,
     /// Service endpoint, for example `http://127.0.0.1:9000`. Absent uses the
-    /// AWS endpoint derived from `region`.
+    /// provider default endpoint.
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Region. Absent leaves `object_store`'s own `us-east-1` default, which is
-    /// what most S3-compatible services ignore anyway.
+    /// Region (S3).
     #[serde(default)]
     pub region: Option<String>,
-    /// Static access key. Absent relies on `from_env` or the service's own
-    /// credential resolution.
+    /// Static access key (S3).
     #[serde(default)]
     pub access_key_id: Option<String>,
-    /// Static secret key, paired with `access_key_id`.
+    /// Static secret key (S3), or fallback Azure access key.
     #[serde(default)]
     pub secret_access_key: Option<String>,
-    /// Session token for a short-lived credential, paired with the two above.
+    /// Session token for a short-lived credential (S3).
     #[serde(default)]
     pub session_token: Option<String>,
-    /// Permit plain HTTP. Required for a local S3-compatible server.
+    /// Permit plain HTTP. Required for a local emulator / S3-compatible server.
     #[serde(default)]
     pub allow_http: bool,
-    /// Address the bucket as `bucket.host` instead of `host/bucket`. Off by
-    /// default: path style is what an S3-compatible service on a bare host or
-    /// IP needs.
+    /// Address S3 bucket as `bucket.host` instead of `host/bucket`.
     #[serde(default)]
     pub virtual_hosted_style: bool,
     /// Send unsigned requests and fetch no credentials, for a public bucket.
     #[serde(default)]
     pub skip_signature: bool,
-    /// Seed the builder from the `AWS_*` environment variables first, which is
-    /// how the IMDS, ECS, EKS and web-identity credential paths are reached.
+    /// Seed the builder from environment variables first.
     #[serde(default)]
     pub from_env: bool,
-    /// Typed server-side encryption settings (`sse_s3`, `sse_kms`, `sse_c`).
+    /// Typed S3 server-side encryption settings (`sse_s3`, `sse_kms`, `sse_c`).
     #[serde(default)]
     pub encryption: Option<Box<S3EncryptionConfig>>,
-    /// Every remaining `object_store` S3 or HTTP-client option, by its own
-    /// name: `unsigned_payload`, `checksum_algorithm`, `conditional_put`,
-    /// `copy_if_not_exists`, `request_payer`, `disable_tagging`, `s3_express`,
-    /// `sse_kms_key_id`, `role_arn`, `web_identity_token_file`, `timeout`,
-    /// `connect_timeout`, `pool_idle_timeout`, `proxy_url`,
-    /// `allow_invalid_certificates`, `http2_only`, `user_agent`, ... An
-    /// unrecognised key is a configuration error naming it.
+    /// GCS service-account JSON key file path.
+    #[serde(default)]
+    pub service_account_path: Option<String>,
+    /// GCS service-account JSON key contents.
+    #[serde(default)]
+    pub service_account_key: Option<String>,
+    /// GCS application default credentials path/value.
+    #[serde(default)]
+    pub application_credentials: Option<String>,
+    /// Azure storage account name.
+    #[serde(default)]
+    pub account_name: Option<String>,
+    /// Azure storage account access key.
+    #[serde(default)]
+    pub access_key: Option<String>,
+    /// Azure SAS token query string (e.g., `"sv=2022-11-02&ss=b..."`).
+    #[serde(default)]
+    pub sas_token: Option<String>,
+    /// Azure service principal client ID.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Azure service principal client secret.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Azure AD tenant ID.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    /// Connect to local Azurite Azure Storage emulator.
+    #[serde(default)]
+    pub use_emulator: bool,
+    /// Every remaining provider-specific `object_store` option by name.
     #[serde(default)]
     pub options: BTreeMap<String, String>,
 }
@@ -103,24 +142,61 @@ impl ConnectionConfig {
     /// Build the object client both halves share.
     ///
     /// Synchronous and opens no connection: construction never touches the
-    /// network, so a `serve` that cannot reach the endpoint fails on the first
-    /// `next_batch`/`write_batch`, not at load time.
-    ///
-    /// `what` names the half in error messages ("S3Source"/"S3Sink").
+    /// network, so `saci-service validate` and `serve` remain load-time safe.
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] when an `options` key is not an
-    /// `object_store` option, or when the builder rejects the combined
+    /// Returns [`SaciError::Configuration`] when an `options` key is not valid
+    /// for the selected `provider`, or when the builder rejects the combined
     /// settings.
     pub fn build_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
+        self.validate_provider_fields(what)?;
+        match self.provider {
+            ObjectStoreProvider::S3 => self.build_s3_store(what),
+            ObjectStoreProvider::Gcs => self.build_gcs_store(what),
+            ObjectStoreProvider::Azure => self.build_azure_store(what),
+        }
+    }
+
+    fn validate_provider_fields(&self, what: &str) -> Result<(), SaciError> {
+        if self.provider != ObjectStoreProvider::S3 && self.encryption.is_some() {
+            return Err(SaciError::configuration(format!(
+                "{what}: connection.encryption (S3 SSE) is only supported with provider=\"s3\""
+            )));
+        }
+        if self.provider != ObjectStoreProvider::Gcs
+            && (self.service_account_path.is_some()
+                || self.service_account_key.is_some()
+                || self.application_credentials.is_some())
+        {
+            return Err(SaciError::configuration(format!(
+                "{what}: GCS credentials (service_account_path, service_account_key, \
+                 application_credentials) require provider=\"gcs\""
+            )));
+        }
+        if self.provider != ObjectStoreProvider::Azure
+            && (self.account_name.is_some()
+                || self.access_key.is_some()
+                || self.sas_token.is_some()
+                || self.client_id.is_some()
+                || self.client_secret.is_some()
+                || self.tenant_id.is_some()
+                || self.use_emulator)
+        {
+            return Err(SaciError::configuration(format!(
+                "{what}: Azure connection fields (account_name, access_key, sas_token, client_id, \
+                 client_secret, tenant_id, use_emulator) require provider=\"azure\""
+            )));
+        }
+        Ok(())
+    }
+
+    fn build_s3_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
         let mut builder = if self.from_env {
             AmazonS3Builder::from_env()
         } else {
             AmazonS3Builder::new()
         };
-        // The passthrough first, so a named key below wins over the same key
-        // spelled into `options`.
         for (key, value) in &self.options {
             let key = AmazonS3ConfigKey::from_str(key).map_err(|e| {
                 SaciError::configuration(format!("{what}: unknown connection option '{key}': {e}"))
@@ -150,6 +226,119 @@ impl ConnectionConfig {
             .with_allow_http(self.allow_http)
             .with_virtual_hosted_style_request(self.virtual_hosted_style)
             .with_skip_signature(self.skip_signature)
+            .build()
+            .map_err(|e| SaciError::configuration(format!("{what}: {e}")))?;
+        Ok(Arc::new(store))
+    }
+
+    fn build_gcs_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
+        if self.encryption.is_some() {
+            return Err(SaciError::configuration(format!(
+                "{what}: connection.encryption (S3 SSE) is not supported with provider=\"gcs\""
+            )));
+        }
+        let mut builder = if self.from_env {
+            GoogleCloudStorageBuilder::from_env()
+        } else {
+            GoogleCloudStorageBuilder::new()
+        };
+        for (key, value) in &self.options {
+            let key = GoogleConfigKey::from_str(key).map_err(|e| {
+                SaciError::configuration(format!(
+                    "{what}: unknown GCS connection option '{key}': {e}"
+                ))
+            })?;
+            builder = builder.with_config(key, value);
+        }
+        builder = builder
+            .with_bucket_name(&self.bucket)
+            .with_skip_signature(self.skip_signature);
+        if let Some(endpoint) = &self.endpoint {
+            builder = builder.with_base_url(endpoint);
+        }
+        if let Some(path) = &self.service_account_path {
+            builder = builder.with_service_account_path(path);
+        }
+        if let Some(key) = &self.service_account_key {
+            builder = builder.with_service_account_key(key);
+        }
+        if let Some(creds) = &self.application_credentials {
+            builder = builder.with_config(GoogleConfigKey::ApplicationCredentials, creds);
+        }
+        if self.allow_http {
+            builder = builder.with_config(
+                GoogleConfigKey::Client(object_store::ClientConfigKey::AllowHttp),
+                "true",
+            );
+        }
+        let store = builder
+            .build()
+            .map_err(|e| SaciError::configuration(format!("{what}: {e}")))?;
+        Ok(Arc::new(store))
+    }
+
+    fn build_azure_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
+        if self.encryption.is_some() {
+            return Err(SaciError::configuration(format!(
+                "{what}: connection.encryption (S3 SSE) is not supported with provider=\"azure\""
+            )));
+        }
+        let mut builder = if self.from_env {
+            MicrosoftAzureBuilder::from_env()
+        } else {
+            MicrosoftAzureBuilder::new()
+        };
+        for (key, value) in &self.options {
+            let key = AzureConfigKey::from_str(key).map_err(|e| {
+                SaciError::configuration(format!(
+                    "{what}: unknown Azure connection option '{key}': {e}"
+                ))
+            })?;
+            builder = builder.with_config(key, value);
+        }
+        builder = builder
+            .with_container_name(&self.bucket)
+            .with_allow_http(self.allow_http)
+            .with_skip_signature(self.skip_signature)
+            .with_use_emulator(self.use_emulator);
+        if let Some(endpoint) = &self.endpoint {
+            builder = builder.with_endpoint(endpoint.clone());
+        }
+        if let Some(account) = &self.account_name {
+            builder = builder.with_account(account);
+        }
+        if let Some(key) = self
+            .access_key
+            .as_deref()
+            .or(self.secret_access_key.as_deref())
+        {
+            builder = builder.with_access_key(key);
+        }
+        if let Some(sas) = &self.sas_token {
+            let pairs: Vec<(String, String)> = sas
+                .trim_start_matches('?')
+                .split('&')
+                .filter(|seg| !seg.is_empty())
+                .filter_map(|seg| seg.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            if pairs.is_empty() {
+                return Err(SaciError::configuration(format!(
+                    "{what}: connection.sas_token must contain key=value pairs"
+                )));
+            }
+            builder = builder.with_sas_authorization(pairs);
+        }
+        if let Some(cid) = &self.client_id {
+            builder = builder.with_client_id(cid);
+        }
+        if let Some(csec) = &self.client_secret {
+            builder = builder.with_client_secret(csec);
+        }
+        if let Some(tid) = &self.tenant_id {
+            builder = builder.with_tenant_id(tid);
+        }
+        let store = builder
             .build()
             .map_err(|e| SaciError::configuration(format!("{what}: {e}")))?;
         Ok(Arc::new(store))
@@ -247,20 +436,29 @@ fn apply_s3_encryption(
 }
 
 /// Configuration for [`crate::connector::s3::source::S3Source`].
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct S3SourceConfig {
     /// Endpoint, credentials and client options.
     pub connection: ConnectionConfig,
     /// Path prefix listed, `orders/2026` style. Empty lists the whole bucket.
-    /// Handed verbatim to the service's list API, so it is a byte prefix:
-    /// `orders` also matches `orders-old/a.csv`. Name prefixes with a trailing
-    /// slash to stay inside one directory.
     #[serde(default)]
     pub prefix: String,
     /// Where the Arrow schema handed to the format comes from.
     #[serde(default)]
     pub schema_from: SchemaFrom,
+    /// Transparent decompression (`none`, `auto`, `gzip`, `zstd`, `br`).
+    #[serde(default)]
+    pub compression: FileCompression,
+    /// Extract Hive-style `col=val` key segments into columns.
+    #[serde(default)]
+    pub hive_partitioning: bool,
+    /// Optional SQL predicate over Hive partition columns or table stats.
+    #[serde(default)]
+    pub partition_filter: Option<String>,
+    /// Optional open lakehouse table format (`delta` or `iceberg`).
+    #[serde(default)]
+    pub table_format: Option<TableFormatSourceConfig>,
 }
 
 /// Configuration for [`crate::connector::s3::sink::S3Sink`].
@@ -272,36 +470,50 @@ pub struct S3SinkConfig {
     /// Path prefix every written object lands under.
     #[serde(default)]
     pub prefix: String,
-    /// Appended to the generated key, `.csv` style. The format is never
-    /// inferred, so nothing is appended by default.
+    /// Appended to the generated key, `.csv` style.
     #[serde(default)]
     pub suffix: String,
     /// The row/byte/age thresholds that close the open object.
     #[serde(default)]
     pub flush: Flush,
+    /// Transparent compression (`none`, `auto`, `gzip`, `zstd`, `br`).
+    #[serde(default)]
+    pub compression: FileCompression,
+    /// Data-driven Hive partition columns (for example `"dt"` or `"dt" "country"`).
+    #[serde(default, deserialize_with = "crate::config::one_or_many")]
+    pub partition_by: Vec<String>,
+    /// Whether partition columns remain inside uploaded objects (default `true`).
+    #[serde(default = "default_true")]
+    pub include_partition_columns: bool,
+    /// Optional open lakehouse table format (`delta` or `iceberg`).
+    #[serde(default)]
+    pub table_format: Option<TableFormatSinkConfig>,
+}
+
+impl Default for S3SinkConfig {
+    fn default() -> Self {
+        Self {
+            connection: ConnectionConfig::default(),
+            prefix: String::new(),
+            suffix: String::new(),
+            flush: Flush::default(),
+            compression: FileCompression::default(),
+            partition_by: Vec::new(),
+            include_partition_columns: true,
+            table_format: None,
+        }
+    }
 }
 
 /// How much this sink accumulates, or how long it waits, before it writes the
 /// open object to S3.
-///
-/// Whichever threshold fires first closes the open object, uploads it, and
-/// opens the next one. `0` disables a threshold; all three at `0` means the
-/// sink writes exactly one object, at `finish`.
-///
-/// `max_rows` and `max_bytes` are checked once per `write_batch`, after the
-/// batch is written. `max_age_ms` is driven by the sink's own ticker task, so a
-/// sink that stops receiving batches still writes what it holds — that is the
-/// point of the knob, and a lazy check inside `write_batch` would not do it.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Flush {
     /// Rows accumulated into the open object.
     #[serde(default = "default_flush_max_rows")]
     pub max_rows: usize,
-    /// Encoded bytes accumulated into the open object. A format that buffers
-    /// internally (parquet's row group) reports less than it has accepted, so
-    /// this is a floor on the object size, not a ceiling. Non-zero by default
-    /// because the open object lives in memory.
+    /// Encoded bytes accumulated into the open object.
     #[serde(default = "default_flush_max_bytes")]
     pub max_bytes: usize,
     /// Wall-clock milliseconds since the open object took its first batch.
@@ -309,8 +521,6 @@ pub struct Flush {
     pub max_age_ms: u64,
 }
 
-// The `Default` impl returns the same three values as the serde defaults, so
-// an absent `flush` node and an empty one agree.
 impl Default for Flush {
     fn default() -> Self {
         Self {
@@ -359,10 +569,15 @@ mod tests {
         assert_eq!(sink.flush, Flush::default());
         assert_eq!(sink.prefix, "");
         assert_eq!(sink.suffix, "");
+        assert_eq!(sink.compression, FileCompression::None);
+        assert!(sink.partition_by.is_empty());
+        assert!(sink.include_partition_columns);
         let src = S3SourceConfig::deserialize(config(r#"connection { bucket "b" }"#))
             .expect("source config parses");
         assert_eq!(src.schema_from, SchemaFrom::Config);
         assert_eq!(src.prefix, "");
+        assert_eq!(src.compression, FileCompression::None);
+        assert!(!src.hive_partitioning);
     }
 
     #[test]
@@ -413,6 +628,29 @@ mod tests {
     }
 
     #[test]
+    fn gcs_and_azure_providers_build_request_free() {
+        let gcs = ConnectionConfig::deserialize(config(
+            r#"provider "gcs"
+               bucket "gcs-bucket"
+               endpoint "http://127.0.0.1:4443"
+               allow_http #true
+               skip_signature #true"#,
+        ))
+        .expect("gcs parses");
+        gcs.build_store("S3Source").expect("gcs store builds");
+
+        let az = ConnectionConfig::deserialize(config(
+            r#"provider "azure"
+               bucket "az-container"
+               account_name "devstoreaccount1"
+               use_emulator #true
+               allow_http #true"#,
+        ))
+        .expect("azure parses");
+        az.build_store("S3Sink").expect("azure store builds");
+    }
+
+    #[test]
     fn typed_s3_encryption_modes_parse_and_validate() {
         for kdl in [
             r#"bucket "b"
@@ -434,5 +672,33 @@ mod tests {
         let err = bad.build_store("S3Sink").expect_err("short key refused");
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("32 bytes"), "got: {err}");
+
+        let s3_sink =
+            S3SinkConfig::deserialize(config("connection { bucket \"b\" }\npartition_by \"dt\"\n"))
+                .expect("single partition_by parses");
+        assert_eq!(s3_sink.partition_by, vec!["dt"]);
+
+        let gcs_on_s3 = ConnectionConfig::deserialize(config(
+            r#"bucket "b"
+               service_account_path "/tmp/sa.json""#,
+        ))
+        .expect("parses");
+        let err = gcs_on_s3
+            .build_store("S3Source")
+            .expect_err("GCS creds on S3 refused");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("provider=\"gcs\""), "got: {err}");
+
+        let azure_on_gcs = ConnectionConfig::deserialize(config(
+            r#"provider "gcs"
+               bucket "b"
+               account_name "acct""#,
+        ))
+        .expect("parses");
+        let err = azure_on_gcs
+            .build_store("S3Sink")
+            .expect_err("Azure fields on GCS refused");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("provider=\"azure\""), "got: {err}");
     }
 }

@@ -1,6 +1,6 @@
 +++
 title = "Run modes and persistence"
-description = "One pass, a paced loop, or a live stream, and what a restart resumes."
+description = "One pass, a paced interval, a cron schedule, a live stream, per-workflow overrides, and what a restart resumes."
 template = "page.html"
 weight = 2
 +++
@@ -17,8 +17,8 @@ stop. A `store "redb"` block decides what a restart picks up.
             writes every sink, then publishes a counter snapshot that the status endpoint
             reports. A control-plane timer box labelled run sits under the loop and
             feeds the arrow back to the sources: continuous waits 100 milliseconds,
-            interval waits every_ms, once never returns, and stream replaces the
-            loop with one pass per arriving chunk.
+            interval waits every_ms, cron waits for the next matching wall-clock tick,
+            once never returns, and stream replaces the loop with one pass per arriving chunk.
         </desc>
         <g class="anim anim-1">
             <rect class="blk blk-data" x="0" y="44" width="130" height="56" rx="8"/>
@@ -52,7 +52,7 @@ stop. A `store "redb"` block decides what a restart picks up.
         <g class="anim anim-4">
             <rect class="blk blk-ctl" x="170" y="136" width="310" height="52" rx="8"/>
             <text class="t-lbl t-ctl" x="182" y="158">run</text>
-            <text class="t-sm" x="182" y="176">continuous &middot; once &middot; interval &middot; stream</text>
+            <text class="t-sm" x="182" y="176">continuous &middot; once &middot; interval &middot; cron &middot; stream</text>
             <path class="arw arw-ctl" d="M590 100 V162 H484" marker-end="url(#svc-rm-c)"/>
             <path class="arw arw-ctl" d="M166 162 H70 V104" marker-end="url(#svc-rm-c)"/>
             <text class="t-sm" x="0" y="216">A pass that ended backlogged re-enters at once, so the wait is an idle cadence.</text>
@@ -84,13 +84,57 @@ of the pass.
 | `run` | Between passes | Extra key | Pick it for |
 |---|---|---|---|
 | `"continuous"` | wait 100 ms, walk the graph again. The default. | none | a poller that should keep up with whatever arrives |
-| `"once"` | exit after the first pass | none | a cron entry, a backfill, a test harness |
+| `"once"` | exit after the first pass | none | an ad-hoc job, a backfill, a test harness |
 | `"interval"` | wait `every_ms`, then again | `every_ms` | a scheduled drain of a file, a table or an endpoint |
+| `"cron"` | wait until the next matching cron tick | `expr` (or `schedule`), optional `timezone` | wall-clock schedules in UTC, fixed offsets, or IANA timezones |
 | `"stream"` | no passes: one pass per arriving chunk | none | a live source, and any workload with a latency target |
 
-```kdl,name=Run the workflow every five seconds
-run "interval" every_ms=5000
+```kdl,name=Run on a cron schedule in a named timezone, or every five seconds
+// Wait until the next matching wall-clock tick (America/New_York handles DST).
+run "cron" expr="0 */15 * * *" timezone="America/New_York"
+
+// Or pace idle polls with a fixed millisecond interval:
+// run "interval" every_ms=5000
 ```
+
+`cron` accepts standard 5-field (`min hour dom month dow`) or 6-field
+(`sec min hour dom month dow`) expressions as well as the standard macros
+(`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
+`@hourly`). `timezone` defaults to `"UTC"` and accepts `"UTC"`, `"GMT"`, `"Z"`,
+fixed offsets such as `"+02:00"` or `"-05:00"`, built-in IANA DST zones, and on
+Unix any zone under `/usr/share/zoneinfo`. When a pass runs past the next tick,
+the runner catches up cleanly on the next future match rather than stacking
+overlapping passes.
+
+### Per-workflow run mode overrides
+
+A top-level `run` sets the default for the service, and any standalone
+`workflow` block can declare its own `run` child to override it. One process
+can therefore drive a `"stream"` Kafka workflow alongside a `"cron"` or
+`"interval"` batch workflow:
+
+```kdl,name=Mix stream and cron workflows in one standalone service
+mode "standalone"
+node id=1 data_dir="/var/lib/saci"
+run "stream"
+
+workflow "live_orders" {
+    // Inherits run "stream" from the top level.
+    source "in" connector="kafka" component="Order" codec="json" { /* ... */ }
+    sink "out" connector="file" component="Order" codec="json" { /* ... */ }
+    link from="in" to="out"
+}
+
+workflow "hourly_rollup" {
+    // Runs on its own cron cadence in the same process.
+    run "cron" expr="0 * * * *" timezone="UTC"
+    source "in" connector="file" component="Summary" codec="parquet" { /* ... */ }
+    sink "out" connector="s3" component="Summary" codec="parquet" { /* ... */ }
+    link from="in" to="out"
+}
+```
+
+Cluster mode refuses per-workflow `run` overrides (`workflow '<id>' cannot override 'run' in cluster mode`).
 
 The wait is skipped when a pass ends backlogged. A pass that spent its
 [flow-control](@/service/operate/flow-control.md) admission credit while a
@@ -195,9 +239,14 @@ What a restart picks up:
 
 | `run` | With no `store` block | With `store "redb"` |
 |---|---|---|
-| `"continuous"`, `"interval"` | every source starts from the beginning | every source still starts from the beginning, because no cursor is written in a batch mode; processor state resumes only with `batch_resume #true` |
+| `"continuous"`, `"interval"`, `"cron"` | every source starts from the beginning | every source still starts from the beginning, because no cursor is written in a batch mode; processor state resumes only with `batch_resume #true` |
 | `"once"` | the pass starts from the beginning | the same for the pass, and the same `batch_resume` rule for state |
 | `"stream"` | cursors and state live in memory and are lost | both are written as items flow, whatever `batch_resume` says: a processor resumes from its last checkpoint, and a source resumes wherever its own connector does |
+
+`store "redb"` also keeps a bounded timestamped history of source cursors and
+processor priors, so you can roll a standalone workflow back to an earlier
+checkpoint with `saci-service cursor reset` or `POST /api/workflows/{id}/cursors/reset`.
+See [Workflow lifecycle](@/service/operate/workflows.md#6-historical-backfills-and-cursor-time-travel).
 
 A processor node declaring a `window` block carries its state across passes in
 memory whatever `store` says, because that is what makes its accumulator
@@ -228,8 +277,10 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| leading argument | string | `"continuous"` | `"continuous"`, `"once"`, `"interval"` or `"stream"` |
+| leading argument | string | `"continuous"` | `"continuous"`, `"once"`, `"interval"`, `"cron"` or `"stream"` |
 | `every_ms` | integer | required with `"interval"` | the idle wait between passes in milliseconds; omitting it under that kind fails the parse, and any other kind refuses it |
+| `expr` (alias `schedule`) | string | required with `"cron"` | 5-field or 6-field cron expression, or `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly` |
+| `timezone` | string | `"UTC"` | `"UTC"`, `"GMT"`, `"Z"`, `+HH:MM`/`-HH:MM` fixed offset, built-in IANA DST zone, or Unix `/usr/share/zoneinfo` zone name; only accepted with `"cron"` |
 
 ### store
 
@@ -237,15 +288,19 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 |---|---|---|---|
 | leading argument | string | required | the store kind, and `"redb"` is the only one |
 | `path` | string | required | the file, created on first use; must not be empty |
-| `batch_resume` | boolean | `#false` | carry the processor state across `"continuous"`, `"interval"` and `"once"` passes: read back at startup, written after each pass |
+| `batch_resume` | boolean | `#false` | carry the processor state across `"continuous"`, `"interval"`, `"cron"` and `"once"` passes: read back at startup, written after each pass |
 
 ## When it refuses to start
 
 | Message | What to change |
 |---|---|
-| `source connector 'tcp' never reaches EOF; it requires standalone mode with run "stream"` | Set `run "stream"`, or give that source a config that ends (`stop_at_end #true` on `nats` and `kafka`, and on an `otlp-metrics` source in its pull mode). |
+| `source connector 'tcp' never reaches EOF; it requires standalone mode with run "stream"` | Set `run "stream"` (at top level or on that `workflow`), or give that source a config that ends (`stop_at_end #true` on `nats`, `kafka`, and `otlp-*` pull sources). |
 | `stream run mode requires at least one 'source' node (0) declared` | Declare a `source` in the workflow, or pick another run kind. |
 | `run "interval" needs every_ms` | Add `every_ms=N` to the `run` node. |
+| `run "cron" needs expr="..."` | Add `expr="..."` (or `schedule="..."`) to `run "cron"`. |
+| `run "cron": specify either expr or schedule, not both` | Keep one of `expr` or `schedule`. |
+| `run "cron": unknown or unsupported timezone '...'` | Pass `"UTC"`, a fixed offset like `"+02:00"`, or a valid IANA zone name. |
+| `workflow 'orders' cannot override 'run' in cluster mode` | Remove `run` from inside the `workflow` block when `mode "cluster"` is active. |
 | `mode "cluster" takes no run node` | Delete the `run` node; a cluster node runs as fast as work arrives. |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block; a cluster node persists under `node.data_dir`. |
 | `store redb: path must not be empty` | Give `path` a real file path. |

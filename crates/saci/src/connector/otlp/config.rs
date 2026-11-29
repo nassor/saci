@@ -14,6 +14,12 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:4318";
 /// The OTLP/HTTP path one body of metrics is posted to.
 pub const DEFAULT_PATH: &str = "/v1/metrics";
 
+/// The OTLP/HTTP path one body of logs is posted to.
+pub const DEFAULT_LOGS_PATH: &str = "/v1/logs";
+
+/// The OTLP/HTTP path one body of traces is posted to.
+pub const DEFAULT_TRACES_PATH: &str = "/v1/traces";
+
 /// How many requests may wait for the runner before a sender waits with them.
 pub const DEFAULT_BUFFER: usize = 64;
 
@@ -165,6 +171,14 @@ impl OtlpMetricsSourceConfig {
     /// Returns [`SaciError::Configuration`] when a shorthand key and a `mode`
     /// block are both present, or when a value is not usable.
     pub fn resolve_mode(&self, what: &str) -> Result<SourceMode, SaciError> {
+        self.resolve_mode_with_default(what, DEFAULT_PATH)
+    }
+
+    pub(crate) fn resolve_mode_with_default(
+        &self,
+        what: &str,
+        default_path: &str,
+    ) -> Result<SourceMode, SaciError> {
         let shorthand = self.bind.is_some()
             || self.path.is_some()
             || self.auth.is_some()
@@ -184,59 +198,167 @@ impl OtlpMetricsSourceConfig {
             Some(mode) => mode.clone(),
             None => SourceMode::Push(PushMode {
                 bind: self.bind.clone().unwrap_or_else(default_bind),
-                path: self.path.clone().unwrap_or_else(default_path),
+                path: self
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| default_path.to_string()),
                 buffer: self.buffer.unwrap_or(DEFAULT_BUFFER).max(1),
                 auth: self.auth.clone(),
                 max_body_bytes: self.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
                 tls: self.tls.clone(),
             }),
         };
-        match &mode {
-            SourceMode::Push(push) => {
-                if push.buffer == 0 {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.buffer must be at least 1"
-                    )));
-                }
-                if push.max_body_bytes == 0 {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.max_body_bytes must be at least 1"
-                    )));
-                }
-                if let Some(auth) = &push.auth
-                    && auth.bearer.is_empty()
-                {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.auth.bearer must not be empty"
-                    )));
-                }
-                if !push.path.starts_with('/') {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.path must start with '/', and it is '{}'",
-                        push.path
-                    )));
-                }
+        validate_source_mode(what, &mode)?;
+        Ok(mode)
+    }
+}
+
+pub(crate) fn validate_source_mode(what: &str, mode: &SourceMode) -> Result<(), SaciError> {
+    match mode {
+        SourceMode::Push(push) => {
+            if push.buffer == 0 {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.buffer must be at least 1"
+                )));
             }
-            SourceMode::Pull(pull) => {
-                if !pull.url.starts_with("http://") && !pull.url.starts_with("https://") {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.url must start with 'http://' or 'https://', and it is '{}'",
-                        pull.url
-                    )));
-                }
-                if pull.interval_ms == 0 && !pull.stop_at_end {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.interval_ms must be at least 1 when the pull mode repeats"
-                    )));
-                }
-                if pull.max_body_bytes == 0 {
-                    return Err(SaciError::configuration(format!(
-                        "{what}: mode.max_body_bytes must be at least 1"
-                    )));
-                }
+            if push.max_body_bytes == 0 {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.max_body_bytes must be at least 1"
+                )));
+            }
+            if let Some(auth) = &push.auth
+                && auth.bearer.is_empty()
+            {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.auth.bearer must not be empty"
+                )));
+            }
+            if !push.path.starts_with('/') {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.path must start with '/', and it is '{}'",
+                    push.path
+                )));
             }
         }
-        Ok(mode)
+        SourceMode::Pull(pull) => {
+            if !pull.url.starts_with("http://") && !pull.url.starts_with("https://") {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.url must start with 'http://' or 'https://', and it is '{}'",
+                    pull.url
+                )));
+            }
+            if pull.interval_ms == 0 && !pull.stop_at_end {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.interval_ms must be at least 1 when the pull mode repeats"
+                )));
+            }
+            if pull.max_body_bytes == 0 {
+                return Err(SaciError::configuration(format!(
+                    "{what}: mode.max_body_bytes must be at least 1"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Configuration for the OTLP logs source (`otlp-logs`).
+///
+/// Mirrors [`OtlpMetricsSourceConfig`] with default push path `"/v1/logs"`.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpLogsSourceConfig {
+    /// The listen address of the push mode, when no `mode` block is given.
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// The path of the push mode, when no `mode` block is given (default `"/v1/logs"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The read strategy. Absent means `push`.
+    #[serde(default)]
+    pub mode: Option<SourceMode>,
+    /// The bearer token of the push mode, when no `mode` block is given.
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    /// How many requests may wait for the runner, when no `mode` block is given.
+    #[serde(default)]
+    pub buffer: Option<usize>,
+    /// The largest body accepted, when no `mode` block is given.
+    #[serde(default)]
+    pub max_body_bytes: Option<usize>,
+    /// Optional TLS / mutual-TLS server configuration for push shorthand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ServerTlsConfig>,
+}
+
+impl OtlpLogsSourceConfig {
+    /// Resolve the effective push or pull mode, defaulting push `path` to `"/v1/logs"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when shorthand keys combine with `mode`
+    /// or a field fails validation.
+    pub fn resolve_mode(&self, what: &str) -> Result<SourceMode, SaciError> {
+        OtlpMetricsSourceConfig {
+            bind: self.bind.clone(),
+            path: self.path.clone(),
+            mode: self.mode.clone(),
+            auth: self.auth.clone(),
+            buffer: self.buffer,
+            max_body_bytes: self.max_body_bytes,
+            tls: self.tls.clone(),
+        }
+        .resolve_mode_with_default(what, DEFAULT_LOGS_PATH)
+    }
+}
+
+/// Configuration for the OTLP traces source (`otlp-traces`).
+///
+/// Mirrors [`OtlpMetricsSourceConfig`] with default push path `"/v1/traces"`.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpTracesSourceConfig {
+    /// The listen address of the push mode, when no `mode` block is given.
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// The path of the push mode, when no `mode` block is given (default `"/v1/traces"`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The read strategy. Absent means `push`.
+    #[serde(default)]
+    pub mode: Option<SourceMode>,
+    /// The bearer token of the push mode, when no `mode` block is given.
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+    /// How many requests may wait for the runner, when no `mode` block is given.
+    #[serde(default)]
+    pub buffer: Option<usize>,
+    /// The largest body accepted, when no `mode` block is given.
+    #[serde(default)]
+    pub max_body_bytes: Option<usize>,
+    /// Optional TLS / mutual-TLS server configuration for push shorthand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ServerTlsConfig>,
+}
+
+impl OtlpTracesSourceConfig {
+    /// Resolve the effective push or pull mode, defaulting push `path` to `"/v1/traces"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when shorthand keys combine with `mode`
+    /// or a field fails validation.
+    pub fn resolve_mode(&self, what: &str) -> Result<SourceMode, SaciError> {
+        OtlpMetricsSourceConfig {
+            bind: self.bind.clone(),
+            path: self.path.clone(),
+            mode: self.mode.clone(),
+            auth: self.auth.clone(),
+            buffer: self.buffer,
+            max_body_bytes: self.max_body_bytes,
+            tls: self.tls.clone(),
+        }
+        .resolve_mode_with_default(what, DEFAULT_TRACES_PATH)
     }
 }
 
@@ -279,30 +401,131 @@ impl OtlpMetricsSinkConfig {
     /// Returns [`SaciError::Configuration`] when `url` is not an HTTP url or a
     /// value is not usable.
     pub fn endpoint(&self, what: &str) -> Result<String, SaciError> {
-        if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
-            return Err(SaciError::configuration(format!(
-                "{what}: url must start with 'http://' or 'https://', and it is '{}'",
-                self.url
-            )));
-        }
-        if self.batch_rows == 0 {
-            return Err(SaciError::configuration(format!(
-                "{what}: batch_rows must be at least 1"
-            )));
-        }
-        if self.timeout_ms == 0 {
-            return Err(SaciError::configuration(format!(
-                "{what}: timeout_ms must be at least 1"
-            )));
-        }
-        let trimmed = self.url.trim_end_matches('/');
-        let endpoint = if trimmed.ends_with("/v1/metrics") {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed}{DEFAULT_PATH}")
-        };
-        Ok(endpoint)
+        resolve_sink_endpoint(
+            &self.url,
+            self.batch_rows,
+            self.timeout_ms,
+            DEFAULT_PATH,
+            what,
+        )
     }
+}
+
+/// Configuration for the OTLP logs sink (`otlp-logs`).
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpLogsSinkConfig {
+    /// Collector endpoint, or a base url to which `/v1/logs` is appended.
+    pub url: String,
+    /// Body encoding (`protobuf` or `json`).
+    #[serde(default)]
+    pub encoding: Encoding,
+    /// Headers to send with every export.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Request timeout in milliseconds (default `10_000`).
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Default `service.name` resource attribute when absent from a row.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    /// Maximum rows per export request (default `8_192`).
+    #[serde(default = "default_batch_rows")]
+    pub batch_rows: usize,
+    /// Optional TLS / mutual-TLS client configuration (`rustls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+}
+
+impl OtlpLogsSinkConfig {
+    /// Resolve the export URL, appending `/v1/logs` if only a base URL was given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when `url`, `batch_rows`, or `timeout_ms` is invalid.
+    pub fn endpoint(&self, what: &str) -> Result<String, SaciError> {
+        resolve_sink_endpoint(
+            &self.url,
+            self.batch_rows,
+            self.timeout_ms,
+            DEFAULT_LOGS_PATH,
+            what,
+        )
+    }
+}
+
+/// Configuration for the OTLP traces sink (`otlp-traces`).
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpTracesSinkConfig {
+    /// Collector endpoint, or a base url to which `/v1/traces` is appended.
+    pub url: String,
+    /// Body encoding (`protobuf` or `json`).
+    #[serde(default)]
+    pub encoding: Encoding,
+    /// Headers to send with every export.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Request timeout in milliseconds (default `10_000`).
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Default `service.name` resource attribute when absent from a row.
+    #[serde(default)]
+    pub service_name: Option<String>,
+    /// Maximum rows per export request (default `8_192`).
+    #[serde(default = "default_batch_rows")]
+    pub batch_rows: usize,
+    /// Optional TLS / mutual-TLS client configuration (`rustls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+}
+
+impl OtlpTracesSinkConfig {
+    /// Resolve the export URL, appending `/v1/traces` if only a base URL was given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when `url`, `batch_rows`, or `timeout_ms` is invalid.
+    pub fn endpoint(&self, what: &str) -> Result<String, SaciError> {
+        resolve_sink_endpoint(
+            &self.url,
+            self.batch_rows,
+            self.timeout_ms,
+            DEFAULT_TRACES_PATH,
+            what,
+        )
+    }
+}
+
+pub(crate) fn resolve_sink_endpoint(
+    url: &str,
+    batch_rows: usize,
+    timeout_ms: u64,
+    default_path: &str,
+    what: &str,
+) -> Result<String, SaciError> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(SaciError::configuration(format!(
+            "{what}: url must start with 'http://' or 'https://', and it is '{url}'"
+        )));
+    }
+    if batch_rows == 0 {
+        return Err(SaciError::configuration(format!(
+            "{what}: batch_rows must be at least 1"
+        )));
+    }
+    if timeout_ms == 0 {
+        return Err(SaciError::configuration(format!(
+            "{what}: timeout_ms must be at least 1"
+        )));
+    }
+    let trimmed = url.trim_end_matches('/');
+    let endpoint = if trimmed.ends_with(default_path) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{default_path}")
+    };
+    Ok(endpoint)
 }
 
 fn default_bind() -> String {

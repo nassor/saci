@@ -1,6 +1,6 @@
 +++
 title = "The config file"
-description = "One KDL document describes the whole process: twelve top-level keys, the variables they can reference, and the command that proves the file."
+description = "One KDL document describes the whole process: fourteen top-level keys, the variables they can reference, and the command that proves the file."
 template = "section.html"
 sort_by = "weight"
 weight = 3
@@ -13,7 +13,7 @@ accepts is the file `serve` runs.
     <div class="dgm-scroll"><svg viewBox="0 0 660 168" role="img" aria-labelledby="svc-cfg-t svc-cfg-d">
         <title id="svc-cfg-t">One config file feeds validate, and the same file feeds serve</title>
         <desc id="svc-cfg-d">
-            The file saci.kdl carries twelve top-level keys. Running saci-service validate
+            The file saci.kdl carries fourteen top-level keys. Running saci-service validate
             against it parses the document, substitutes the environment placeholders and
             checks the workflow graph end to end, then exits, printing OK lines. Running
             saci-service serve against the same file does the same checks and then starts
@@ -25,7 +25,7 @@ accepts is the file `serve` runs.
             <rect class="hd hd-ctl" x="0" y="40" width="150" height="22" rx="8"/>
             <rect class="hd hd-ctl" x="0" y="54" width="150" height="8"/>
             <text class="t-lbl t-ctl" x="12" y="55">saci.kdl</text>
-            <text class="t-sm" x="12" y="80">twelve top-level keys</text>
+            <text class="t-sm" x="12" y="80">fourteen top-level keys</text>
             <text class="t-sm" x="12" y="98">one or more workflows</text>
             <path class="arw arw-ctl" d="M150 74 H186" marker-end="url(#svc-cfg-c)"/>
         </g>
@@ -75,12 +75,12 @@ mode "standalone"
 // value, so env substitution stays valid KDL.
 node id=1 name="saci-1" data_dir="/var/lib/saci/node-1"
 
-// "continuous" | "once" | "interval" every_ms=N | "stream"
+// "continuous" | "once" | "interval" every_ms=N | "cron" expr="..." | "stream"
 run "continuous"
 
 // The leading argument is the workflow id. Every node lives inside this block.
 workflow "orders" name="Orders" {
-    // codec, schema, source, wasm, plugin, sink and link nodes
+    // codec, schema, source, operator, wasm, plugin, sink and link nodes
 }
 
 // Names the file can reference. Wins over a same-named env var.
@@ -97,21 +97,23 @@ observability log_format="pretty" log_level="error"
 exactly one. Fill one in with
 [Workflows and links](@/service/config/workflows.md).
 
-## 2. The twelve top-level keys
+## 2. The fourteen top-level keys
 
 | Key | Holds | Default |
 |---|---|---|
 | `mode` | which runner: `"standalone"` or `"cluster"`; see [Running a cluster](@/service/operate/cluster.md) | required |
 | `node` | `id`, optional `name`, `data_dir`; see [Running a cluster](@/service/operate/cluster.md) | required |
-| `run` | how a standalone run paces itself; see [Run modes and persistence](@/service/config/run-modes.md) | `"continuous"` |
+| `run` | how a standalone run paces itself (`"continuous"`, `"once"`, `"interval"`, `"cron"`, or `"stream"`); see [Run modes and persistence](@/service/config/run-modes.md) | `"continuous"` |
 | `cluster` | the Raft settings and member list of a cluster node, required by `mode "cluster"`; see [Running a cluster](@/service/operate/cluster.md) | none |
-| `workflow` | the graph: `codec` nodes, `schema` nodes, sources, processors, sinks, links; see [Workflows and links](@/service/config/workflows.md) | required |
+| `workflow` | the graph: `codec` nodes, `schema` nodes, sources, `operator`/`wasm`/`plugin` processors, sinks, links, `dlq`, `schema_evolution`, and optional per-workflow `run`; see [Workflows and links](@/service/config/workflows.md) | required |
 | `store` | standalone persistence, a `store "redb"` block; see [Run modes and persistence](@/service/config/run-modes.md) | none |
 | `encryption` | keyring and default AEAD algorithm for encrypted codecs and nodes; see [Encryption and TLS](@/service/config/encryption.md) | none |
 | `http` | the control-plane address, `enabled`, and `control`; see [Logs, metrics and traces](@/service/operate/observability.md) and [Workflow lifecycle](@/service/operate/workflows.md) | `bind="0.0.0.0:8080"`, control on |
 | `observability` | log format and level, sampling, OTLP export, the in-process capture behind the dashboard; see [Logs, metrics and traces](@/service/operate/observability.md) | pretty at `error`, capture on |
 | `flow_control` | adaptive admission pacing and chunk sizing for every source; see [Flow control](@/service/operate/flow-control.md) | on, at hard-coded defaults |
 | `heal` | connector self-healing for every source and sink; see [Self-healing](@/service/operate/self-healing.md) | on, at defaults |
+| `alerts` | outbound webhook, Slack, and PagerDuty notifications on failures and dead letters; see [Outbound alerting](@/service/operate/observability.md#6-outbound-alerting) | none |
+| `lineage` | dataset and column-level lineage API plus OpenLineage v2 HTTP emission; see [OpenLineage data & column lineage](@/service/operate/observability.md#5-openlineage-data-column-lineage) | none |
 | `variables` | names usable as `${name}` anywhere in the file; step 3 below | none |
 
 Which `connector` names a source or a sink may use, and which codecs each one

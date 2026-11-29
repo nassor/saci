@@ -113,7 +113,9 @@ clone of the table (`without_fields`) and deserialize the rest with `deserialize
 the structs are `deny_unknown_fields`, a wrong type names its key, and a `0` for a `buffer` or size
 key is the error `{connector}: '{key}' must be at least 1` (`at_least_one`). The HTTP factory keeps
 its hand parser and refuses a key outside the role's list as `http: unknown key '{key}'`. The key
-sets: file source `path`, file sink `path` and `truncate`; tcp source `bind`, `buffer` (64) and
+sets: file source `path`, `glob`, `compression`, `hive_partitioning`, `partition_filter`, `watch`,
+and `table_format`, file sink `path`, `truncate`, `compression`, `partition_by`,
+`include_partition_columns`, `rotate`, and `table_format`; tcp source `bind`, `buffer` (64) and
 `max_frame_bytes` (8 MiB), tcp sink `connect`; udp source `bind`, `multicast_group` and `buffer`
 (64), udp sink `connect` (one or many), `broadcast`, `max_datagram_bytes` (65507, 1 to 65507) and
 `probe`; peer source `bind`, `buffer` (64) and `max_frame_bytes`, peer sink `connect` (one or many)
@@ -143,8 +145,17 @@ valid `field`.
   `Sink::pending_rows` reports the row backlog still queued, not the message count.
   `ChannelRegistry` is the name-keyed `ChannelBridge` pairing a sink in one workflow with a source
   in another.
-- `connector::file`: `FileSource`, `FileSink`, local-file IO, format from a codec.
-  `FileSink` makes `write_batch` exactly-once under `RetryingSink` and cancellation: it records
+- `connector::file`: `FileSource`, `FileSink`, local-file IO, format from a codec, transparent
+  compression (`compression` = `none` | `auto` | `gzip` | `zstd` | `br` via
+  `connector::compression::FileCompression`), globbing (`glob`), live directory `watch` (with
+  `poll_interval_ms`, `settle_ms`, `state_path`, `stop_at_end`), Hive-style directory partitioning
+  (`partition_by`, `include_partition_columns`, `hive_partitioning`, `partition_filter` via
+  `connector::partition`), file rotation (`rotate` = `max_rows`, `max_bytes`, `max_age_ms`,
+  `prefix`, `suffix`), and ACID lakehouse tables (`table_format` with `kind="delta"` or
+  `kind="iceberg"`, `write_mode="append"|"overwrite"|"merge"`, `merge_keys`, `schema_evolution`,
+  `compact_min_files`, `version`, `timestamp_as_of` via `connector::table_format`).
+  Single-file `FileSink` (including uncompressed `compression="auto"` paths) makes `write_batch`
+  exactly-once under `RetryingSink` and cancellation: it records
   the file length before each batch (`pending`), flushes (`BatchWriter::flush`) and syncs, and on
   any failure, or at the top of the next call after a dropped future, drops the writer and cuts
   the file back (`recover`). It reopens a writer when no batch has landed (cut to the batch's
@@ -154,7 +165,9 @@ valid `field`.
   stays `append`; the cut uses a second `write(true)` handle (Windows denies `set_len` on an
   append-only one). Writers write through `Counting`, and `recover` cuts only when the file length
   equals the pre-batch length plus the bytes counted, else another process appended: it leaves the
-  file and refuses later calls. A failed `finish` also refuses later calls.
+  file and refuses later calls. A failed `finish` also refuses later calls. `FileConnector::rebuild`
+  marks `MultiFileSink` (`partition_by`, `rotate`, `table_format`, or active compression),
+  `truncate=#true`, and sources as `Rebuild::No` so buffered rows or target streams are not lost.
 - `connector::http` (`http/listen.rs` holds the listener): `HttpSource`, `HttpSink`,
   `HttpListenSource` (connector `http-listen`): two halves that dial and one
   that listens, each decoded and encoded by a codec. `http_version` picks `"auto"`, `"1.1"`,
@@ -227,9 +240,12 @@ valid `field`.
   source's batch size key is `batch_rows`.
 - `connector::nats`: `NatsSource`, `NatsSink`, core subject pub/sub or JetStream, chosen by a
   mode node's `kind` key; the source's batch size key is `batch_rows`.
-- `connector::otlp` (connector `otlp-metrics`): `OtlpMetricsSource`,
-  `OtlpMetricsSink`, OTLP/HTTP metrics in and out, Protobuf or JSON, and no codec:
-  an OTLP request is the wire format, so the connector decodes and encodes it itself the way `peer`
+- `connector::otlp` (connectors `otlp-metrics`, `otlp-logs`, `otlp-traces`):
+  - `OtlpMetricsSource`/`OtlpMetricsSink` (`otlp-metrics`, `/v1/metrics`),
+  - `OtlpLogsSource`/`OtlpLogsSink` (`otlp-logs`, `/v1/logs`, `logs.rs`),
+  - `OtlpTracesSource`/`OtlpTracesSink` (`otlp-traces`, `/v1/traces`, `traces.rs`),
+  all speaking OTLP/HTTP Protobuf or JSON with no codec: an OTLP request is the wire format, so
+  the connector decodes and encodes it itself (`OtlpHttpSource` / `HttpExporter`) the way `peer`
   owns Arrow IPC. The mode enum is `otlp::SourceMode`.
   - Rows are the connector's Arrow view of OTLP, documented in its `schema` module.
     `schema::metrics_schema` is the ten-column canonical schema a source with no `field` lines
@@ -453,10 +469,12 @@ valid `field`.
     every key above the prefix region sorts ahead of the matching ones in reverse, so stopping
     there would reset the sequence and collide on the next write. `collect_keys` scans forward,
     where `break` on the first non-matching key is both correct and the early exit.
-- `connector::s3`: `S3Source`, `S3Sink`, any S3-compatible endpoint, timestamped object keys,
-  row/byte/age flush thresholds, and optional typed `connection.encryption` (`S3EncryptionConfig`:
-  `kind="sse_s3"`, `kind="sse_kms"` with optional `kms_key_id`, or `kind="sse_c"` with 32-byte
-  `customer_key_base64` / `customer_key_file`). The sink's open object (`Pending`) keeps its accepted batches and
+- `connector::s3`: `S3Source`, `S3Sink`, multi-cloud `object_store` backends (`connection.provider` =
+  `s3` | `gcs` | `azure`, with provider credentials and `S3EncryptionConfig` for S3 SSE-S3/SSE-KMS/SSE-C),
+  timestamped or Hive-partitioned (`partition_by`, `include_partition_columns`, `hive_partitioning`,
+  `partition_filter`) object keys, transparent compression (`compression` = `none` | `auto` | `gzip` |
+  `zstd` | `br`), optional Delta Lake / Apache Iceberg `table_format`, row/byte/age flush thresholds.
+  The sink's open object (`Pending`) keeps its accepted batches and
   treats the encoder as a cache of them: a failed `write_batch` does not keep its own batch
   (`RetryingSink` re-drives the same one), rows an earlier call accepted and a failed `finish` stay
   until a `put` answers `Ok`, and `seq` moves only then. `opened_at` is fixed once a `put` was
@@ -616,18 +634,18 @@ The peer link's integration binary is `crates/saci/tests/peer_round_trip.rs`, th
 `otlp_roundtrip.rs`.
 
 `crates/saci/tests/connector_matrix.rs` (`cargo xtask matrix`, the `matrix` nextest
-profile, `ci.yml`'s `connector_matrix_build` and `connector_matrix` jobs) covers 4320 cases, one
-per `{source connector, sink connector, byte format, processor runtime}` tuple over 16 source
-connectors and 15 sink connectors (`http-listen` serves the source role only, so the two
-dimensions are not one list), 6 formats (the five codecs plus the absence of one, for the
-seven connectors that carry `RecordBatch`es natively) and 3 processor runtimes (native pipeline,
-WASM component, native plugin), plus one maximal workflow declaring every node kind at once. One
-format applies to both the source and the sink of a case; the independent source-format x
-sink-format cross product (25920 cases) is deliberately not taken, because a mixed pair adds no
+profile, `ci.yml`'s `connector_matrix_build` and `connector_matrix` jobs) covers 5508 cases, one
+per `{source connector, sink connector, byte format, processor runtime}` tuple over 18 source
+connectors (`otlp-metrics`, `otlp-logs`, `otlp-traces` included) and 17 sink connectors (`http-listen`
+serves the source role only, so the two dimensions are not one list), 6 formats (the five codecs plus
+the absence of one, for the nine connectors that carry `RecordBatch`es natively) and 3 processor runtimes
+(native pipeline, WASM component, native plugin), plus one maximal workflow declaring every node
+kind at once. One format applies to both the source and the sink of a case; the independent
+source-format x sink-format cross product is deliberately not taken, because a mixed pair adds no
 connector or codec coverage over the two paired cases that already cover each half.
 
-The cases are split into 288 `#[ignore]`d tests, one per `{source, processor, format}` slice,
-named `live::<source>::<processor>::<format>` and each running its source against all 15 sinks,
+The cases are split into 324 `#[ignore]`d tests, one per `{source, processor, format}` slice,
+named `live::<source>::<processor>::<format>` and each running its source against all 17 sinks,
 plus `live::maximal::workflow`. The `live_slices!` macro generates them from three hand-written
 lists. nextest runs every test in its own process, so the slices run in parallel and a slice
 starts no container: `cargo xtask matrix` (`xtask/src/matrix.rs`) generates an ephemeral CA +

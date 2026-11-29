@@ -44,8 +44,8 @@ narrows the read to those columns.
             <rect class="hd hd-ctl" x="258" y="38" width="144" height="8"/>
             <text class="t-lbl" x="270" y="41">codec</text>
             <text class="t-sm t-ctl" x="270" y="62">format="parquet"</text>
-            <text class="t-sm" x="270" y="80">no config</text>
-            <text class="t-sm" x="270" y="96">snappy, fixed</text>
+            <text class="t-sm" x="270" y="80">config options</text>
+            <text class="t-sm" x="270" y="96">snappy default</text>
             <path class="arw arw-data" d="M254 86 H150" marker-end="url(#pq-a)"/>
             <text class="t-sm t-mid" x="202" y="104">encode</text>
         </g>
@@ -75,7 +75,7 @@ narrows the read to those columns.
 ## 1. Declare it
 
 <div class="code">
-<div class="code-cap"><span>KDL</span><em>no config, so the node is one line</em></div>
+<div class="code-cap"><span>KDL</span><em>Snappy defaults apply when options are omitted</em></div>
 
 ```kdl
 codec "pq" format="parquet"
@@ -123,7 +123,20 @@ it the same way.
 
 ## Every option
 
-None. Any key in the `config` table is refused: `parquet: unknown option '{key}'`.
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `compression` | string | `"snappy"` | `"uncompressed"`, `"snappy"`, `"gzip"`, `"lz4"`, `"brotli"`, or `"zstd"` |
+| `compression_level` | integer | none | codec-specific compression level (`gzip`, `brotli`, `zstd`) |
+| `max_row_group_size` | integer | `1048576` | maximum rows per row group |
+| `data_page_size_limit` | integer | `1048576` | target maximum data page size in bytes |
+| `dictionary_enabled` | bool | `#true` | enable dictionary encoding |
+| `bloom_filter_enabled` | bool | `#false` | write column bloom filters |
+| `bloom_filter_fpp` | float | `0.05` | false-positive probability for bloom filters |
+| `bloom_filter_ndv` | integer | none | expected distinct values hint for bloom filters |
+| `bloom_filter_columns` | string / list | none | restrict bloom filters to named columns |
+| `statistics_enabled` | string | `"page"` | `"none"`, `"chunk"`, or `"page"` |
+
+Any other key in the `config` table is refused: `parquet: unknown option '{key}'`.
 
 ## How it behaves
 
@@ -131,7 +144,7 @@ One message is one whole file, footer included. The magic bytes, the per-column 
 the footer come to about 470 bytes for a three-column row type before a single row is written, and
 every payload pays that again. A message transport carrying this format wants batches, not rows.
 
-Compression is always Snappy.
+Snappy compression is the default when `compression` is omitted.
 
 It is the one format that reports a row estimate, and only on the stream surface: opening the file
 sums the row counts in the footer's row-group metadata, so no data page is touched. A file with no
@@ -145,6 +158,9 @@ batch the window decoded.
 
 | Message | What to change |
 |---|---|
+| `parquet: unknown option '{key}'` | remove the unknown key or check `## Every option` |
+| `parquet: unknown compression '{name}' (...)` | use `uncompressed`, `snappy`, `gzip`, `brotli`, `lz4`, or `zstd` |
+| `parquet: bloom_filter_columns column '{col}' is not in schema` | name columns present in the sink's declared schema |
 | `parquet: declared column 'X' is not in the file (file columns: ...)` | name a column the file carries, or drop the declaration to read every column |
 | `FileSink config requires at least one 'field' entry` | declare `field` lines on the sink writing this format |
 

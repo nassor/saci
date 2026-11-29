@@ -263,6 +263,7 @@ async fn an_s3_source_and_sink_move_rows_through_the_standalone_runner() {
                 max_bytes: 0,
                 max_age_ms: 0,
             },
+            ..Default::default()
         },
         schema.clone(),
         Arc::new(NdjsonCodec::default()),
@@ -309,6 +310,7 @@ async fn an_s3_source_and_sink_move_rows_through_the_standalone_runner() {
             connection,
             prefix: out_prefix,
             schema_from: SchemaFrom::Config,
+            ..Default::default()
         },
         schema.clone(),
         Arc::new(NdjsonCodec::default()),

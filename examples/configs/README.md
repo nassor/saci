@@ -35,6 +35,7 @@ five codecs. The table lists what to enable beside it:
 | `turso.kdl` | `connector-turso,wasm-host` |
 | `clickhouse.kdl` | `connector-clickhouse,wasm-host` |
 | `s3.kdl` | `connector-s3,codec-csv,wasm-host` |
+| `lakehouse_delta.kdl` | `connector-file,codec-parquet` |
 | `cluster.kdl` | `service-cluster,wasm-host`; it declares no source, sink or codec |
 | `kafka.kdl` | `connector-kafka,wasm-host` |
 | `nats.kdl` | `connector-nats,wasm-host` |
@@ -42,6 +43,7 @@ five codecs. The table lists what to enable beside it:
 | `udp.kdl` | `connector-udp,wasm-host` |
 | `saci.kdl` | `connector-peer,wasm-host` |
 | `opentelemetry_metrics.kdl` | `connector-otlp`; it declares no processor node |
+| `otlp_observability.kdl` | `connector-otlp`; it declares no processor node |
 | `http.kdl` | `connector-http,codec-csv,wasm-host` |
 | `http_push.kdl` | `connector-http,codec-ndjson,wasm-host` |
 | `redb.kdl` | `connector-file,codec-csv` |

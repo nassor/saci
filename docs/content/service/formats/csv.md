@@ -74,7 +74,7 @@ the schema you declare is what gives the columns their types.
 ## 1. Declare it
 
 <div class="code">
-<div class="code-cap"><span>KDL</span><em>has_headers is this format's one option</em></div>
+<div class="code-cap"><span>KDL</span><em>has_headers and dialect options</em></div>
 
 ```kdl
 codec "csv_fmt" format="csv" {
@@ -116,6 +116,13 @@ Writing takes the columns of each batch it is handed and stores no schema of its
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `has_headers` | bool | `#true` | on a stream, the reader expects a header row and the writer emits one |
+| `delimiter` | string | `","` | field delimiter byte or `"tab"` / `"\\t"` (emits `text/tab-separated-values`) |
+| `quote` | string | `"\""` | quoting character byte |
+| `escape` | string | none | escape character byte inside quoted fields |
+| `comment` | string | none | comment line prefix byte |
+| `null_value` | string | none | literal string written and parsed as null |
+| `null_regex` | string | none | regex pattern matching null cells on read |
+| `truncated_rows` | bool | `#false` | permit short trailing rows on read |
 
 Any other key is refused: `csv: unknown option '{key}'`.
 
@@ -145,7 +152,7 @@ not both decode to one row.
 |---|---|
 | `csv: option 'has_headers' must be a boolean` | write `has_headers=#true` or `#false`, not a string |
 | `csv: reading needs a declared schema; add 'field' entries` | declare `field` lines on the source reading this format |
-| `csv: unknown option '{key}'` | remove the key; `has_headers` is the only one |
+| `csv: unknown option '{key}'` | remove the key; supported options are `has_headers`, `delimiter`, `quote`, `escape`, `comment`, `null_value`, `null_regex`, and `truncated_rows` |
 
 Some errors wait for a payload rather than the config check: `csv: empty payload` means a message
 arrived with no bytes in it.

@@ -573,3 +573,387 @@ async fn serve_once(body: Vec<u8>, content_type: String) -> (String, tokio::task
     });
     (format!("http://{addr}/v1/metrics"), handle)
 }
+
+#[tokio::test]
+async fn otlp_logs_round_trips_protobuf_and_json_over_http() {
+    use saci::connector::otlp::{
+        OtlpLogsSink, OtlpLogsSinkConfig, OtlpLogsSource, OtlpLogsSourceConfig, logs_schema,
+    };
+
+    for encoding in [Encoding::Protobuf, Encoding::Json] {
+        let mut source = OtlpLogsSource::new(
+            OtlpLogsSourceConfig {
+                bind: Some("127.0.0.1:0".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("listener binds");
+        let addr = source.local_addr().expect("push addr");
+        let mut sink = OtlpLogsSink::new(
+            OtlpLogsSinkConfig {
+                url: format!("http://{addr}"),
+                encoding,
+                headers: HashMap::new(),
+                timeout_ms: 10_000,
+                service_name: None,
+                batch_rows: 100,
+                tls: None,
+            },
+            None,
+        )
+        .expect("sink builds");
+
+        let batch = RecordBatch::try_new(
+            logs_schema(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
+                Arc::new(UInt64Array::from(vec![None::<u64>])),
+                Arc::new(arrow_array::Int32Array::from(vec![9])),
+                Arc::new(StringArray::from(vec![Some("INFO")])),
+                Arc::new(StringArray::from(vec![Some("order created")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
+                Arc::new(StringArray::from(vec![Some("orders.created")])),
+                Arc::new(StringArray::from(vec![Some("{\"order_id\":1}")])),
+                Arc::new(StringArray::from(vec![Some(
+                    "{\"service.name\":\"orders\"}",
+                )])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .expect("batch");
+
+        let reader = tokio::spawn(async move {
+            source
+                .next_batch()
+                .await
+                .expect("read ok")
+                .expect("some batch")
+        });
+        sink.write_batch(&batch).await.expect("write ok");
+        sink.finish().await.expect("finish ok");
+        let received = reader.await.expect("join");
+        assert_eq!(received, batch);
+    }
+}
+
+#[tokio::test]
+async fn otlp_traces_round_trips_protobuf_and_json_over_http() {
+    use saci::connector::otlp::{
+        OtlpTracesSink, OtlpTracesSinkConfig, OtlpTracesSource, OtlpTracesSourceConfig,
+        traces_schema,
+    };
+
+    for encoding in [Encoding::Protobuf, Encoding::Json] {
+        let mut source = OtlpTracesSource::new(
+            OtlpTracesSourceConfig {
+                bind: Some("127.0.0.1:0".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("listener binds");
+        let addr = source.local_addr().expect("push addr");
+        let mut sink = OtlpTracesSink::new(
+            OtlpTracesSinkConfig {
+                url: format!("http://{addr}"),
+                encoding,
+                headers: HashMap::new(),
+                timeout_ms: 10_000,
+                service_name: None,
+                batch_rows: 100,
+                tls: None,
+            },
+            None,
+        )
+        .expect("sink builds");
+
+        let batch = RecordBatch::try_new(
+            traces_schema(),
+            vec![
+                Arc::new(StringArray::from(vec!["0123456789abcdef0123456789abcdef"])),
+                Arc::new(StringArray::from(vec!["0123456789abcdef"])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec!["GET /health"])),
+                Arc::new(StringArray::from(vec!["server"])),
+                Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
+                Arc::new(UInt64Array::from(vec![1_700_000_000_010_000_000])),
+                Arc::new(StringArray::from(vec!["ok"])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![Some("{\"http.status_code\":200}")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![Some("{\"service.name\":\"api\"}")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .expect("batch");
+
+        let reader = tokio::spawn(async move {
+            source
+                .next_batch()
+                .await
+                .expect("read ok")
+                .expect("some batch")
+        });
+        sink.write_batch(&batch).await.expect("write ok");
+        sink.finish().await.expect("finish ok");
+        let received = reader.await.expect("join");
+        assert_eq!(received, batch);
+    }
+}
+
+#[tokio::test]
+async fn otlp_logs_and_traces_return_400_when_declared_non_nullable_field_is_missing() {
+    use saci::connector::otlp::{
+        OtlpLogsSource, OtlpLogsSourceConfig, OtlpTracesSource, OtlpTracesSourceConfig,
+    };
+
+    let logs_declared = Arc::new(Schema::new(vec![Field::new(
+        "required_tag",
+        DataType::Utf8,
+        false,
+    )]));
+    let logs_src = OtlpLogsSource::new(
+        OtlpLogsSourceConfig {
+            bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        Some(Arc::clone(&logs_declared)),
+    )
+    .expect("logs listener binds");
+    let logs_url = format!("http://{}/v1/logs", logs_src.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut s = logs_src;
+        let _ = s.next_batch().await;
+    });
+    let logs_body = json!({
+        "resourceLogs": [{
+            "scopeLogs": [{
+                "logRecords": [{
+                    "timeUnixNano": "1700000000000000000",
+                    "body": {"stringValue": "missing field"}
+                }]
+            }]
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let logs_resp = post(&logs_url, schema::CONTENT_TYPE_JSON, logs_body)
+        .await
+        .expect("logs response");
+    assert_eq!(logs_resp.status(), 400);
+
+    let traces_src = OtlpTracesSource::new(
+        OtlpTracesSourceConfig {
+            bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        Some(logs_declared),
+    )
+    .expect("traces listener binds");
+    let traces_url = format!("http://{}/v1/traces", traces_src.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut s = traces_src;
+        let _ = s.next_batch().await;
+    });
+    let traces_body = json!({
+        "resourceSpans": [{
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": "0123456789abcdef0123456789abcdef",
+                    "spanId": "0123456789abcdef",
+                    "name": "GET /"
+                }]
+            }]
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let traces_resp = post(&traces_url, schema::CONTENT_TYPE_JSON, traces_body)
+        .await
+        .expect("traces response");
+    assert_eq!(traces_resp.status(), 400);
+}
+
+#[tokio::test]
+async fn otlp_logs_and_traces_accept_and_emit_otlp_json_hex_trace_and_span_ids() {
+    use saci::connector::otlp::logs::{encode_logs, record_batch_to_logs_request};
+    use saci::connector::otlp::traces::{encode_traces, record_batch_to_trace_request};
+    use saci::connector::otlp::{
+        OtlpLogsSource, OtlpLogsSourceConfig, OtlpTracesSource, OtlpTracesSourceConfig,
+        logs_schema, traces_schema,
+    };
+
+    let trace_hex = "0123456789abcdef0123456789abcdef";
+    let span_hex = "0123456789abcdef";
+    let parent_hex = "fedcba9876543210";
+
+    // Outgoing OTLP/JSON encodes hex strings per the OTLP JSON specification.
+    let trace_batch = RecordBatch::try_new(
+        traces_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![trace_hex])),
+            Arc::new(StringArray::from(vec![span_hex])),
+            Arc::new(StringArray::from(vec![Some(parent_hex)])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec!["GET /spec"])),
+            Arc::new(StringArray::from(vec!["server"])),
+            Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
+            Arc::new(UInt64Array::from(vec![1_700_000_000_000_001_000])),
+            Arc::new(StringArray::from(vec!["ok"])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![Some(
+                r#"[{"trace_id":"0123456789abcdef0123456789abcdef","span_id":"fedcba9876543210"}]"#,
+            )])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+        ],
+    )
+    .expect("trace batch");
+    let trace_req = record_batch_to_trace_request(&trace_batch, None).expect("req");
+    let trace_json =
+        String::from_utf8(encode_traces(Encoding::Json, &trace_req).expect("encode json")).unwrap();
+    assert!(trace_json.contains(trace_hex), "got: {trace_json}");
+    assert!(trace_json.contains(span_hex), "got: {trace_json}");
+    assert!(trace_json.contains(parent_hex), "got: {trace_json}");
+
+    let log_batch = RecordBatch::try_new(
+        logs_schema(),
+        vec![
+            Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
+            Arc::new(UInt64Array::from(vec![None::<u64>])),
+            Arc::new(arrow_array::Int32Array::from(vec![9])),
+            Arc::new(StringArray::from(vec![Some("INFO")])),
+            Arc::new(StringArray::from(vec![Some("hex check")])),
+            Arc::new(StringArray::from(vec![Some(trace_hex)])),
+            Arc::new(StringArray::from(vec![Some(span_hex)])),
+            Arc::new(arrow_array::UInt32Array::from(vec![Some(1)])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+        ],
+    )
+    .expect("log batch");
+    let log_req = record_batch_to_logs_request(&log_batch, None).expect("req");
+    let log_json =
+        String::from_utf8(encode_logs(Encoding::Json, &log_req).expect("encode json")).unwrap();
+    assert!(log_json.contains(trace_hex), "got: {log_json}");
+    assert!(log_json.contains(span_hex), "got: {log_json}");
+
+    // Incoming OTLP/JSON with hex traceId/spanId/parentSpanId decodes verbatim.
+    let mut logs_src = OtlpLogsSource::new(
+        OtlpLogsSourceConfig {
+            bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("logs listener binds");
+    let logs_url = format!("http://{}/v1/logs", logs_src.local_addr().unwrap());
+    let logs_reader = tokio::spawn(async move { logs_src.next_batch().await.unwrap().unwrap() });
+    let ext_logs = json!({
+        "resourceLogs": [{
+            "scopeLogs": [{
+                "logRecords": [{
+                    "timeUnixNano": "1700000000000000000",
+                    "severityNumber": 9,
+                    "body": {"stringValue": "from collector"},
+                    "traceId": trace_hex,
+                    "spanId": span_hex
+                }]
+            }]
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let resp = post(&logs_url, schema::CONTENT_TYPE_JSON, ext_logs)
+        .await
+        .expect("post logs");
+    assert_eq!(resp.status(), 200);
+    let logs_out = logs_reader.await.unwrap();
+    assert_eq!(
+        logs_out
+            .column_by_name("trace_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        trace_hex
+    );
+    assert_eq!(
+        logs_out
+            .column_by_name("span_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        span_hex
+    );
+
+    let mut traces_src = OtlpTracesSource::new(
+        OtlpTracesSourceConfig {
+            bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("traces listener binds");
+    let traces_url = format!("http://{}/v1/traces", traces_src.local_addr().unwrap());
+    let traces_reader =
+        tokio::spawn(async move { traces_src.next_batch().await.unwrap().unwrap() });
+    let ext_traces = json!({
+        "resourceSpans": [{
+            "scopeSpans": [{
+                "spans": [{
+                    "traceId": trace_hex,
+                    "spanId": span_hex,
+                    "parentSpanId": parent_hex,
+                    "name": "GET /spec",
+                    "kind": 2,
+                    "startTimeUnixNano": "1700000000000000000",
+                    "endTimeUnixNano": "1700000000000001000"
+                }]
+            }]
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let resp = post(&traces_url, schema::CONTENT_TYPE_JSON, ext_traces)
+        .await
+        .expect("post traces");
+    assert_eq!(resp.status(), 200);
+    let traces_out = traces_reader.await.unwrap();
+    assert_eq!(
+        traces_out
+            .column_by_name("trace_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        trace_hex
+    );
+    assert_eq!(
+        traces_out
+            .column_by_name("parent_span_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        parent_hex
+    );
+}

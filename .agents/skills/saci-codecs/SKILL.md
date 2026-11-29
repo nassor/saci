@@ -64,14 +64,21 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   Apicurio v2, and AWS Glue `ListSchemaVersions`), and decoded batches evolve onto the declared
   consumer schema via `EvolutionPolicy::compatible()`. `SchemaRegistryClient` serializes
   `current_thread` Tokio `block_on` calls so concurrent worker cache misses cannot panic.
-- `codec::csv`: `CsvCodec::new().has_headers(false)` (default `true`), `CsvCodecFactory`. Stream
-  read and write plus `PerRow` messages, one record per payload. Option `has_headers` governs the
-  stream surface only: a message carries no header row in either direction.
+- `codec::csv`: `CsvCodec::new().has_headers(false)` (default `true`) plus `.delimiter(...)`,
+  `.quote(...)`, `.escape(...)`, `.comment(...)`, `.null_value(...)`, `.null_regex(...)`, and
+  `.truncated_rows(...)`, `CsvCodecFactory`. Stream read and write plus `PerRow` messages, one
+  record per payload. Options: `has_headers` (stream surface only; messages carry no header row),
+  `delimiter` (single ASCII byte or `"tab"`/`"\\t"`; sets `media_type` to `text/tab-separated-values`
+  when `\t`), `quote`, `escape`, `comment`, `null_value`, `null_regex`, `truncated_rows`.
 - `codec::ndjson`: `NdjsonCodec::new().infer_max(n)` (default 1024), `NdjsonCodecFactory`. Stream
   plus `PerRow` messages. Option `infer_max`.
-- `codec::parquet`: `ParquetCodec::new()`, `ParquetCodecFactory`. Stream read and write plus
-  `PerBatch` messages, one whole file per payload. The factory takes no options: Snappy
-  compression is fixed, and the reader reports `estimated_rows` from row-group metadata. The
+- `codec::parquet`: `ParquetCodec::new().compression(...).compression_level(...).max_row_group_size(...)...`,
+  `ParquetCodecFactory`, `ParquetCompression` (`uncompressed`, `snappy` default, `gzip`, `lz4`,
+  `brotli`, `zstd`), `ParquetStatistics` (`none`, `chunk`, `page`). Stream read and write plus
+  `PerBatch` messages, one whole file per payload. Options: `compression`, `compression_level`,
+  `max_row_group_size`, `data_page_size_limit`, `dictionary_enabled`, `bloom_filter_enabled`,
+  `bloom_filter_fpp`, `bloom_filter_ndv`, `bloom_filter_columns`, `statistics_enabled`. The
+  reader reports `estimated_rows` from row-group metadata. The
   reader opens `ReadInput::Memory` through `bytes::Bytes`.
 - `crypto::EncryptedCodec` (`saci::crypto`, feature `crypto`): wraps any `Codec` to encrypt
   whole-stream documents with chunked AEAD framing (`SACS` v1 framing binding the 9-byte stream

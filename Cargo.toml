@@ -78,7 +78,7 @@ arrow-csv     = { version = "60.2.0" }
 # bzip2 and xz stay off: they link C libraries nothing else in the graph needs,
 # and arrow-avro rejects an OCF in either codec by naming the missing feature.
 arrow-avro    = { version = "60.2.0", default-features = false, features = ["deflate", "snappy", "zstd"] }
-parquet       = { version = "=60.2.0", default-features = false, features = ["arrow", "snap"] }
+parquet       = { version = "=60.2.0", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 # `parquet`'s `ChunkReader` is implemented for `File` and for `bytes::Bytes`
 # only, so a Parquet file that lives in a message payload rather than on disk
 # is read through `Bytes`.
@@ -130,7 +130,7 @@ clickhouse    = { version = "0.15.3", default-features = false, features = ["lz4
 # generates the metric signal's types and nothing else (no trace, no logs), and
 # `with-serde` derives the JSON encoding the OTLP/HTTP half speaks, with the
 # spec's own conversions for 64-bit integers, `bytesValue` and trace ids.
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["metrics", "gen-tonic-messages", "with-serde"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["metrics", "logs", "trace", "gen-tonic-messages", "with-serde"] }
 # `prost` is named here rather than reached through `opentelemetry-proto` so the
 # connector can encode and decode the request type itself.
 prost         = { version = "0.14" }

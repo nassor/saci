@@ -1,11 +1,5 @@
-//! [`S3Source`]: an S3 object stream read through a codec.
-//!
-//! The source lists its prefix once, then walks the listing one object at a
-//! time. Each object is streamed into an unnamed tempfile, one dedicated OS
-//! thread drives the codec's [`BatchReader`](crate::codec::BatchReader)
-//! over that file, and [`Source::next_batch`] awaits the bounded channel the
-//! thread feeds. EOF is the listing exhausted; there is no re-list/tail mode,
-//! so this is a finite source every run mode can drive.
+//! [`S3Source`]: an S3/GCS/Azure object stream read through a codec, with
+//! transparent decompression, Hive partition pruning, and Delta/Iceberg reads.
 
 use std::collections::VecDeque;
 use std::io::Seek;
@@ -22,55 +16,42 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::codec::Codec;
+use crate::connector::SchemaFrom;
+use crate::connector::compression::{FileCompression, decompress_file};
+use crate::connector::partition::{
+    PartitionFilter, augment_batch_with_partitions, extract_hive_partitions,
+};
+use crate::connector::s3::config::S3SourceConfig;
+use crate::connector::table_format::{ObjectTableStorage, TableFormatSourceConfig, load_snapshot};
 use crate::error::SaciError;
 use crate::io::{CorruptRecord, Source};
-
-use crate::connector::SchemaFrom;
-use crate::connector::s3::config::S3SourceConfig;
+use crate::schema::{EvolutionPolicy, evolve_batch};
 
 /// Batches the reader thread may queue before it blocks. Matches
 /// the `file` connector's.
 const CHANNEL_CAPACITY: usize = 4;
 
-/// S3 [`Source`]. The codec decodes; this type owns the object client,
-/// the spool file, the reader thread and the channel.
-///
-/// # Example
-///
-/// ```rust,no_run
-/// use std::sync::Arc;
-///
-/// use arrow_schema::Schema;
-/// use saci::connector::s3::{ConnectionConfig, S3Source, S3SourceConfig};
-/// use saci::codec::csv::CsvCodec;
-///
-/// let config = S3SourceConfig {
-///     connection: ConnectionConfig {
-///         bucket: "orders".to_string(),
-///         endpoint: Some("http://127.0.0.1:9000".to_string()),
-///         access_key_id: Some("key".to_string()),
-///         secret_access_key: Some("secret".to_string()),
-///         allow_http: true,
-///         ..Default::default()
-///     },
-///     prefix: "incoming".to_string(),
-///     schema_from: saci::connector::SchemaFrom::Config,
-/// };
-/// let src = S3Source::new(
-///     config,
-///     Arc::new(Schema::empty()),
-///     Arc::new(CsvCodec::new()),
-/// )
-/// .unwrap();
-/// ```
+struct PendingObject {
+    location: Path,
+    partitions: Vec<(String, Option<String>)>,
+    schema_evolution: bool,
+}
+
+/// Object-store [`Source`] (`s3`, `gcs`, `azure`). The codec decodes; this
+/// type owns the object client, the spool file, the reader thread and the
+/// channel.
 pub struct S3Source {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     codec: Arc<dyn Codec>,
     declared: Arc<Schema>,
     schema_from: SchemaFrom,
-    /// `None` until the first `next_batch` lists the prefix.
-    pending: Option<VecDeque<Path>>,
+    compression: FileCompression,
+    hive_partitioning: bool,
+    partition_filter: Option<PartitionFilter>,
+    table_format: Option<TableFormatSourceConfig>,
+    /// `None` until the first `next_batch` lists the prefix or loads snapshot.
+    pending: Option<VecDeque<PendingObject>>,
     /// Batches from the object currently being decoded.
     current: Option<mpsc::Receiver<Result<RecordBatch, SaciError>>>,
     skip_corrupt: Arc<AtomicBool>,
@@ -78,36 +59,96 @@ pub struct S3Source {
 }
 
 impl S3Source {
-    /// Synchronous and opens no connection, matching `KafkaSource::new`: the
-    /// first request happens inside `next_batch`.
-    ///
-    /// `schema` is the declared Arrow schema the config named, whatever
-    /// `schema_from` says; what the codec receives depends on
-    /// [`SchemaFrom`] (`Config` hands it over to project the object onto,
-    /// `Payload` hides it and the object's own schema must then match field for
-    /// field).
+    /// Synchronous and opens no connection: the first request happens inside
+    /// `next_batch`.
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] when the connection settings are
-    /// invalid. No request is made.
+    /// Returns [`SaciError::Configuration`] when connection settings or
+    /// `partition_filter` are invalid. No request is made.
     pub fn new(
         config: S3SourceConfig,
         schema: Arc<Schema>,
         codec: Arc<dyn Codec>,
     ) -> Result<Self, SaciError> {
+        if let Some(tf) = &config.table_format {
+            tf.validate("S3Source")?;
+        }
         let store = config.connection.build_store("S3Source")?;
+        let partition_filter = config
+            .partition_filter
+            .as_deref()
+            .map(PartitionFilter::parse)
+            .transpose()?;
         Ok(Self {
             store,
             prefix: Path::from(config.prefix),
             codec,
             declared: schema,
             schema_from: config.schema_from,
+            compression: config.compression,
+            hive_partitioning: config.hive_partitioning,
+            partition_filter,
+            table_format: config.table_format,
             pending: None,
             current: None,
             skip_corrupt: Arc::new(AtomicBool::new(false)),
             corrupt: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_store(
+        store: Arc<dyn ObjectStore>,
+        config: S3SourceConfig,
+        schema: Arc<Schema>,
+        codec: Arc<dyn Codec>,
+    ) -> Result<Self, SaciError> {
+        if let Some(tf) = &config.table_format {
+            tf.validate("S3Source")?;
+        }
+        let partition_filter = config
+            .partition_filter
+            .as_deref()
+            .map(PartitionFilter::parse)
+            .transpose()?;
+        Ok(Self {
+            store,
+            prefix: Path::from(config.prefix),
+            codec,
+            declared: schema,
+            schema_from: config.schema_from,
+            compression: config.compression,
+            hive_partitioning: config.hive_partitioning,
+            partition_filter,
+            table_format: config.table_format,
+            pending: None,
+            current: None,
+            skip_corrupt: Arc::new(AtomicBool::new(false)),
+            corrupt: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+}
+
+fn join_prefix(prefix: &Path, rel: &str) -> Path {
+    let mut p = prefix.clone();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        p = p.join(seg);
+    }
+    p
+}
+
+fn relative_to_prefix(prefix: &Path, location: &Path) -> String {
+    let pfx = prefix.as_ref().trim_matches('/');
+    let full = location.as_ref();
+    if pfx.is_empty() {
+        full.to_string()
+    } else if full == pfx {
+        String::new()
+    } else if let Some(rest) = full.strip_prefix(pfx).and_then(|r| r.strip_prefix('/')) {
+        rest.to_string()
+    } else {
+        full.to_string()
     }
 }
 
@@ -128,50 +169,80 @@ impl Source for S3Source {
             .unwrap_or_default()
     }
 
-    /// One batch off the object at the front of the listing, or `Ok(None)`
-    /// once that listing is exhausted. The first call lists the prefix.
-    ///
-    /// # Errors
-    ///
-    /// A location leaves the listing only when its object's batch stream ends
-    /// cleanly, so every other outcome leaves it at the front: a listing
-    /// error, a download or spool error, a reader the object's bytes refuse,
-    /// the `schema_from="payload"` schema check, and a decode error raised part
-    /// way through the object. A caller's retry therefore re-attempts that
-    /// same object rather than advancing past it.
-    ///
-    /// A failure before the object's first batch replays nothing. A failure
-    /// after some of its batches have been handed over replays those batches:
-    /// the retry reopens the object at its start, so the rows already
-    /// delivered arrive a second time. That duplication is what this engine's
-    /// at-least-once delivery allows, and it is the price of not dropping the
-    /// rest of the object in silence.
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
-        // 1. First call: list the prefix once, in location order. object_store
-        //    documents no ordering guarantee, so the sort is load-bearing.
+        // 1. First call: resolve objects from lakehouse snapshot or object listing.
         if self.pending.is_none() {
-            let mut locations = Vec::new();
-            let mut stream = self.store.list(Some(&self.prefix));
-            while let Some(meta) = stream.next().await {
-                let meta = meta.map_err(|e| {
-                    SaciError::generic(format!("S3Source: listing {}: {e}", self.prefix))
-                })?;
-                // A directory marker some services write as a zero-byte object.
-                if meta.size == 0 {
-                    continue;
+            let mut objects = Vec::new();
+            if let Some(tf) = &self.table_format {
+                let storage = ObjectTableStorage::new(Arc::clone(&self.store), self.prefix.clone());
+                let snap = load_snapshot(&storage, tf.kind, tf.version, tf.timestamp_as_of).await?;
+                let schema_hint = snap.schema.as_deref().unwrap_or(self.declared.as_ref());
+                for entry in snap.files {
+                    let parts: Vec<(String, Option<String>)> = entry
+                        .partition_values
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if let Some(f) = &self.partition_filter
+                        && !f.matches_stats(
+                            &parts,
+                            &entry.min_values,
+                            &entry.max_values,
+                            Some(schema_hint),
+                        )?
+                    {
+                        continue;
+                    }
+                    objects.push(PendingObject {
+                        location: join_prefix(&self.prefix, &entry.path),
+                        partitions: parts,
+                        schema_evolution: tf.schema_evolution,
+                    });
                 }
-                locations.push(meta.location);
+            } else {
+                let mut locations = Vec::new();
+                let mut stream = self.store.list(Some(&self.prefix));
+                while let Some(meta) = stream.next().await {
+                    let meta = meta.map_err(|e| {
+                        SaciError::generic(format!("S3Source: listing {}: {e}", self.prefix))
+                    })?;
+                    if meta.size == 0 {
+                        continue;
+                    }
+                    locations.push(meta.location);
+                }
+                locations.sort_unstable();
+                for loc in locations {
+                    let rel = relative_to_prefix(&self.prefix, &loc);
+                    if crate::connector::partition::is_ignorable_storage_artifact(&rel) {
+                        continue;
+                    }
+                    let parts = if self.hive_partitioning || self.partition_filter.is_some() {
+                        extract_hive_partitions(loc.as_ref())
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(f) = &self.partition_filter
+                        && !f.matches(&parts, Some(self.declared.as_ref()))?
+                    {
+                        continue;
+                    }
+                    objects.push(PendingObject {
+                        location: loc,
+                        partitions: if self.hive_partitioning {
+                            parts
+                        } else {
+                            Vec::new()
+                        },
+                        schema_evolution: false,
+                    });
+                }
             }
-            locations.sort_unstable();
-            self.pending = Some(locations.into());
+            self.pending = Some(objects.into());
         }
 
         loop {
-            // 2. Drain the object currently being decoded before opening the
-            //    next one. Only a clean end of that object's stream (`None`)
-            //    pops its location from `pending`: an error leaves the
-            //    location at the front so a caller's retry re-attempts the
-            //    same object instead of silently skipping past it.
+            // 2. Drain the object currently being decoded before opening the next one.
             if let Some(rx) = &mut self.current {
                 match rx.recv().await {
                     Some(Ok(batch)) => return Ok(Some(batch)),
@@ -189,22 +260,15 @@ impl Source for S3Source {
                 }
             }
 
-            // 3. Next object, or EOF once the listing is exhausted. Peeked,
-            //    not popped: opening or decoding it below may still fail, and
-            //    step 2 above is the only place that removes a location, once
-            //    it is fully and successfully drained.
-            let Some(location) = self
-                .pending
-                .as_ref()
-                .expect("pending was just set")
-                .front()
-                .cloned()
-            else {
+            // 3. Peek next object, or EOF once exhausted.
+            let Some(obj) = self.pending.as_ref().expect("pending was just set").front() else {
                 return Ok(None);
             };
+            let location = obj.location.clone();
+            let partitions = obj.partitions.clone();
+            let schema_evolution = obj.schema_evolution;
 
-            // 4. Stream the object into an unnamed tempfile: the OS reclaims it
-            //    on close, and the object never sits whole in memory.
+            // 4. Stream the object into an unnamed tempfile.
             let result = self
                 .store
                 .get(&location)
@@ -238,38 +302,67 @@ impl Source for S3Source {
             #[cfg(not(feature = "tracing"))]
             let _ = (&location, size);
 
-            // 5. Open the reader off the executor — a parquet footer read is
-            //    disk IO — and check the object's own schema against the config
-            //    when the config asked the object to be the schema source.
-            let declared_arg = match self.schema_from {
-                SchemaFrom::Config => Some(Arc::clone(&self.declared)),
-                SchemaFrom::Payload => None,
+            // 5. Decompress if needed and open the reader off the executor.
+            let declared_arg = if self.codec.format() == "csv" {
+                Some(Arc::clone(&self.declared))
+            } else if schema_evolution || !partitions.is_empty() {
+                None
+            } else {
+                match self.schema_from {
+                    SchemaFrom::Config => Some(Arc::clone(&self.declared)),
+                    SchemaFrom::Payload => None,
+                }
             };
             let codec = Arc::clone(&self.codec);
+            let compression = self.compression;
+            let key_hint = location.to_string();
+            let partitions_bg = partitions.clone();
             let skip_corrupt = self.skip_corrupt.load(Ordering::Relaxed);
             let (mut reader, object_schema) = tokio::task::spawn_blocking(move || {
-                let mut reader = codec.open_reader(spool.into(), declared_arg)?;
+                let mut decompressed = decompress_file(spool, compression, Some(&key_hint))?;
+                let effective_declared = match declared_arg {
+                    Some(ref full) if codec.format() == "csv" && !partitions_bg.is_empty() => {
+                        Some(crate::connector::partition::resolve_partitioned_csv_schema(
+                            &codec,
+                            &mut decompressed,
+                            full,
+                            &partitions_bg,
+                        ))
+                    }
+                    other => other,
+                };
+                let mut reader = codec.open_reader(decompressed.into(), effective_declared)?;
                 reader.set_skip_corrupt(skip_corrupt);
                 let schema = reader.schema();
                 Ok::<_, SaciError>((reader, schema))
             })
             .await
             .map_err(|e| SaciError::generic(format!("S3Source: spawn_blocking panic: {e}")))??;
-            if self.schema_from == SchemaFrom::Payload
-                && object_schema.fields() != self.declared.fields()
-            {
-                return Err(SaciError::configuration(format!(
-                    "S3Source: object '{location}' carries schema [{}] but the config declared [{}]",
-                    render_fields(object_schema.fields()),
-                    render_fields(self.declared.fields()),
-                )));
+
+            if self.schema_from == SchemaFrom::Payload && !schema_evolution {
+                let matches = if partitions.is_empty() {
+                    object_schema.fields() == self.declared.fields()
+                } else {
+                    let stripped = crate::connector::partition::reader_schema_for_partitioned_file(
+                        &self.declared,
+                        &partitions,
+                    );
+                    object_schema.fields() == self.declared.fields()
+                        || object_schema.fields() == stripped.fields()
+                };
+                if !matches {
+                    return Err(SaciError::configuration(format!(
+                        "S3Source: object '{location}' carries schema [{}] but the config declared [{}]",
+                        render_fields(object_schema.fields()),
+                        render_fields(self.declared.fields()),
+                    )));
+                }
             }
 
-            // 6. Decode off the executor, feeding a bounded channel; the
-            //    executor never blocks on the disk. The loop above drains the
-            //    receiver the object just opened.
+            // 6. Decode off the executor, feeding a bounded channel.
             let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
             let corrupt_bg = Arc::clone(&self.corrupt);
+            let declared_bg = Arc::clone(&self.declared);
             std::thread::spawn(move || {
                 loop {
                     let res = reader.next_batch();
@@ -282,11 +375,32 @@ impl Source for S3Source {
                     match res {
                         Ok(None) => break,
                         Ok(Some(batch)) => {
-                            // A send error means the source was dropped
-                            // (pipeline aborted), so this thread has nowhere
-                            // left to go.
-                            if tx.blocking_send(Ok(batch)).is_err() {
-                                break;
+                            let processed = if !partitions.is_empty() {
+                                augment_batch_with_partitions(
+                                    batch,
+                                    Some(&declared_bg),
+                                    &partitions,
+                                )
+                            } else {
+                                Ok(batch)
+                            }
+                            .and_then(|b| {
+                                if schema_evolution {
+                                    evolve_batch(&b, &declared_bg, EvolutionPolicy::compatible())
+                                } else {
+                                    Ok(b)
+                                }
+                            });
+                            match processed {
+                                Ok(final_batch) => {
+                                    if tx.blocking_send(Ok(final_batch)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.blocking_send(Err(e));
+                                    break;
+                                }
                             }
                         }
                         Err(e) => {
@@ -301,8 +415,6 @@ impl Source for S3Source {
     }
 }
 
-/// `Fields`'s own `Debug` is unreadable in an error a config author has to act
-/// on; this renders `name: data_type` pairs.
 fn render_fields(fields: &Fields) -> String {
     fields
         .iter()
@@ -321,17 +433,6 @@ mod tests {
 
     use super::*;
 
-    /// A permanently unreadable object (invalid Parquet bytes) must fail
-    /// every attempt, never a clean EOF: `next_batch` peeks the front of
-    /// `pending` rather than popping it, and only removes a location once
-    /// its object has been fully and successfully drained, so a caller
-    /// retrying after an error re-attempts the same object instead of
-    /// silently advancing past it.
-    ///
-    /// This covers a failure raised before the object's first batch, where
-    /// the retry replays nothing. It says nothing about a decode error part
-    /// way through an object, whose retry reopens it from the start and
-    /// re-emits the batches already delivered.
     #[tokio::test]
     async fn a_source_whose_object_fails_to_open_reports_an_error_not_eof() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -349,10 +450,11 @@ mod tests {
             prefix: Path::from("prefix"),
             codec: Arc::new(ParquetCodec::new()),
             declared: Arc::new(Schema::empty()),
-            // `Payload` so the malformed bytes fail inside the Parquet
-            // reader builder itself, not the earlier configuration check
-            // on the object's own schema.
             schema_from: SchemaFrom::Payload,
+            compression: FileCompression::None,
+            hive_partitioning: false,
+            partition_filter: None,
+            table_format: None,
             pending: None,
             current: None,
             skip_corrupt: Arc::new(AtomicBool::new(false)),
@@ -366,5 +468,60 @@ mod tests {
         source.next_batch().await.expect_err(
             "retrying after a failed attempt must surface an error again, not a clean EOF",
         );
+    }
+
+    #[tokio::test]
+    async fn payload_schema_mismatch_is_rejected_under_hive_partitioning() {
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("unexpected", DataType::Utf8, false),
+        ]));
+        let file_batch = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+        )
+        .unwrap();
+        let payloads = ParquetCodec::new().encode_messages(&file_batch).unwrap();
+        store
+            .put(
+                &Path::from("lake/region=us/part-0.parquet"),
+                PutPayload::from(payloads[0].clone()),
+            )
+            .await
+            .unwrap();
+
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, false),
+        ]));
+        let mut source = S3Source::from_store(
+            store,
+            S3SourceConfig {
+                connection: Default::default(),
+                prefix: "lake".to_string(),
+                schema_from: SchemaFrom::Payload,
+                compression: FileCompression::None,
+                hive_partitioning: true,
+                partition_filter: None,
+                table_format: None,
+            },
+            declared,
+            Arc::new(ParquetCodec::new()),
+        )
+        .expect("source");
+
+        let err = source
+            .next_batch()
+            .await
+            .expect_err("payload schema mismatch must fail even when hive_partitioning=#true");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("unexpected"), "got: {err}");
     }
 }

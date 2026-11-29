@@ -102,7 +102,7 @@ aggregation.
 | Kafka | no: opt in with `--features connector-kafka` |
 | Turso | no: opt in with `--features connector-turso` |
 | ClickHouse | no: opt in with `--features connector-clickhouse` |
-| OTLP metrics | no: opt in with `--features connector-otlp` |
+| OTLP telemetry | no: opt in with `--features connector-otlp` |
 | Native plugins | no: opt in with `--features plugin-host` |
 | Cluster mode | no: opt in with `--features service-cluster` |
 
@@ -140,7 +140,7 @@ saci-service --version
 Expected output:
 
 ```text
-saci-service 0.1.0
+saci-service 0.3.1
 ```
 
 A `command not found` here means the cargo bin directory is not on your PATH.
@@ -149,7 +149,8 @@ A `command not found` here means the cargo bin directory is not on your PATH.
 ## What stays opt-in
 
 A connector ships in `server` only when nothing has to be installed or already running for it to
-work. PostgreSQL, MariaDB, NATS, S3, Kafka, Turso, ClickHouse and OTLP metrics each need their own database,
+work. PostgreSQL, MariaDB, NATS, S3, Kafka, Turso, ClickHouse and OTLP (`otlp-metrics`, `otlp-logs`,
+`otlp-traces`) each need their own database,
 broker, object store or OTLP endpoint running before the connector does anything, so each sits
 outside `server` alongside native plugins and cluster mode. Add one by reinstalling with
 its flag after `server`, from the same checkout:
@@ -165,8 +166,7 @@ its flag after `server`, from the same checkout:
   Turso endpoint, so it stays opt-in. Install with `--features connector-turso`.
 - ClickHouse needs a running ClickHouse server. Install with `--features connector-clickhouse` when
   you need [ClickHouse](@/service/connectors/clickhouse.md).
-- `otlp-metrics` needs a running OTLP endpoint. Install with `--features connector-otlp`
-  when you need [OTLP metrics](@/service/connectors/otlp-metrics.md).
+- OTLP (`otlp-metrics`, `otlp-logs`, `otlp-traces`) needs a running OTLP endpoint. Install with `--features connector-otlp` when you need [OTLP metrics](@/service/connectors/otlp-metrics.md), [OTLP logs](@/service/connectors/otlp-logs.md), or [OTLP traces](@/service/connectors/otlp-traces.md).
 - Native plugins replace the sandbox with a shared library, so opting in is an
   explicit choice. Install with `--features plugin-host`, then follow
   [A Rust plugin](@/service/plugins/rust.md).

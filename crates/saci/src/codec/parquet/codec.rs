@@ -11,24 +11,133 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
-use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::ChunkReader;
+use parquet::schema::types::ColumnPath;
 
 use crate::codec::registry::reject_unknown_options;
 use crate::codec::{
     BatchReader, BatchWriter, Codec, CodecFactory, ConfigValue, MessageDecoder, MessageShape,
-    ReadInput,
+    ReadInput, one_or_many,
 };
 use crate::error::SaciError;
 use crate::io::cast_batch;
 
+/// Compression algorithm used by [`ParquetCodec`] when writing Parquet files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetCompression {
+    /// No compression.
+    Uncompressed,
+    /// Snappy compression (the default).
+    #[default]
+    Snappy,
+    /// Gzip compression.
+    Gzip,
+    /// Brotli compression.
+    Brotli,
+    /// LZ4 raw compression.
+    Lz4,
+    /// Zstandard compression.
+    Zstd,
+}
+
+impl ParquetCompression {
+    fn parse(name: &str) -> Result<Self, SaciError> {
+        match name.to_ascii_lowercase().as_str() {
+            "uncompressed" | "none" => Ok(Self::Uncompressed),
+            "snappy" => Ok(Self::Snappy),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" | "br" => Ok(Self::Brotli),
+            "lz4" | "lz4_raw" => Ok(Self::Lz4),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(SaciError::configuration(format!(
+                "parquet: unknown compression '{name}' (expected uncompressed, snappy, gzip, brotli, lz4, or zstd)"
+            ))),
+        }
+    }
+
+    fn to_parquet(self, level: Option<i32>) -> Result<Compression, SaciError> {
+        match (self, level) {
+            (Self::Uncompressed, None) => Ok(Compression::UNCOMPRESSED),
+            (Self::Snappy, None) => Ok(Compression::SNAPPY),
+            (Self::Lz4, None) => Ok(Compression::LZ4_RAW),
+            (Self::Uncompressed | Self::Snappy | Self::Lz4, Some(_)) => {
+                Err(SaciError::configuration(
+                    "parquet: 'compression_level' is only supported for gzip, brotli, and zstd"
+                        .to_string(),
+                ))
+            }
+            (Self::Gzip, None) => Ok(Compression::GZIP(GzipLevel::default())),
+            (Self::Gzip, Some(lvl)) => {
+                let u = u32::try_from(lvl).map_err(|_| {
+                    SaciError::configuration(format!(
+                        "parquet: invalid gzip compression_level {lvl}"
+                    ))
+                })?;
+                GzipLevel::try_new(u)
+                    .map(Compression::GZIP)
+                    .map_err(|e| SaciError::configuration(format!("parquet: {e}")))
+            }
+            (Self::Brotli, None) => Ok(Compression::BROTLI(BrotliLevel::default())),
+            (Self::Brotli, Some(lvl)) => {
+                let u = u32::try_from(lvl).map_err(|_| {
+                    SaciError::configuration(format!(
+                        "parquet: invalid brotli compression_level {lvl}"
+                    ))
+                })?;
+                BrotliLevel::try_new(u)
+                    .map(Compression::BROTLI)
+                    .map_err(|e| SaciError::configuration(format!("parquet: {e}")))
+            }
+            (Self::Zstd, None) => Ok(Compression::ZSTD(ZstdLevel::default())),
+            (Self::Zstd, Some(lvl)) => ZstdLevel::try_new(lvl)
+                .map(Compression::ZSTD)
+                .map_err(|e| SaciError::configuration(format!("parquet: {e}"))),
+        }
+    }
+}
+
+/// Page/chunk statistics granularity written by [`ParquetCodec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParquetStatistics {
+    /// Omit column statistics.
+    None,
+    /// Write row-group column chunk statistics only.
+    Chunk,
+    /// Write both chunk and page-level statistics.
+    Page,
+}
+
+impl ParquetStatistics {
+    fn parse(name: &str) -> Result<Self, SaciError> {
+        match name.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "chunk" => Ok(Self::Chunk),
+            "page" => Ok(Self::Page),
+            _ => Err(SaciError::configuration(format!(
+                "parquet: unknown statistics_enabled '{name}' (expected none, chunk, or page)"
+            ))),
+        }
+    }
+
+    fn to_parquet(self) -> EnabledStatistics {
+        match self {
+            Self::None => EnabledStatistics::None,
+            Self::Chunk => EnabledStatistics::Chunk,
+            Self::Page => EnabledStatistics::Page,
+        }
+    }
+}
+
 /// The `parquet` byte format: one self-contained Parquet file, whether that
 /// file is a whole object or one message payload.
 ///
-/// Snappy compression is fixed: it is the only setting a SACI pipeline has ever
-/// written, and a checkpoint or dataset file that changes codec between runs is
-/// a compatibility problem, not a tuning knob.
+/// Defaults to Snappy compression and supports configurable `compression`
+/// (`uncompressed`, `snappy`, `gzip`, `brotli`, `lz4`, `zstd`),
+/// `compression_level`, `max_row_group_size`, `data_page_size_limit`,
+/// `dictionary_enabled`, `bloom_filter_enabled`, `bloom_filter_fpp`,
+/// `bloom_filter_ndv`, `bloom_filter_columns`, and `statistics_enabled`.
 ///
 /// A Parquet file ends in a footer, so a payload has to be a whole file and the
 /// message shape is [`MessageShape::PerBatch`]. That is the smallest unit
@@ -36,21 +145,166 @@ use crate::io::cast_batch;
 /// headers and the Thrift footer come to about 470 bytes for a three-column
 /// row type before a single row is written. That cost is paid once per batch,
 /// so a message transport carrying this format wants batches, not rows.
-#[derive(Default)]
-pub struct ParquetCodec;
+#[derive(Debug, Clone)]
+pub struct ParquetCodec {
+    compression: ParquetCompression,
+    compression_level: Option<i32>,
+    max_row_group_size: Option<usize>,
+    data_page_size_limit: Option<usize>,
+    dictionary_enabled: Option<bool>,
+    bloom_filter_enabled: Option<bool>,
+    bloom_filter_fpp: Option<f64>,
+    bloom_filter_ndv: Option<u64>,
+    bloom_filter_columns: Vec<String>,
+    statistics_enabled: Option<ParquetStatistics>,
+}
 
-impl ParquetCodec {
-    /// Build the format.
-    pub fn new() -> Self {
-        Self
+impl Default for ParquetCodec {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// The one write configuration both surfaces use.
-fn writer_properties() -> WriterProperties {
-    WriterProperties::builder()
-        .set_compression(Compression::SNAPPY)
-        .build()
+impl ParquetCodec {
+    /// Build the format with Snappy compression and Parquet writer defaults.
+    pub fn new() -> Self {
+        Self {
+            compression: ParquetCompression::Snappy,
+            compression_level: None,
+            max_row_group_size: None,
+            data_page_size_limit: None,
+            dictionary_enabled: None,
+            bloom_filter_enabled: None,
+            bloom_filter_fpp: None,
+            bloom_filter_ndv: None,
+            bloom_filter_columns: Vec::new(),
+            statistics_enabled: None,
+        }
+    }
+
+    /// Set the compression algorithm (default [`ParquetCompression::Snappy`]).
+    pub fn compression(mut self, compression: ParquetCompression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Set the compression level for `gzip`, `brotli`, or `zstd`.
+    pub fn compression_level(mut self, level: i32) -> Self {
+        self.compression_level = Some(level);
+        self
+    }
+
+    /// Set the maximum row count per Parquet row group.
+    pub fn max_row_group_size(mut self, rows: usize) -> Self {
+        self.max_row_group_size = Some(rows);
+        self
+    }
+
+    /// Set the target data page size limit in bytes.
+    pub fn data_page_size_limit(mut self, bytes: usize) -> Self {
+        self.data_page_size_limit = Some(bytes);
+        self
+    }
+
+    /// Enable or disable dictionary encoding for all columns.
+    pub fn dictionary_enabled(mut self, enabled: bool) -> Self {
+        self.dictionary_enabled = Some(enabled);
+        self
+    }
+
+    /// Enable or disable bloom filter writing for all columns.
+    pub fn bloom_filter_enabled(mut self, enabled: bool) -> Self {
+        self.bloom_filter_enabled = Some(enabled);
+        self
+    }
+
+    /// Set the default false-positive probability for bloom filters.
+    pub fn bloom_filter_fpp(mut self, fpp: f64) -> Self {
+        self.bloom_filter_fpp = Some(fpp);
+        self
+    }
+
+    /// Set the expected number of distinct values for bloom filters.
+    pub fn bloom_filter_ndv(mut self, ndv: u64) -> Self {
+        self.bloom_filter_ndv = Some(ndv);
+        self
+    }
+
+    /// Enable bloom filters for specific column names.
+    pub fn bloom_filter_columns(mut self, columns: Vec<String>) -> Self {
+        self.bloom_filter_columns = columns;
+        self
+    }
+
+    /// Set the statistics level (`none`, `chunk`, or `page`).
+    pub fn statistics_enabled(mut self, stats: ParquetStatistics) -> Self {
+        self.statistics_enabled = Some(stats);
+        self
+    }
+
+    /// Build [`WriterProperties`] and validate every writer option.
+    fn writer_properties(&self, schema: Option<&Schema>) -> Result<WriterProperties, SaciError> {
+        let compression = self.compression.to_parquet(self.compression_level)?;
+        let mut builder = WriterProperties::builder().set_compression(compression);
+
+        if let Some(rows) = self.max_row_group_size {
+            if rows == 0 {
+                return Err(SaciError::configuration(
+                    "parquet: 'max_row_group_size' must be at least 1",
+                ));
+            }
+            builder = builder.set_max_row_group_row_count(Some(rows));
+        }
+        if let Some(bytes) = self.data_page_size_limit {
+            if bytes == 0 {
+                return Err(SaciError::configuration(
+                    "parquet: 'data_page_size_limit' must be at least 1",
+                ));
+            }
+            builder = builder.set_data_page_size_limit(bytes);
+        }
+        if let Some(dict) = self.dictionary_enabled {
+            builder = builder.set_dictionary_enabled(dict);
+        }
+        if let Some(stats) = self.statistics_enabled {
+            builder = builder.set_statistics_enabled(stats.to_parquet());
+        }
+        if let Some(enabled) = self.bloom_filter_enabled {
+            builder = builder.set_bloom_filter_enabled(enabled);
+        }
+        if let Some(fpp) = self.bloom_filter_fpp {
+            if !fpp.is_finite() || fpp <= 0.0 || fpp >= 1.0 {
+                return Err(SaciError::configuration(
+                    "parquet: 'bloom_filter_fpp' must be strictly between 0.0 and 1.0",
+                ));
+            }
+            builder = builder.set_bloom_filter_fpp(fpp);
+        }
+        if let Some(ndv) = self.bloom_filter_ndv {
+            if ndv == 0 {
+                return Err(SaciError::configuration(
+                    "parquet: 'bloom_filter_ndv' must be at least 1",
+                ));
+            }
+            builder = builder.set_bloom_filter_max_ndv(ndv);
+        }
+        for col in &self.bloom_filter_columns {
+            if col.trim().is_empty() {
+                return Err(SaciError::configuration(
+                    "parquet: 'bloom_filter_columns' entries must not be empty",
+                ));
+            }
+            if let Some(s) = schema
+                && s.index_of(col).is_err()
+            {
+                return Err(SaciError::configuration(format!(
+                    "parquet: bloom_filter_columns column '{col}' is not in schema"
+                )));
+            }
+            builder = builder.set_column_bloom_filter_enabled(ColumnPath::from(col.as_str()), true);
+        }
+        Ok(builder.build())
+    }
 }
 
 impl Codec for ParquetCodec {
@@ -77,7 +331,8 @@ impl Codec for ParquetCodec {
     ) -> Result<Box<dyn BatchWriter>, SaciError> {
         // `ArrowWriter` buffers a row group of its own, so the handle arrives
         // unwrapped and `close` flushes through it.
-        let writer = ArrowWriter::try_new(output, schema, Some(writer_properties()))
+        let props = self.writer_properties(Some(&schema))?;
+        let writer = ArrowWriter::try_new(output, schema, Some(props))
             .map_err(|e| SaciError::generic(format!("parquet: writer init error: {e}")))?;
         Ok(Box::new(ParquetBatchWriter { writer }))
     }
@@ -100,9 +355,9 @@ impl Codec for ParquetCodec {
     /// Encode the whole batch as one payload: a complete Parquet file, footer
     /// included.
     fn encode_messages(&self, batch: &RecordBatch) -> Result<Vec<Vec<u8>>, SaciError> {
-        let mut writer =
-            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(writer_properties()))
-                .map_err(|e| SaciError::generic(format!("parquet: encode: {e}")))?;
+        let props = self.writer_properties(Some(batch.schema_ref()))?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))
+            .map_err(|e| SaciError::generic(format!("parquet: encode: {e}")))?;
         writer
             .write(batch)
             .map_err(|e| SaciError::generic(format!("parquet: encode: {e}")))?;
@@ -179,8 +434,33 @@ fn open_parquet<T: ChunkReader + 'static>(
     }))
 }
 
-/// Factory for [`ParquetCodec`]. Reads no options, so any key is refused.
+/// Factory for [`ParquetCodec`].
+///
+/// `config` options (all optional):
+/// - `compression`: `"snappy"` (default), `"zstd"`, `"gzip"`, `"lz4"`, `"brotli"`, `"uncompressed"`
+/// - `compression_level`: integer compression level for `gzip`, `brotli`, or `zstd`
+/// - `max_row_group_size`: positive integer row-group row limit
+/// - `data_page_size_limit`: positive integer byte limit per data page
+/// - `dictionary_enabled`: boolean
+/// - `bloom_filter_enabled`: boolean
+/// - `bloom_filter_fpp`: float in `(0.0, 1.0)`
+/// - `bloom_filter_ndv`: positive integer
+/// - `bloom_filter_columns`: string or array of column names
+/// - `statistics_enabled`: `"none"`, `"chunk"`, or `"page"`
 pub struct ParquetCodecFactory;
+
+const PARQUET_OPTIONS: &[&str] = &[
+    "compression",
+    "compression_level",
+    "max_row_group_size",
+    "data_page_size_limit",
+    "dictionary_enabled",
+    "bloom_filter_enabled",
+    "bloom_filter_fpp",
+    "bloom_filter_ndv",
+    "bloom_filter_columns",
+    "statistics_enabled",
+];
 
 impl CodecFactory for ParquetCodecFactory {
     fn format_name(&self) -> &'static str {
@@ -188,8 +468,87 @@ impl CodecFactory for ParquetCodecFactory {
     }
 
     fn build(&self, options: &ConfigValue) -> Result<Arc<dyn Codec>, SaciError> {
-        reject_unknown_options("parquet", options, &[])?;
-        Ok(Arc::new(ParquetCodec::new()))
+        reject_unknown_options("parquet", options, PARQUET_OPTIONS)?;
+        let mut codec = ParquetCodec::new();
+        if let Some(val) = options.get("compression") {
+            let name = val.as_str().ok_or_else(|| {
+                SaciError::configuration("parquet: option 'compression' must be a string")
+            })?;
+            codec = codec.compression(ParquetCompression::parse(name)?);
+        }
+        if let Some(val) = options.get("compression_level") {
+            let lvl = val
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    SaciError::configuration(
+                        "parquet: option 'compression_level' must be an integer",
+                    )
+                })?;
+            codec = codec.compression_level(lvl);
+        }
+        if let Some(val) = options.get("max_row_group_size") {
+            let rows = val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    SaciError::configuration(
+                        "parquet: option 'max_row_group_size' must be a non-negative integer",
+                    )
+                })?;
+            codec = codec.max_row_group_size(rows);
+        }
+        if let Some(val) = options.get("data_page_size_limit") {
+            let bytes = val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    SaciError::configuration(
+                        "parquet: option 'data_page_size_limit' must be a non-negative integer",
+                    )
+                })?;
+            codec = codec.data_page_size_limit(bytes);
+        }
+        if let Some(val) = options.get("dictionary_enabled") {
+            let enabled = val.as_bool().ok_or_else(|| {
+                SaciError::configuration("parquet: option 'dictionary_enabled' must be a boolean")
+            })?;
+            codec = codec.dictionary_enabled(enabled);
+        }
+        if let Some(val) = options.get("bloom_filter_enabled") {
+            let enabled = val.as_bool().ok_or_else(|| {
+                SaciError::configuration("parquet: option 'bloom_filter_enabled' must be a boolean")
+            })?;
+            codec = codec.bloom_filter_enabled(enabled);
+        }
+        if let Some(val) = options.get("bloom_filter_fpp") {
+            let fpp = val.as_f64().ok_or_else(|| {
+                SaciError::configuration("parquet: option 'bloom_filter_fpp' must be a number")
+            })?;
+            codec = codec.bloom_filter_fpp(fpp);
+        }
+        if let Some(val) = options.get("bloom_filter_ndv") {
+            let ndv = val.as_u64().ok_or_else(|| {
+                SaciError::configuration(
+                    "parquet: option 'bloom_filter_ndv' must be a non-negative integer",
+                )
+            })?;
+            codec = codec.bloom_filter_ndv(ndv);
+        }
+        if let Some(val) = options.get("bloom_filter_columns") {
+            let cols = one_or_many(val).map_err(|e| {
+                SaciError::configuration(format!("parquet: option 'bloom_filter_columns': {e}"))
+            })?;
+            codec = codec.bloom_filter_columns(cols);
+        }
+        if let Some(val) = options.get("statistics_enabled") {
+            let name = val.as_str().ok_or_else(|| {
+                SaciError::configuration("parquet: option 'statistics_enabled' must be a string")
+            })?;
+            codec = codec.statistics_enabled(ParquetStatistics::parse(name)?);
+        }
+        let _ = codec.writer_properties(None)?;
+        Ok(Arc::new(codec))
     }
 }
 
@@ -493,12 +852,82 @@ mod tests {
 
     #[test]
     fn an_option_the_format_does_not_read_is_a_configuration_error() {
-        let options = crate::codec::from_kdl_str("compression \"zstd\"").expect("parse kdl");
+        let options = crate::codec::from_kdl_str("bogus_opt \"x\"").expect("parse kdl");
         let Err(err) = ParquetCodecFactory.build(&options) else {
-            panic!("parquet reads no options");
+            panic!("unknown option must be refused");
         };
         assert_eq!(err.category(), "configuration");
-        assert_eq!(err.message(), "parquet: unknown option 'compression'");
+        assert_eq!(err.message(), "parquet: unknown option 'bogus_opt'");
+    }
+
+    #[test]
+    fn all_parquet_compression_codecs_and_writer_options_round_trip() {
+        for (kdl, expected_compression) in [
+            ("compression \"uncompressed\"", Compression::UNCOMPRESSED),
+            ("compression \"snappy\"", Compression::SNAPPY),
+            (
+                "compression \"zstd\"\ncompression_level 3",
+                Compression::ZSTD(ZstdLevel::try_new(3).unwrap()),
+            ),
+            (
+                "compression \"gzip\"\ncompression_level 6",
+                Compression::GZIP(GzipLevel::try_new(6).unwrap()),
+            ),
+            (
+                "compression \"brotli\"\ncompression_level 4",
+                Compression::BROTLI(BrotliLevel::try_new(4).unwrap()),
+            ),
+            ("compression \"lz4\"", Compression::LZ4_RAW),
+        ] {
+            let full_kdl = format!(
+                "{kdl}\nmax_row_group_size 100\ndata_page_size_limit 4096\ndictionary_enabled #false\nbloom_filter_enabled #true\nbloom_filter_fpp 0.01\nbloom_filter_ndv 1000\nbloom_filter_columns \"id\"\nstatistics_enabled \"chunk\""
+            );
+            let options = crate::codec::from_kdl_str(&full_kdl).expect("parse kdl");
+            let codec = ParquetCodecFactory.build(&options).expect("build");
+
+            let file = NamedTempFile::new().expect("temp file");
+            let mut writer = codec
+                .open_writer(Box::new(file.reopen().expect("reopen for write")), schema())
+                .expect("writer opens");
+            writer.write_batch(&batch(25)).expect("write");
+            writer.finish().expect("finish");
+
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(file.reopen().expect("reopen for meta"))
+                    .expect("reader builder");
+            let rg = builder.metadata().row_group(0);
+            assert_eq!(
+                std::mem::discriminant(&rg.column(0).compression()),
+                std::mem::discriminant(&expected_compression),
+                "unexpected compression variant: {:?}",
+                rg.column(0).compression()
+            );
+
+            let mut reader = codec
+                .open_reader(file.reopen().expect("reopen for read").into(), None)
+                .expect("reader opens");
+            let read_back = reader.next_batch().expect("read").expect("batch");
+            assert_eq!(read_back, batch(25));
+        }
+    }
+
+    #[test]
+    fn invalid_parquet_options_are_configuration_errors() {
+        for bad_kdl in [
+            "compression \"unknown\"",
+            "compression \"snappy\"\ncompression_level 3",
+            "max_row_group_size 0",
+            "data_page_size_limit 0",
+            "bloom_filter_fpp 1.5",
+            "bloom_filter_ndv 0",
+            "statistics_enabled \"bogus\"",
+        ] {
+            let options = crate::codec::from_kdl_str(bad_kdl).expect("parse kdl");
+            let Err(err) = ParquetCodecFactory.build(&options) else {
+                panic!("expected configuration error for: {bad_kdl}");
+            };
+            assert_eq!(err.category(), "configuration");
+        }
     }
 
     #[test]
@@ -657,5 +1086,16 @@ mod tests {
             panic!("only a whole Parquet file decodes");
         };
         assert!(err.message().contains("file header"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_bloom_filter_column_is_rejected_before_writing() {
+        let codec = ParquetCodec::new().bloom_filter_columns(vec!["no_such_col".to_string()]);
+        let err = match codec.open_writer(Box::new(Vec::new()), schema()) {
+            Ok(_) => panic!("expected configuration error for missing bloom_filter_columns"),
+            Err(err) => err,
+        };
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("no_such_col"), "got: {err}");
     }
 }

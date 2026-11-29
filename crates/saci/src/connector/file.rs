@@ -33,7 +33,7 @@ pub mod factory;
 pub mod sink;
 pub mod source;
 
-pub use config::{FileSinkConfig, FileSourceConfig};
+pub use config::{FileRotateConfig, FileSinkConfig, FileSourceConfig, FileWatchConfig};
 pub use factory::FileConnector;
 pub use sink::FileSink;
 pub use source::FileSource;

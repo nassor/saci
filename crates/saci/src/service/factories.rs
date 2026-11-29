@@ -13,7 +13,7 @@
 //! - `connector-kafka`: [`KafkaConnector`]
 //! - `connector-mariadb`: [`MariadbConnector`]
 //! - `connector-nats`: [`NatsConnector`]
-//! - `connector-otlp`: [`OtlpMetricsConnector`]
+//! - `connector-otlp`: [`OtlpMetricsConnector`], [`OtlpLogsConnector`], [`OtlpTracesConnector`]
 //! - `connector-postgresql`: [`PostgresConnector`]
 //! - `connector-redb`: [`RedbConnector`]
 //! - `connector-s3`: [`S3Connector`]
@@ -66,7 +66,7 @@ pub use crate::connector::mariadb::MariadbConnector;
 #[cfg(feature = "connector-nats")]
 pub use crate::connector::nats::NatsConnector;
 #[cfg(feature = "connector-otlp")]
-pub use crate::connector::otlp::OtlpMetricsConnector;
+pub use crate::connector::otlp::{OtlpLogsConnector, OtlpMetricsConnector, OtlpTracesConnector};
 #[cfg(feature = "connector-peer")]
 pub use crate::connector::peer::PeerConnector;
 #[cfg(feature = "connector-postgresql")]
@@ -111,7 +111,9 @@ pub const BUILTIN_CONNECTOR_FEATURES: &[(&str, &str)] = &[
     ("kafka", "connector-kafka"),
     ("mariadb", "connector-mariadb"),
     ("nats", "connector-nats"),
+    ("otlp-logs", "connector-otlp"),
     ("otlp-metrics", "connector-otlp"),
+    ("otlp-traces", "connector-otlp"),
     ("peer", "connector-peer"),
     ("postgresql", "connector-postgresql"),
     ("redb", "connector-redb"),
@@ -378,7 +380,10 @@ fn register_builtin_connectors(registry: &mut Registry) {
     registry.register(NatsConnector);
 
     #[cfg(feature = "connector-otlp")]
-    registry.register(OtlpMetricsConnector);
+    registry
+        .register(OtlpLogsConnector)
+        .register(OtlpMetricsConnector)
+        .register(OtlpTracesConnector);
 
     #[cfg(feature = "connector-postgresql")]
     registry.register(PostgresConnector);

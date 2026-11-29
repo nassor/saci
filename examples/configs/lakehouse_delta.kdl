@@ -1,0 +1,72 @@
+// SACI standalone service configuration writing a partitioned, Zstd-compressed
+// Delta Lake table over local storage with MERGE INTO upserts and compaction.
+//
+// Run:
+//   cargo run --features server,connector-file,codec-parquet,wasm-host --bin saci-service -- validate \
+//     --config examples/configs/lakehouse_delta.kdl --connectors-only
+
+mode "standalone"
+
+node id=1 name="saci-lakehouse" data_dir="${SACI_DATA_DIR:-/tmp/saci-lakehouse}"
+
+run "once"
+
+workflow "orders_lakehouse" {
+    codec "parquet_zstd" name="Parquet Zstd" format="parquet" {
+        config {
+            compression "zstd"
+            compression_level 3
+            max_row_group_size 65536
+            dictionary_enabled #true
+            statistics_enabled "page"
+        }
+    }
+
+    source "orders_in" connector="file" component="Order" codec="parquet_zstd" {
+        config {
+            path "${SACI_LAKEHOUSE_INPUT:-examples/configs/fixtures}"
+            glob "**/*.parquet*"
+            compression "auto"
+            hive_partitioning #true
+            partition_filter "dt >= '2026-01-01'"
+
+            field "id" type="int64" nullable=#false
+            field "dt" type="utf8" nullable=#false
+            field "amount" type="float64" nullable=#false
+            field "status" type="utf8" nullable=#false
+        }
+    }
+
+    sink "orders_delta" connector="file" component="Order" codec="parquet_zstd" {
+        config {
+            path "${SACI_DELTA_DIR:-/tmp/saci-orders-delta}"
+            compression "zstd"
+            partition_by "dt"
+            include_partition_columns #false
+
+            rotate {
+                max_rows 100000
+                max_bytes 134217728
+                max_age_ms 60000
+                prefix "part"
+                suffix ".parquet.zst"
+            }
+
+            table_format {
+                kind "delta"
+                write_mode "merge"
+                merge_keys "dt" "id"
+                schema_evolution #true
+                compact_min_files 8
+                max_commit_retries 5
+            }
+
+            field "id" type="int64" nullable=#false
+            field "dt" type="utf8" nullable=#false
+            field "amount" type="float64" nullable=#false
+            field "status" type="utf8" nullable=#false
+        }
+    }
+
+    link from="orders_in" to="orders_delta"
+}

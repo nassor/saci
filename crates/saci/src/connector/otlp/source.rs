@@ -58,6 +58,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The HTTP/2 connection preface, which a client sends before its first frame.
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Decode callback for one OTLP signal (metrics, logs, or traces).
+///
+/// Returns `(batch, encoded_response_bytes, optional_rejected_summary)`.
+pub(crate) type DecodeSignalFn = dyn Fn(
+        &'static str,
+        Encoding,
+        &[u8],
+        Option<&Schema>,
+    ) -> Result<(RecordBatch, Vec<u8>, Option<RejectedPoints>), SaciError>
+    + Send
+    + Sync;
+
 /// A listening OTLP/HTTP metrics source, or a url it reads on an interval.
 ///
 /// # Example
@@ -75,11 +87,16 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// .expect("the listener binds");
 /// println!("listening on {}", source.local_addr().expect("push mode"));
 /// ```
-pub struct OtlpMetricsSource {
+pub struct OtlpMetricsSource(OtlpHttpSource);
+
+/// Shared HTTP/1.1 + HTTP/2 + TLS push/pull source transport for OTLP signals.
+pub(crate) struct OtlpHttpSource {
+    what: &'static str,
     /// The schema every batch carries: the declared one, or the canonical one.
     schema: Arc<Schema>,
     /// The declared schema, which the rows are projected onto.
     target: Option<Arc<Schema>>,
+    decode: Arc<DecodeSignalFn>,
     state: State,
 }
 
@@ -100,6 +117,7 @@ enum State {
 
 /// The pull mode's live state.
 struct PullState {
+    what: &'static str,
     client: reqwest::Client,
     url: String,
     headers: HeaderMap,
@@ -117,10 +135,12 @@ struct PullState {
 
 /// What every accepted request is judged and decoded against.
 struct PushHandler {
+    what: &'static str,
     path: String,
     max_body_bytes: usize,
     bearer: Option<Vec<u8>>,
     target: Option<Arc<Schema>>,
+    decode: Arc<DecodeSignalFn>,
     tx: mpsc::Sender<Result<RecordBatch, SaciError>>,
 }
 
@@ -154,6 +174,16 @@ enum BodyRead {
     Failed(String),
 }
 
+fn metrics_decoder() -> Arc<DecodeSignalFn> {
+    Arc::new(|what, encoding, body, target| {
+        let request = schema::decode(encoding, what, body)?;
+        let (batch, conversion) = schema::export_request_to_record_batches(&request, target)?;
+        let response = schema::response_for(&conversion);
+        let encoded = schema::encode_response(encoding, &response)?;
+        Ok((batch, encoded, conversion.rejected))
+    })
+}
+
 impl OtlpMetricsSource {
     /// Build the source, binding a push mode's socket and opening a pull
     /// mode's client.
@@ -173,12 +203,47 @@ impl OtlpMetricsSource {
         target: Option<Arc<Schema>>,
     ) -> Result<Self, SaciError> {
         let mode = config.resolve_mode(WHAT)?;
-        let schema = target
-            .as_ref()
-            .map_or_else(schema::metrics_schema, Arc::clone);
+        Ok(Self(OtlpHttpSource::new(
+            WHAT,
+            mode,
+            schema::metrics_schema(),
+            target,
+            metrics_decoder(),
+        )?))
+    }
+
+    /// The bound address of a push source, `None` for a pull source.
+    ///
+    /// An ephemeral port is resolved here, so a test can bind port zero and
+    /// read back the port the kernel chose.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+#[async_trait]
+impl Source for OtlpMetricsSource {
+    fn schema(&self) -> Arc<Schema> {
+        self.0.schema()
+    }
+
+    async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+        self.0.next_batch().await
+    }
+}
+
+impl OtlpHttpSource {
+    pub(crate) fn new(
+        what: &'static str,
+        mode: SourceMode,
+        default_schema: Arc<Schema>,
+        target: Option<Arc<Schema>>,
+        decode: Arc<DecodeSignalFn>,
+    ) -> Result<Self, SaciError> {
+        let schema = target.as_ref().map_or(default_schema, Arc::clone);
         let state = match mode {
             SourceMode::Push(push) => {
-                let bound = bind_listener(&push, target.clone())?;
+                let bound = bind_listener(what, &push, target.clone(), Arc::clone(&decode))?;
                 State::Push {
                     listener: Some(bound.listener),
                     local_addr: bound.local_addr,
@@ -189,39 +254,26 @@ impl OtlpMetricsSource {
                     listen_failure: None,
                 }
             }
-            SourceMode::Pull(pull) => State::Pull(Box::new(pull_state(&pull)?)),
+            SourceMode::Pull(pull) => State::Pull(Box::new(pull_state(what, &pull)?)),
         };
         Ok(Self {
+            what,
             schema,
             target,
+            decode,
             state,
         })
     }
 
-    /// The bound address of a push source, `None` for a pull source.
-    ///
-    /// An ephemeral port is resolved here, so a test can bind port zero and
-    /// read back the port the kernel chose.
-    pub fn local_addr(&self) -> Option<SocketAddr> {
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         match &self.state {
             State::Push { local_addr, .. } => Some(*local_addr),
             State::Pull(_) => None,
         }
     }
 
-    /// Adopt a push mode's socket into the runtime and spawn its accept loop.
-    ///
-    /// Idempotent. The accept loop is spawned on the first read rather than in
-    /// the constructor, because a constructor runs outside the runtime that
-    /// serves the connection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SaciError::Generic`] when the bound socket cannot be adopted
-    /// into the runtime. The failure is kept and reported by every later read:
-    /// with no accept loop running, no request can arrive and a read would wait
-    /// forever.
     fn ensure_listening(&mut self) -> Result<(), SaciError> {
+        let what = self.what;
         let State::Push {
             listener,
             tls,
@@ -241,7 +293,7 @@ impl OtlpMetricsSource {
         };
         let listener = tokio::net::TcpListener::from_std(std_listener).map_err(|e| {
             let failure = SaciError::generic(format!(
-                "{WHAT}: cannot adopt the listener into the runtime: {e}"
+                "{what}: cannot adopt the listener into the runtime: {e}"
             ));
             *listen_failure = Some(failure.clone());
             failure
@@ -256,25 +308,23 @@ impl OtlpMetricsSource {
 }
 
 /// Read one body from the pull mode's url and queue the rows it held.
-///
-/// # Errors
-///
-/// Returns [`SaciError::Store`] when the request fails or the url answers a
-/// non-2xx status, [`SaciError::Configuration`] when the response names a
-/// `content-type` neither encoding matches, and [`SaciError::Generic`] when
-/// the body is not an OTLP request or is over `max_body_bytes`.
-async fn fetch(pull: &mut PullState, target: Option<&Schema>) -> Result<(), SaciError> {
+async fn fetch(
+    pull: &mut PullState,
+    decode: &DecodeSignalFn,
+    target: Option<&Schema>,
+) -> Result<(), SaciError> {
+    let what = pull.what;
     let response = pull
         .client
         .get(&pull.url)
         .headers(pull.headers.clone())
         .send()
         .await
-        .map_err(|e| SaciError::store(format!("{WHAT}: {} did not answer: {e}", pull.url)))?;
+        .map_err(|e| SaciError::store(format!("{what}: {} did not answer: {e}", pull.url)))?;
     let status = response.status();
     if !status.is_success() {
         return Err(SaciError::store(format!(
-            "{WHAT}: {} answered {status}",
+            "{what}: {} answered {status}",
             pull.url
         )));
     }
@@ -286,16 +336,15 @@ async fn fetch(pull: &mut PullState, target: Option<&Schema>) -> Result<(), Saci
         .to_string();
     let Some(encoding) = schema::encoding_for_media_type(&content_type) else {
         return Err(SaciError::configuration(format!(
-            "{WHAT}: {} answered content-type '{content_type}', and this connector reads {} and {}",
+            "{what}: {} answered content-type '{content_type}', and this connector reads {} and {}",
             pull.url,
             schema::CONTENT_TYPE_PROTOBUF,
             schema::CONTENT_TYPE_JSON
         )));
     };
-    let body = read_capped(response, pull.max_body_bytes).await?;
-    let request = schema::decode(encoding, WHAT, &body)?;
-    let (batch, conversion) = schema::export_request_to_record_batches(&request, target)?;
-    report_rejected(conversion.rejected.as_ref());
+    let body = read_capped(what, response, pull.max_body_bytes).await?;
+    let (batch, _resp, rejected) = decode(what, encoding, &body, target)?;
+    report_rejected(what, rejected.as_ref());
     if batch.num_rows() > 0 {
         pull.queued.push_back(batch);
     }
@@ -303,31 +352,33 @@ async fn fetch(pull: &mut PullState, target: Option<&Schema>) -> Result<(), Saci
 }
 
 /// Bind the push mode's socket, without adopting it into a runtime.
-///
-/// # Errors
-///
-/// Returns [`SaciError::Configuration`] when the address cannot be bound.
-fn bind_listener(push: &PushMode, target: Option<Arc<Schema>>) -> Result<PushListener, SaciError> {
+fn bind_listener(
+    what: &'static str,
+    push: &PushMode,
+    target: Option<Arc<Schema>>,
+    decode: Arc<DecodeSignalFn>,
+) -> Result<PushListener, SaciError> {
     crate::connector::otlp::install_ring();
     let tls = push
         .tls
         .as_ref()
         .map(|cfg| {
-            crate::tls::load_server_config(WHAT, cfg, &[b"h2", b"http/1.1"])
+            crate::tls::load_server_config(what, cfg, &[b"h2", b"http/1.1"])
                 .map(tokio_rustls::TlsAcceptor::from)
         })
         .transpose()?;
     let listener = std::net::TcpListener::bind(&push.bind).map_err(|e| {
-        SaciError::configuration(format!("{WHAT}: cannot bind '{}': {e}", push.bind))
+        SaciError::configuration(format!("{what}: cannot bind '{}': {e}", push.bind))
     })?;
     listener.set_nonblocking(true).map_err(|e| {
-        SaciError::configuration(format!("{WHAT}: set_nonblocking on '{}': {e}", push.bind))
+        SaciError::configuration(format!("{what}: set_nonblocking on '{}': {e}", push.bind))
     })?;
     let local_addr = listener.local_addr().map_err(|e| {
-        SaciError::configuration(format!("{WHAT}: local_addr on '{}': {e}", push.bind))
+        SaciError::configuration(format!("{what}: local_addr on '{}': {e}", push.bind))
     })?;
     let (tx, rx) = mpsc::channel(push.buffer);
     let handler = Arc::new(PushHandler {
+        what,
         path: push.path.clone(),
         max_body_bytes: push.max_body_bytes,
         bearer: push
@@ -335,6 +386,7 @@ fn bind_listener(push: &PushMode, target: Option<Arc<Schema>>) -> Result<PushLis
             .as_ref()
             .map(|auth: &AuthConfig| auth.bearer.clone().into_bytes()),
         target,
+        decode,
         tx,
     });
     Ok(PushListener {
@@ -356,34 +408,27 @@ struct PushListener {
 }
 
 /// Build the pull mode's client and state.
-///
-/// # Errors
-///
-/// Returns [`SaciError::Configuration`] when a header is not a valid pair or
-/// the client cannot be built.
-fn pull_state(pull: &PullMode) -> Result<PullState, SaciError> {
+fn pull_state(what: &'static str, pull: &PullMode) -> Result<PullState, SaciError> {
     crate::connector::otlp::install_ring();
     let mut headers = HeaderMap::with_capacity(pull.headers.len());
     for (name, value) in &pull.headers {
         let name = header::HeaderName::try_from(name.as_str()).map_err(|e| {
-            SaciError::configuration(format!("{WHAT}: '{name}' is not a valid header name: {e}"))
+            SaciError::configuration(format!("{what}: '{name}' is not a valid header name: {e}"))
         })?;
         let value = header::HeaderValue::try_from(value.as_str()).map_err(|e| {
-            SaciError::configuration(format!("{WHAT}: header '{name}' has an invalid value: {e}"))
+            SaciError::configuration(format!("{what}: header '{name}' has an invalid value: {e}"))
         })?;
         headers.append(name, value);
     }
-    let builder = reqwest::Client::builder()
-        // A pull reads whole bodies, one after another, so the timeout is the
-        // whole exchange rather than an idle gap.
-        .timeout(Duration::from_millis(30_000));
+    let builder = reqwest::Client::builder().timeout(Duration::from_millis(30_000));
     let client =
-        crate::connector::otlp::config::apply_reqwest_tls(WHAT, builder, pull.tls.as_ref())?
+        crate::connector::otlp::config::apply_reqwest_tls(what, builder, pull.tls.as_ref())?
             .build()
             .map_err(|e| {
-                SaciError::configuration(format!("{WHAT}: cannot build an HTTP client: {e}"))
+                SaciError::configuration(format!("{what}: cannot build an HTTP client: {e}"))
             })?;
     Ok(PullState {
+        what,
         client,
         url: pull.url.clone(),
         headers,
@@ -396,13 +441,8 @@ fn pull_state(pull: &PullMode) -> Result<PullState, SaciError> {
     })
 }
 
-/// Read a response body, refusing one over `max_bytes`.
-///
-/// # Errors
-///
-/// Returns [`SaciError::Store`] when the body stops early, and
-/// [`SaciError::Generic`] when it is over the cap.
 async fn read_capped(
+    what: &'static str,
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Bytes, SaciError> {
@@ -410,11 +450,11 @@ async fn read_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| SaciError::store(format!("{WHAT}: the body stopped early: {e}")))?
+        .map_err(|e| SaciError::store(format!("{what}: the body stopped early: {e}")))?
     {
         if body.len() + chunk.len() > max_bytes {
             return Err(SaciError::generic(format!(
-                "{WHAT}: the body is over max_body_bytes ({max_bytes})"
+                "{what}: the body is over max_body_bytes ({max_bytes})"
             )));
         }
         body.extend_from_slice(&chunk);
@@ -422,8 +462,8 @@ async fn read_capped(
     Ok(Bytes::from(body))
 }
 
-/// Report the data points one conversion could not carry.
-fn report_rejected(rejected: Option<&RejectedPoints>) {
+/// Report the items one conversion could not carry.
+fn report_rejected(what: &'static str, rejected: Option<&RejectedPoints>) {
     let Some(rejected) = rejected else {
         return;
     };
@@ -431,14 +471,14 @@ fn report_rejected(rejected: Option<&RejectedPoints>) {
     tracing::warn!(
         rejected = rejected.count,
         reason = %rejected.reason,
-        "{WHAT}: data points the Arrow view cannot represent were dropped"
+        "{what}: data points the Arrow view cannot represent were dropped"
     );
     #[cfg(not(feature = "tracing"))]
-    let _ = rejected;
+    let _ = (what, rejected);
 }
 
 #[async_trait]
-impl Source for OtlpMetricsSource {
+impl Source for OtlpHttpSource {
     fn schema(&self) -> Arc<Schema> {
         Arc::clone(&self.schema)
     }
@@ -447,12 +487,11 @@ impl Source for OtlpMetricsSource {
         if matches!(self.state, State::Push { .. }) {
             self.ensure_listening()?;
         }
+        let decode = Arc::clone(&self.decode);
         match &mut self.state {
             State::Push { rx, .. } => match rx.recv().await {
                 Some(Ok(batch)) => Ok(Some(batch)),
                 Some(Err(e)) => Err(e),
-                // Every sender is gone, which only happens once the handler
-                // itself has been dropped, and is terminal.
                 None => Ok(None),
             },
             State::Pull(pull) => {
@@ -468,7 +507,7 @@ impl Source for OtlpMetricsSource {
                         let interval = pull.interval;
                         tokio::time::sleep(interval).await;
                     }
-                    fetch(pull, target).await?;
+                    fetch(pull, decode.as_ref(), target).await?;
                     pull.read_before = true;
                     if pull.stop_at_end {
                         pull.done = true;
@@ -479,15 +518,13 @@ impl Source for OtlpMetricsSource {
     }
 }
 
-impl Drop for OtlpMetricsSource {
+impl Drop for OtlpHttpSource {
     fn drop(&mut self) {
         if let State::Push { tasks, .. } = &mut self.state {
             for task in tasks.drain(..) {
                 task.abort();
             }
         }
-        // A per-connection task ends on its next `tx.send`, which fails once
-        // the receiver is dropped with this struct.
     }
 }
 
@@ -497,12 +534,13 @@ async fn accept(
     tls: Option<tokio_rustls::TlsAcceptor>,
     handler: Arc<PushHandler>,
 ) {
+    let what = handler.what;
     loop {
         let (stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(_e) => {
                 #[cfg(feature = "tracing")]
-                tracing::warn!(error = %_e, "{WHAT}: accept failed");
+                tracing::warn!(error = %_e, "{what}: accept failed");
                 #[cfg(not(feature = "tracing"))]
                 let _ = _e;
                 continue;
@@ -528,7 +566,7 @@ async fn accept(
                     None => {
                         if !preface_settled(&stream).await {
                             #[cfg(feature = "tracing")]
-                            tracing::debug!("{WHAT}: dropped a connection that sent no request");
+                            tracing::debug!("{what}: dropped a connection that sent no request");
                             return;
                         }
                         builder
@@ -543,14 +581,14 @@ async fn accept(
                                 Ok(Ok(stream)) => stream,
                                 Ok(Err(_e)) => {
                                     #[cfg(feature = "tracing")]
-                                    tracing::warn!(error = %_e, "{WHAT}: TLS handshake failed");
+                                    tracing::warn!(error = %_e, "{what}: TLS handshake failed");
                                     #[cfg(not(feature = "tracing"))]
                                     let _ = _e;
                                     return;
                                 }
                                 Err(_) => {
                                     #[cfg(feature = "tracing")]
-                                    tracing::debug!("{WHAT}: TLS handshake timed out");
+                                    tracing::debug!("{what}: TLS handshake timed out");
                                     return;
                                 }
                             };
@@ -566,7 +604,7 @@ async fn accept(
                 };
             if let Err(_e) = served {
                 #[cfg(feature = "tracing")]
-                tracing::debug!(error = %_e, "{WHAT}: connection ended");
+                tracing::debug!(error = %_e, "{what}: connection ended");
                 #[cfg(not(feature = "tracing"))]
                 let _ = _e;
             }
@@ -638,7 +676,10 @@ async fn serve_hyper(
         BodyRead::Failed(reason) => {
             let answer = Answer::refusal(
                 StatusCode::BAD_REQUEST,
-                format!("{WHAT}: the request body could not be read: {reason}"),
+                format!(
+                    "{}: the request body could not be read: {reason}",
+                    handler.what
+                ),
                 false,
             );
             handler.respond(answer)
@@ -672,17 +713,18 @@ impl PushHandler {
     /// Checked in order: path, method, token. A `404` before a `405` means an
     /// unknown path never advertises which methods the real one takes.
     fn reject(&self, method: &Method, path: &str, headers: &HeaderMap) -> Option<Answer> {
+        let what = self.what;
         if path != self.path {
             return Some(Answer::refusal(
                 StatusCode::NOT_FOUND,
-                format!("{WHAT}: no such path"),
+                format!("{what}: no such path"),
                 false,
             ));
         }
         if method != Method::POST {
             return Some(Answer::refusal(
                 StatusCode::METHOD_NOT_ALLOWED,
-                format!("{WHAT}: {method} is not accepted here"),
+                format!("{what}: {method} is not accepted here"),
                 true,
             ));
         }
@@ -694,7 +736,7 @@ impl PushHandler {
             if !ok {
                 return Some(Answer::refusal(
                     StatusCode::UNAUTHORIZED,
-                    format!("{WHAT}: bearer token missing or wrong"),
+                    format!("{what}: bearer token missing or wrong"),
                     false,
                 ));
             }
@@ -714,10 +756,11 @@ impl PushHandler {
 
     /// The `413` an oversized body is answered with.
     fn too_large(&self) -> Answer {
+        let what = self.what;
         Answer::refusal(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
-                "{WHAT}: the body is over max_body_bytes ({})",
+                "{what}: the body is over max_body_bytes ({})",
                 self.max_body_bytes
             ),
             false,
@@ -727,10 +770,11 @@ impl PushHandler {
     /// The `415` a body of a media type this connector does not read is
     /// answered with.
     fn unsupported_media_type(&self, content_type: &str) -> Answer {
+        let what = self.what;
         Answer::refusal(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!(
-                "{WHAT}: content-type '{content_type}' is neither {} nor {}",
+                "{what}: content-type '{content_type}' is neither {} nor {}",
                 schema::CONTENT_TYPE_PROTOBUF,
                 schema::CONTENT_TYPE_JSON
             ),
@@ -743,43 +787,27 @@ impl PushHandler {
     /// The rows go down the channel in one send, so a body is taken whole or
     /// not at all: a retry of a request this source refused duplicates no row.
     async fn accept(&self, encoding: Encoding, body: &Bytes) -> Answer {
-        let request = match schema::decode(encoding, WHAT, body) {
-            Ok(request) => request,
-            Err(e) => {
-                // The runner counts a source error, so a sender posting
-                // undecodable bodies is visible without reading the logs.
-                let _ = self.tx.send(Err(e.clone())).await;
-                return Answer::refusal(StatusCode::BAD_REQUEST, e.message(), false);
-            }
-        };
-        let (batch, conversion) =
-            match schema::export_request_to_record_batches(&request, self.target.as_deref()) {
-                Ok(converted) => converted,
+        let (batch, encoded_response, rejected) =
+            match (self.decode)(self.what, encoding, body, self.target.as_deref()) {
+                Ok(decoded) => decoded,
                 Err(e) => {
                     let _ = self.tx.send(Err(e.clone())).await;
                     return Answer::refusal(StatusCode::BAD_REQUEST, e.message(), false);
                 }
             };
-        report_rejected(conversion.rejected.as_ref());
-        // A payload that held no row is still taken: OTLP counts a request
-        // that carried nothing as accepted, and a body whose metrics were all
-        // empty is one.
+        report_rejected(self.what, rejected.as_ref());
         if batch.num_rows() > 0 && self.tx.send(Ok(batch)).await.is_err() {
             return Answer::refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("{WHAT}: the source was dropped"),
+                format!("{}: the source was dropped", self.what),
                 false,
             );
         }
-        let response = schema::response_for(&conversion);
-        match schema::encode_response(encoding, &response) {
-            Ok(body) => Answer {
-                status: StatusCode::OK,
-                body,
-                encoding: Some(encoding),
-                allow: false,
-            },
-            Err(e) => Answer::refusal(StatusCode::INTERNAL_SERVER_ERROR, e.message(), false),
+        Answer {
+            status: StatusCode::OK,
+            body: encoded_response,
+            encoding: Some(encoding),
+            allow: false,
         }
     }
 
@@ -827,7 +855,8 @@ mod tests {
     use super::*;
 
     fn handler(push: PushMode) -> Arc<PushHandler> {
-        let listener = bind_listener(&push, None).expect("the listener binds");
+        let listener =
+            bind_listener(WHAT, &push, None, metrics_decoder()).expect("the listener binds");
         listener.handler
     }
 

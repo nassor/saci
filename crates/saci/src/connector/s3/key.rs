@@ -10,12 +10,31 @@ use object_store::path::Path;
 /// objects in the order they were written. `seq` is the number of objects the
 /// sink has uploaded so far, zero-padded to six digits, which keeps two objects
 /// opened inside one millisecond distinct.
-pub(crate) fn object_key(prefix: &str, suffix: &str, opened_at: DateTime<Utc>, seq: u64) -> Path {
+#[cfg(test)]
+fn object_key(prefix: &str, suffix: &str, opened_at: DateTime<Utc>, seq: u64) -> Path {
+    partitioned_object_key(prefix, "", suffix, opened_at, seq)
+}
+
+/// `{prefix}/{partition_dir}/{YYYYMMDDTHHMMSS.mmmZ}-{NNNNNN}{suffix}` (omitting
+/// `partition_dir` when empty).
+pub(crate) fn partitioned_object_key(
+    prefix: &str,
+    partition_dir: &str,
+    suffix: &str,
+    opened_at: DateTime<Utc>,
+    seq: u64,
+) -> Path {
     let stem = format!(
         "{}-{seq:06}{suffix}",
         opened_at.format("%Y%m%dT%H%M%S%.3fZ")
     );
-    Path::from(prefix).join(stem)
+    let mut base = Path::from(prefix);
+    if !partition_dir.is_empty() {
+        for seg in partition_dir.split('/').filter(|s| !s.is_empty()) {
+            base = base.join(seg);
+        }
+    }
+    base.join(stem)
 }
 
 #[cfg(test)]
