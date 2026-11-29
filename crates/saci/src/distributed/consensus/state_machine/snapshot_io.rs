@@ -3,7 +3,9 @@
 //! `dump_state` reads every table into owned records for Arrow IPC
 //! serialization; `restore_state` replaces the current state with a dump and
 //! rebuilds the `arrow_claims_by_batch` secondary index, optionally writing the
-//! openraft watermarks in the same commit.
+//! openraft watermarks in the same commit. The `arrow_sm_meta` entries other
+//! than the two watermarks (the removed-member set and the rebalanced width)
+//! travel with the tables.
 
 use redb::{Database, ReadableDatabase, ReadableTable};
 
@@ -19,16 +21,26 @@ use super::records::{
 
 /// Full snapshot of all state machine tables.
 ///
-/// Returned by [`dump_state`]: `(master_batches, claims, checkpoints, instances)`.
+/// Returned by [`dump_state`]: `(master_batches, claims, checkpoints, instances,
+/// meta)`, where `meta` holds every `arrow_sm_meta` entry except the
+/// `last_applied` and `last_membership` watermarks.
 pub type DumpedState = (
     Vec<MasterBatchRecord>,
     Vec<(uuid::Uuid, ClaimRecord)>,
     Vec<([u8; 20], CheckpointRecord)>,
     Vec<(uuid::Uuid, InstanceRecord)>,
+    Vec<(String, Vec<u8>)>,
 );
 
+/// Whether `key` is one of the openraft watermarks, which a snapshot carries
+/// in its own metadata rather than as replicated state.
+fn is_watermark(key: &str) -> bool {
+    key == KEY_SM_LAST_APPLIED || key == KEY_SM_LAST_MEMBERSHIP
+}
+
 /// Dump all tables from `db` into a snapshot representation for Arrow IPC
-/// serialization. Returns `(master_batches, claims, checkpoints, instances)`.
+/// serialization. Returns `(master_batches, claims, checkpoints, instances,
+/// meta)`.
 pub fn dump_state(db: &Database) -> SaciResult<DumpedState> {
     let txn = db
         .begin_read()
@@ -95,7 +107,20 @@ pub fn dump_state(db: &Database) -> SaciResult<DumpedState> {
         }
     }
 
-    Ok((batches, claims, checkpoints, instances))
+    let mut meta = Vec::new();
+    if let Ok(table) = txn.open_table(SM_META_TABLE) {
+        for item in table
+            .iter()
+            .map_err(|e| SaciError::generic(format!("sm_meta iter: {e}")))?
+        {
+            let (k, v) = item.map_err(|e| SaciError::generic(format!("sm_meta iter item: {e}")))?;
+            if !is_watermark(k.value()) {
+                meta.push((k.value().to_string(), v.value().to_vec()));
+            }
+        }
+    }
+
+    Ok((batches, claims, checkpoints, instances, meta))
 }
 
 /// Restore all tables from a dump produced by [`dump_state`].
@@ -103,6 +128,7 @@ pub fn dump_state(db: &Database) -> SaciResult<DumpedState> {
 /// Clears existing state, then installs the snapshot content. Optional watermarks
 /// (`last_applied_bytes`, `last_membership_bytes`) are written in the same
 /// transaction, so install and watermark are fate-shared in one commit and fsync.
+/// Every `arrow_sm_meta` entry other than the watermarks is replaced by `meta`.
 ///
 /// Rebuilds the `arrow_claims_by_batch` secondary index from the claims.
 pub fn restore_state(
@@ -112,6 +138,7 @@ pub fn restore_state(
     checkpoints: Vec<([u8; 20], CheckpointRecord)>,
     instances: Vec<(uuid::Uuid, InstanceRecord)>,
     sm_meta: Option<(&[u8], &[u8])>, // (last_applied_bytes, last_membership_bytes)
+    meta: Vec<(String, Vec<u8>)>,
 ) -> SaciResult<()> {
     let txn = db
         .begin_write()
@@ -204,12 +231,40 @@ pub fn restore_state(
                 .map_err(|e| SaciError::generic(format!("insert instance: {e}")))?;
         }
 
+        let mut meta_table = txn
+            .open_table(SM_META_TABLE)
+            .map_err(|e| SaciError::generic(format!("open sm_meta: {e}")))?;
+        let stale: Vec<String> = {
+            let mut keys = Vec::new();
+            for item in meta_table
+                .iter()
+                .map_err(|e| SaciError::generic(format!("sm_meta iter: {e}")))?
+            {
+                let (k, _) =
+                    item.map_err(|e| SaciError::generic(format!("sm_meta iter item: {e}")))?;
+                if !is_watermark(k.value()) {
+                    keys.push(k.value().to_string());
+                }
+            }
+            keys
+        };
+        for key in &stale {
+            meta_table
+                .remove(key.as_str())
+                .map_err(|e| SaciError::generic(format!("remove sm_meta {key}: {e}")))?;
+        }
+        for (key, value) in &meta {
+            if is_watermark(key) {
+                continue;
+            }
+            meta_table
+                .insert(key.as_str(), value.as_slice())
+                .map_err(|e| SaciError::generic(format!("write sm_meta {key}: {e}")))?;
+        }
+
         // Write sm_meta watermarks in the same transaction so install and
         // watermark commit atomically.
         if let Some((applied_bytes, membership_bytes)) = sm_meta {
-            let mut meta_table = txn
-                .open_table(SM_META_TABLE)
-                .map_err(|e| SaciError::generic(format!("open sm_meta: {e}")))?;
             meta_table
                 .insert(KEY_SM_LAST_APPLIED, applied_bytes)
                 .map_err(|e| SaciError::generic(format!("write sm_last_applied: {e}")))?;
@@ -283,14 +338,14 @@ mod tests {
         )
         .unwrap();
 
-        let (batches, claims, checkpoints, instances) = dump_state(&db).unwrap();
+        let (batches, claims, checkpoints, instances, meta) = dump_state(&db).unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(claims.len(), 1);
         assert_eq!(checkpoints.len(), 1);
         assert_eq!(instances.len(), 1);
 
         let (db2, _path2) = temp_db();
-        restore_state(&db2, batches, claims, checkpoints, instances, None).unwrap();
+        restore_state(&db2, batches, claims, checkpoints, instances, None, meta).unwrap();
 
         let batch = read_master_batch(&db2, 1).unwrap().unwrap();
         assert_eq!(batch.component, "orders");
@@ -346,9 +401,9 @@ mod tests {
         )
         .unwrap();
 
-        let (batches, claims, checkpoints, instances) = dump_state(&db).unwrap();
+        let (batches, claims, checkpoints, instances, meta) = dump_state(&db).unwrap();
         let (db2, _path2) = temp_db();
-        restore_state(&db2, batches, claims, checkpoints, instances, None).unwrap();
+        restore_state(&db2, batches, claims, checkpoints, instances, None, meta).unwrap();
 
         // The secondary index must be populated in db2.
         {
@@ -455,8 +510,8 @@ mod tests {
         .unwrap();
 
         // Dump db1 → restore into db2.
-        let (batches, claims, checkpoints, instances) = dump_state(&db1).unwrap();
-        restore_state(&db2, batches, claims, checkpoints, instances, None).unwrap();
+        let (batches, claims, checkpoints, instances, meta) = dump_state(&db1).unwrap();
+        restore_state(&db2, batches, claims, checkpoints, instances, None, meta).unwrap();
 
         // db2 must contain exactly {batch 1, 2} and claim c1, not batch 3 or c4.
         assert!(

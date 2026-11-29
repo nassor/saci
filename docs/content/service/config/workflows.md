@@ -345,7 +345,7 @@ instead: [Embedding saci-service](@/library/service/_index.md).
 | `to` | string | required | the downstream `operator`, `wasm`, `plugin` or `sink` node id |
 | `branch` | string | none | labels the edge, so the upstream processor or router can choose it per batch or row |
 | `schema_evolution` | string or block | inherits workflow `schema_evolution` | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
-| `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
+| `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. Every voter reads the workflow's sources, so give each voter a disjoint share of the input, such as a per-node path through `${SACI_NODE_ID}`; a source every voter reads in full delivers each row once per voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
 
 ### retry
 

@@ -112,7 +112,11 @@ impl ExchangeSystem {
     /// within a workflow.
     ///
     /// The id must be unique per workflow: two exchange systems sharing one
-    /// share an inbox, and each would drain the other's rows.
+    /// share an inbox, and each would drain the other's rows. Every node of a
+    /// workflow must use the same id for the same operator: the receiver
+    /// queues a peer's rows under the stage id the sender names, and a
+    /// processor of the cluster DAG runner picks up any stage that is neither
+    /// a `link:` stage nor another processor's id.
     #[must_use]
     pub fn with_stage_id(mut self, stage_id: impl Into<String>) -> Self {
         self.stage_id = stage_id.into();
@@ -191,6 +195,31 @@ impl ExchangeSystem {
                 &self.mode,
             )?
         };
+        // A peer's batch may order its columns differently; align each by
+        // name before the positional concat, refusing any other difference.
+        let policy = crate::schema::EvolutionPolicy {
+            drop_extra_columns: true,
+            ..crate::schema::EvolutionPolicy::strict()
+        };
+        let received = received
+            .into_iter()
+            .map(|b| {
+                if b.num_columns() != schema.fields().len() {
+                    return Err(SaciError::configuration(format!(
+                        "{} columns where this node has {}",
+                        b.num_columns(),
+                        schema.fields().len()
+                    )));
+                }
+                crate::schema::evolve_batch(&b, &schema, policy)
+            })
+            .collect::<SaciResult<Vec<_>>>()
+            .map_err(|e| {
+                SaciError::configuration(format!(
+                    "exchange stage '{}' received a '{}' batch whose schema differs from this node's: {e}",
+                    self.stage_id, self.source_component
+                ))
+            })?;
         data.put_batch_named(self.target_component, concat_or_empty(&schema, received)?)
     }
 }
@@ -379,6 +408,73 @@ mod tests {
         let out2 = ds2.batch_named("Item").unwrap().clone();
 
         assert_eq!(out1.num_rows() + out2.num_rows(), 3);
+    }
+
+    /// A peer batch whose columns come in another order is aligned by name;
+    /// one missing a column is refused instead of panicking the concat.
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn distributed_exchange_aligns_peer_batches_by_name() {
+        use std::collections::BTreeMap;
+
+        use crate::distributed::exchange::InMemoryExchangeMesh;
+
+        let mesh = InMemoryExchangeMesh::new();
+        let r1 = mesh.add_router(1, BTreeMap::from([(1, "127.0.0.1:9301".to_string())]));
+        let sys = ExchangeSystem::in_place(
+            "Item",
+            PartitionMode::Hash {
+                keys: vec!["k".to_string()],
+            },
+        )
+        .unwrap()
+        .with_stage_id("ex_node");
+        let run = |local: RecordBatch| {
+            let mut ds = Dataset::new();
+            ds.insert_resource(DistributedExchangeResource {
+                router: Arc::clone(&r1),
+                workflow_id: "wf".to_string(),
+            });
+            ds.register_schema("Item", sample_schema()).unwrap();
+            ds.append_record_batch("Item", local).unwrap();
+            let result = sys.run_sync(&mut ds).expect("runs synchronously");
+            result.map(|()| ds.batch_named("Item").unwrap().clone())
+        };
+
+        let swapped = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("v", DataType::Int64, false),
+                Field::new("k", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![7])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["peer"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        r1.inbox("wf", "ex_node", "Item").try_push(swapped).unwrap();
+        let out = run(sample_batch(&[("local", 1)])).unwrap();
+        assert_eq!(out.num_rows(), 2);
+        let mut keys: Vec<&str> = out
+            .column_by_name("k")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["local", "peer"]);
+
+        let narrow = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec!["peer"])) as ArrayRef],
+        )
+        .unwrap();
+        r1.inbox("wf", "ex_node", "Item").try_push(narrow).unwrap();
+        let err = run(sample_batch(&[("local", 1)])).unwrap_err();
+        assert!(err.to_string().contains("schema differs"), "{err}");
     }
 
     /// One process holds every partition, so broadcasting to them must not

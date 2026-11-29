@@ -1392,6 +1392,40 @@ workflow "w" {{
         assert!(err.contains("does not use 'target_ordinal'"), "{err}");
     }
 
+    #[test]
+    fn partition_by_block_gather_and_defaults() {
+        use crate::partition::PartitionMode;
+        let mode_of = |block: &str| {
+            let raw = format!(
+                "mode \"cluster\"\nnode id=1 data_dir=\"/tmp/saci\"\ncluster {{\n    \
+                 bootstrap #true\n    peer id=1 addr=\"127.0.0.1:9000\"\n}}\n\
+                 workflow \"w\" {{\n    source \"in\" connector=\"noop\" component=\"X\"\n    \
+                 sink \"out\" connector=\"noop\" component=\"X\"\n    \
+                 link from=\"in\" to=\"out\" {{\n        {block}\n    }}\n}}\n"
+            );
+            parse(&raw).expect("parses").workflows[0].links[0].partition_mode()
+        };
+
+        assert_eq!(
+            mode_of(r#"partition_by mode="gather" target_ordinal=2"#).expect("gather resolves"),
+            Some(PartitionMode::Gather { target_ordinal: 2 })
+        );
+        let err = mode_of(r#"partition_by mode="scatter""#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid link partition_by mode"), "{err}");
+        assert_eq!(
+            PartitionBySpec::Structured {
+                mode: None,
+                keys: Vec::new(),
+                target_ordinal: None,
+            }
+            .to_partition_mode()
+            .expect("an empty block resolves"),
+            PartitionMode::RoundRobin
+        );
+    }
+
     fn stream_kdl(sources: &str, sinks: &str, links: &str) -> String {
         format!(
             r#"

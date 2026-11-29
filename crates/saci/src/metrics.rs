@@ -29,7 +29,8 @@
 //! | `saci_sink_pending_rows` | the same two runners, per sink that answers its backlog probe |
 //! | `saci_source_rows_total` | standalone, stream and cluster runners |
 //! | `saci_watchdog_ticks_total`, `saci_ready`, `saci_uptime_seconds` | the HTTP watchdog task |
-//! | `saci_raft_commit_index`, `saci_raft_term`, `saci_raft_leader_id` | the cluster runner's Raft gauge task |
+//! | `saci_raft_commit_index`, `saci_raft_term`, `saci_raft_leader_id` | the cluster runner's gauge task |
+//! | `saci_exchange_outbox_entries` | the same task, from the node's exchange router: chunks queued for a peer and not yet acknowledged |
 //! | `saci_processor_*` | the wasm host, from the WIT `run-metrics` record and `host-io::metric` |
 //! | `saci_window_watermark_seconds` | the standalone and stream runners, per windowed processor node |
 //! | `saci_window_late_arrivals_total` | the same two runners, per arrival such a node dropped whole |
@@ -67,7 +68,7 @@
 ///
 /// Processor-chosen names are unbounded input, and every new attribute value
 /// adds a permanent entry to the SDK's aggregation store.
-// The instrument set is unconditional: `/metrics` exposes all thirty-two series
+// The instrument set is unconditional: `/metrics` exposes all thirty-three series
 // with help text before any value is recorded, whichever writers the build
 // compiles in. A `service`-only build has no Raft or processor writer, so those
 // members are legitimately unread there.
@@ -92,6 +93,7 @@ pub(crate) struct Instruments {
     raft_commit_index: opentelemetry::metrics::Gauge<f64>,
     raft_term: opentelemetry::metrics::Gauge<f64>,
     raft_leader_id: opentelemetry::metrics::Gauge<f64>,
+    exchange_outbox_entries: opentelemetry::metrics::Gauge<f64>,
     processor_batch_duration: opentelemetry::metrics::Histogram<f64>,
     processor_rows_in: opentelemetry::metrics::Counter<u64>,
     processor_rows_out: opentelemetry::metrics::Counter<u64>,
@@ -242,6 +244,10 @@ impl Instruments {
                 .f64_gauge("saci_raft_leader_id")
                 .with_description("Current Raft leader node ID")
                 .build(),
+            exchange_outbox_entries: meter
+                .f64_gauge("saci_exchange_outbox_entries")
+                .with_description("Exchange chunks queued for a peer and not yet acknowledged")
+                .build(),
             processor_batch_duration: meter
                 .f64_histogram("saci_processor_batch_duration_seconds")
                 .with_description("Processor run-batch wall time in seconds")
@@ -384,6 +390,12 @@ impl Instruments {
         self.raft_term.record(term as f64, &[]);
         self.raft_leader_id
             .record(leader_id.map_or(-1.0, |id| id as f64), &[]);
+    }
+
+    /// Latest count of exchange chunks queued for a peer and not yet
+    /// acknowledged, over every workflow of this node.
+    pub(crate) fn exchange_outbox(&self, entries: u64) {
+        self.exchange_outbox_entries.record(entries as f64, &[]);
     }
 
     /// Whether processor-chosen metric `name` may be recorded.
@@ -719,6 +731,8 @@ impl Instruments {
     pub(crate) fn service_gauges(&self, _ticks: u64, _ready: bool, _uptime_seconds: f64) {}
     #[inline]
     pub(crate) fn raft(&self, _commit_index: u64, _term: u64, _leader_id: Option<u64>) {}
+    #[inline]
+    pub(crate) fn exchange_outbox(&self, _entries: u64) {}
 }
 
 /// Zero-sized stand-in for the workflow handle when `metrics` is off.

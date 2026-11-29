@@ -100,8 +100,8 @@ pub use self::store::StoreConfig;
 pub use self::window::WindowConfig;
 pub(crate) use self::workflow::NodeKind;
 pub use self::workflow::{
-    CodecSpec, CorruptRecordPolicy, LinkSpec, SchemaEvolutionConfig, SchemaSpec, SinkSpec,
-    SourceSpec, WorkflowSpec,
+    CodecSpec, CorruptRecordPolicy, LinkSpec, PartitionBySpec, SchemaEvolutionConfig, SchemaSpec,
+    SinkSpec, SourceSpec, WorkflowSpec,
 };
 pub use super::alert::AlertsConfig;
 pub use super::dlq::{DlqBlock, DlqConfig, DlqReplayPoint};
@@ -497,8 +497,7 @@ impl ServiceConfig {
             }
 
             if let Some(listen) = &config.listen_addr
-                && (validate_peer_addr(listen).is_err()
-                    || listen.trim().parse::<SocketAddr>().is_err())
+                && (validate_peer_addr(listen).is_err() || listen.parse::<SocketAddr>().is_err())
             {
                 return Err(SaciError::configuration(format!(
                     "invalid cluster.listen_addr {listen:?}: it is the address peers dial, \
@@ -506,19 +505,57 @@ impl ServiceConfig {
                 )));
             }
 
+            for (i, a) in config.peers.iter().enumerate() {
+                if let Some(b) = config.peers[i + 1..].iter().find(|b| b.addr == a.addr) {
+                    return Err(SaciError::configuration(format!(
+                        "cluster peers id={} and id={} share addr {:?}",
+                        a.id, b.id, a.addr
+                    )));
+                }
+            }
+
             let node_id = self.node.id;
-            let in_peers = config.peers.iter().any(|p| p.id == node_id);
-            let has_dynamic_addr = config
-                .listen_addr
-                .as_deref()
-                .is_some_and(|a| !a.trim().is_empty());
-            if !in_peers {
+            if let Some(listen) = &config.listen_addr
+                && let Some(other) = config
+                    .peers
+                    .iter()
+                    .find(|p| p.id != node_id && &p.addr == listen)
+            {
+                return Err(SaciError::configuration(format!(
+                    "cluster.listen_addr {listen:?} is peer id={}'s addr",
+                    other.id
+                )));
+            }
+
+            let own_peer = config.peers.iter().find(|p| p.id == node_id);
+            if let Some(own) = own_peer {
+                let own_socket = own.addr.parse::<SocketAddr>().ok();
+                match (&config.listen_addr, own_socket) {
+                    (Some(listen), Some(own_socket))
+                        if listen.parse::<SocketAddr>().ok() != Some(own_socket) =>
+                    {
+                        return Err(SaciError::configuration(format!(
+                            "cluster.listen_addr {listen:?} differs from peer id={node_id} addr \
+                             {:?}; set one address, which this node both binds and advertises",
+                            own.addr
+                        )));
+                    }
+                    (None, None) => {
+                        return Err(SaciError::configuration(format!(
+                            "cluster peer id={node_id} addr {:?} is this node's own address and \
+                             is not an ip:port; set cluster.listen_addr to the ip:port to bind",
+                            own.addr
+                        )));
+                    }
+                    _ => {}
+                }
+            } else {
                 if config.bootstrap {
                     return Err(SaciError::configuration(format!(
                         "node id {node_id} is not listed in cluster.peers and cannot set cluster.bootstrap=#true"
                     )));
                 }
-                if !has_dynamic_addr {
+                if config.listen_addr.is_none() {
                     return Err(SaciError::configuration(format!(
                         "node id {node_id} is not listed in cluster.peers and cluster.listen_addr is not set"
                     )));
@@ -1942,6 +1979,127 @@ cluster {
             err.contains("cluster peer id=1 has invalid addr: \"localhost\" has no port"),
             "got: {err}"
         );
+    }
+
+    /// Validate a cluster config for node `node_id` whose `cluster` block
+    /// holds `body`.
+    fn validate_cluster(node_id: u64, body: &str) -> SaciResult<()> {
+        let raw = format!(
+            "mode \"cluster\"\nnode id={node_id} data_dir=\"/tmp/saci-test\"\ncluster {{\n{body}\n}}\n{DAG_WORKFLOW}"
+        );
+        parse(&raw).expect("parse should succeed").validate()
+    }
+
+    fn cluster_refusal(node_id: u64, body: &str) -> String {
+        validate_cluster(node_id, body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn duplicate_peer_id_is_refused() {
+        let err = cluster_refusal(
+            1,
+            "bootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"\npeer id=1 addr=\"127.0.0.1:9001\"",
+        );
+        assert!(
+            err.contains("cluster peers contain duplicate id: 1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_peer_addr_is_refused() {
+        let err = cluster_refusal(
+            1,
+            "bootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"\npeer id=2 addr=\"127.0.0.1:9000\"",
+        );
+        assert!(
+            err.contains("cluster peers id=1 and id=2 share addr \"127.0.0.1:9000\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn listen_addr_equal_to_another_peer_is_refused() {
+        let err = cluster_refusal(
+            3,
+            "listen_addr \"127.0.0.1:9001\"\npeer id=1 addr=\"127.0.0.1:9001\"",
+        );
+        assert!(
+            err.contains("cluster.listen_addr \"127.0.0.1:9001\" is peer id=1's addr"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn listen_addr_differing_from_own_peer_addr_is_refused() {
+        let err = cluster_refusal(
+            1,
+            "bootstrap #true\nlisten_addr \"127.0.0.1:9100\"\npeer id=1 addr=\"127.0.0.1:9000\"",
+        );
+        assert!(
+            err.contains(
+                "cluster.listen_addr \"127.0.0.1:9100\" differs from peer id=1 addr \
+                 \"127.0.0.1:9000\"; set one address, which this node both binds and advertises"
+            ),
+            "{err}"
+        );
+        validate_cluster(
+            1,
+            "bootstrap #true\nlisten_addr \"127.0.0.1:9000\"\npeer id=1 addr=\"127.0.0.1:9000\"",
+        )
+        .expect("an equal listen_addr validates");
+        validate_cluster(
+            1,
+            "bootstrap #true\nlisten_addr \"10.0.0.1:9000\"\npeer id=1 addr=\"node-1:9000\"",
+        )
+        .expect("a hostname peer addr is not compared");
+    }
+
+    #[test]
+    fn own_hostname_peer_addr_needs_listen_addr() {
+        let err = cluster_refusal(1, "bootstrap #true\npeer id=1 addr=\"node-1:9000\"");
+        assert!(
+            err.contains(
+                "cluster peer id=1 addr \"node-1:9000\" is this node's own address and is not \
+                 an ip:port; set cluster.listen_addr to the ip:port to bind"
+            ),
+            "{err}"
+        );
+        validate_cluster(
+            1,
+            "bootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"\npeer id=2 addr=\"node-2:9000\"",
+        )
+        .expect("another peer's hostname needs nothing from this node");
+    }
+
+    #[test]
+    fn snapshot_log_interval_zero_is_refused() {
+        let err = cluster_refusal(
+            1,
+            "bootstrap #true\nsnapshot_log_interval 0\npeer id=1 addr=\"127.0.0.1:9000\"",
+        );
+        assert!(
+            err.contains("snapshot_log_interval must be at least 1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn listen_addr_round_trips_through_to_kdl() {
+        let raw = format!(
+            "mode \"cluster\"\nnode id=3 data_dir=\"/tmp/saci-test\"\ncluster {{\n\
+             listen_addr \"127.0.0.1:9003\"\npeer id=1 addr=\"127.0.0.1:9001\"\n}}\n{DAG_WORKFLOW}"
+        );
+        let config = parse(&raw).expect("parses");
+        config.validate().expect("validates");
+        let written = config.to_kdl().expect("writes");
+        assert!(written.contains("127.0.0.1:9003"), "{written}");
+        let back = parse(&written).expect("reads back");
+        let ServiceMode::Cluster { config: cluster } = &back.mode else {
+            panic!("cluster mode survives: {written}");
+        };
+        assert_eq!(cluster.listen_addr.as_deref(), Some("127.0.0.1:9003"));
+        assert_eq!(as_json(&back), as_json(&config));
     }
 
     // ── Writer ───────────────────────────────────────────────────────────────

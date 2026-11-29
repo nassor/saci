@@ -8,7 +8,7 @@
 //! ```text
 //! Header (16 bytes):
 //!   [8 bytes: ARROWSNA]  magic
-//!   [4 bytes LE u32: 2]  version
+//!   [4 bytes LE u32: 3]  version
 //!   [4 bytes LE u32]     CRC-32 (IEEE) of the body that follows
 //! Body (repeated):
 //!   [4 bytes LE u32 = chunk length]
@@ -21,8 +21,10 @@
 //! RecordBatch data sit inside `MasterBatchRecord.ipc_bytes` as opaque binary fields
 //! of the postcard rows.
 //!
-//! Version 2 is the current format. Version 1 snapshots used JSON chunks and are not
-//! readable here.
+//! Version 3 is the current format: version 2 plus a trailing `Meta` chunk that
+//! carries the `arrow_sm_meta` entries other than the openraft watermarks (the
+//! removed-member set and the rebalanced width). A version 2 snapshot lacks
+//! them and is refused, as is a version 1 snapshot, which used JSON chunks.
 //!
 //! ## Install procedure
 //!
@@ -53,10 +55,12 @@ pub(crate) mod raft_impl {
         Claims(Vec<(String, ClaimRecord)>), // uuid string → record
         Checkpoints(Vec<(String, CheckpointRecord)>), // hex key → record
         Instances(Vec<(String, InstanceRecord)>), // uuid string → record
+        /// `arrow_sm_meta` entries other than the openraft watermarks.
+        Meta(Vec<(String, Vec<u8>)>),
     }
 
     const SNAPSHOT_MAGIC: &[u8; 8] = b"ARROWSNA";
-    const SNAPSHOT_VERSION: u32 = 2;
+    const SNAPSHOT_VERSION: u32 = 3;
     const HEADER_LEN: usize = 16; // 8 + 4 + 4
 
     /// CRC-32 (IEEE 802.3 polynomial 0xEDB88320), hand-rolled to avoid a dependency.
@@ -147,7 +151,7 @@ pub(crate) mod raft_impl {
     }
 
     pub fn build_snapshot_bytes(db: &Database) -> Result<Vec<u8>, SaciError> {
-        let (batches, claims, checkpoints, instances) = dump_state(db)?;
+        let (batches, claims, checkpoints, instances, meta) = dump_state(db)?;
 
         let claims_str: Vec<(String, ClaimRecord)> = claims
             .into_iter()
@@ -170,6 +174,8 @@ pub(crate) mod raft_impl {
         write_chunk(&mut body, &SnapshotChunk::Checkpoints(cp_str))
             .map_err(|e| SaciError::generic(format!("snapshot write: {e}")))?;
         write_chunk(&mut body, &SnapshotChunk::Instances(inst_str))
+            .map_err(|e| SaciError::generic(format!("snapshot write: {e}")))?;
+        write_chunk(&mut body, &SnapshotChunk::Meta(meta))
             .map_err(|e| SaciError::generic(format!("snapshot write: {e}")))?;
         // Sentinel.
         body.extend_from_slice(&0u32.to_le_bytes());
@@ -195,6 +201,7 @@ pub(crate) mod raft_impl {
         let mut claims = Vec::new();
         let mut checkpoints = Vec::new();
         let mut instances = Vec::new();
+        let mut meta = Vec::new();
 
         for chunk in chunks {
             match chunk {
@@ -225,10 +232,11 @@ pub(crate) mod raft_impl {
                         instances.push((id, rec));
                     }
                 }
+                SnapshotChunk::Meta(m) => meta = m,
             }
         }
 
-        restore_state(db, batches, claims, checkpoints, instances, sm_meta)
+        restore_state(db, batches, claims, checkpoints, instances, sm_meta, meta)
     }
 
     /// openraft `RaftSnapshotBuilder` that serializes the redb state as a
@@ -407,6 +415,52 @@ pub(crate) mod raft_impl {
                 err.to_string().contains("CRC"),
                 "install must reject tampered snapshot: {err}"
             );
+        }
+
+        /// A version 2 snapshot carries no `Meta` chunk, so a node installing
+        /// it would lose the removed-member set; the header check refuses it.
+        #[test]
+        fn snapshot_v2_is_refused_by_version() {
+            let (db, _path) = temp_db();
+            let mut snap = build_snapshot_bytes(&db).unwrap();
+            snap[8..12].copy_from_slice(&2u32.to_le_bytes());
+            let (dst, _dst_path) = temp_db();
+            let err = install_snapshot_bytes(&dst, &snap, None).unwrap_err();
+            assert!(
+                err.to_string().contains("snapshot version 2 not supported"),
+                "{err}"
+            );
+        }
+
+        /// The removed-member set and the rebalanced width travel in the
+        /// snapshot.
+        #[test]
+        fn snapshot_carries_cluster_bookkeeping() {
+            use crate::distributed::consensus::state_machine::{
+                read_rebalanced_width, read_removed_members,
+            };
+
+            let (db, _path) = temp_db();
+            apply(&db, ConsensusCommand::MemberRemoved { node_id: 4 }).unwrap();
+            apply(
+                &db,
+                ConsensusCommand::RebalancePartitions {
+                    new_num_instances: 2,
+                    removed_instance_ids: Vec::new(),
+                    now_at_propose: 5,
+                },
+            )
+            .unwrap();
+            let snap = build_snapshot_bytes(&db).unwrap();
+
+            let (dst, _dst_path) = temp_db();
+            apply(&dst, ConsensusCommand::MemberRemoved { node_id: 9 }).unwrap();
+            install_snapshot_bytes(&dst, &snap, None).unwrap();
+            assert_eq!(
+                read_removed_members(&dst).unwrap(),
+                std::collections::BTreeSet::from([4])
+            );
+            assert_eq!(read_rebalanced_width(&dst).unwrap(), Some(2));
         }
     }
 }

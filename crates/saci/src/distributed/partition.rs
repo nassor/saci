@@ -154,6 +154,22 @@ pub trait PartitionSource: Send + Sync {
         Ok(0)
     }
 
+    /// Disqualify a master batch no runner can process, so it is never
+    /// claimed again.
+    ///
+    /// [`DistributedRunner`](crate::distributed::runner::DistributedRunner)
+    /// calls it after `RunnerConfig::max_claim_releases` consecutive releases
+    /// of the batch's claims. The default implementation does nothing, which
+    /// suits a source with no poison state; the runner still backs off between
+    /// releases.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot record the poisoning.
+    async fn poison_batch(&self, _batch_id: u64) -> SaciResult<()> {
+        Ok(())
+    }
+
     /// Load the rows `claim` covers from the master batch this store holds.
     ///
     /// `Ok(None)` means the store keeps no payload for the batch, so the
@@ -180,7 +196,9 @@ pub trait PartitionSource: Send + Sync {
 /// # Errors
 ///
 /// Returns [`SaciError::Store`] when non-empty bytes decode as neither form, when
-/// a dataset image lacks `component`, or when `row_end` exceeds the batch's rows.
+/// the stream decode panics (a malformed buffer span the Arrow reader asserts
+/// on), when a dataset image lacks `component`, or when `row_end` exceeds the
+/// batch's rows.
 pub(crate) fn decode_master_batch_slice(
     component: &str,
     ipc_bytes: &[u8],
@@ -191,18 +209,31 @@ pub(crate) fn decode_master_batch_slice(
         return Ok(None);
     }
     let full = if let Ok(reader) = StreamReader::try_new(Cursor::new(ipc_bytes), None) {
-        let schema = reader.schema();
-        let mut parts = Vec::new();
-        for item in reader {
-            parts.push(item.map_err(|e| {
-                SaciError::store(format!("master batch IPC stream decode failed: {e}"))
-            })?);
-        }
-        if parts.len() == 1 {
-            parts.pop().expect("len == 1")
-        } else {
-            concat_batches(&schema, &parts)
-                .map_err(|e| SaciError::store(format!("master batch IPC concat failed: {e}")))?
+        // `AssertUnwindSafe` is sound: a panic ends this decode with `Err`,
+        // and nothing outside the closure observes the reader afterwards.
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let schema = reader.schema();
+            let mut parts = Vec::new();
+            for item in reader {
+                parts.push(item.map_err(|e| {
+                    SaciError::store(format!("master batch IPC stream decode failed: {e}"))
+                })?);
+            }
+            if parts.len() == 1 {
+                Ok(parts.pop().expect("len == 1"))
+            } else {
+                concat_batches(&schema, &parts)
+                    .map_err(|e| SaciError::store(format!("master batch IPC concat failed: {e}")))
+            }
+        }));
+        match decoded {
+            Ok(batch) => batch?,
+            Err(payload) => {
+                return Err(SaciError::store(format!(
+                    "master batch IPC stream decode panicked: {}",
+                    crate::dataset::panic_payload_message(&*payload)
+                )));
+            }
         }
     } else if let Ok(dataset) = crate::dataset::Dataset::read_ipc(&mut &*ipc_bytes) {
         dataset.batch_named(component).cloned().map_err(|_| {
@@ -388,5 +419,18 @@ mod tests {
                 .contains("claim row range 2..5 exceeds master batch rows 4"),
             "{past_end}"
         );
+    }
+
+    /// A buffer span past its message body makes the Arrow reader assert; the
+    /// decode must return an error instead of unwinding into the runner.
+    #[test]
+    fn decode_master_batch_slice_errors_on_overrunning_buffer() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/arrow-ipc-conformance/vectors/buffer_overruns_body.saci");
+        let vector = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("read conformance vector {}: {e}", path.display()));
+        let len = u32::from_le_bytes(vector[..4].try_into().unwrap()) as usize;
+        let frame = &vector[4..4 + len];
+        assert!(decode_master_batch_slice("c", frame, 0, 1).is_err());
     }
 }

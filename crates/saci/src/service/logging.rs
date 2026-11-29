@@ -18,15 +18,15 @@
 //! ## Filtering
 //!
 //! When `RUST_LOG` is not set the filter is
-//! `saci=<log_level>,tower_http=<log_level>,error` plus three always-on
-//! directives, `saci::flow_control=info`, `saci::windowing=warn` and
-//! `saci::heal=warn`.
+//! `saci=<log_level>,tower_http=<log_level>,error` plus five always-on
+//! directives, `saci::flow_control=info`, `saci::windowing=warn`,
+//! `saci::heal=warn`, `saci::dlq=warn` and `saci::cluster=warn`.
 //! `log_level` defaults to `error`, so a service that is behaving says nothing
 //! beyond the flow-control lines and no span is materialised at all.
 //!
-//! `RUST_LOG` replaces the level directives, never those three:
+//! `RUST_LOG` replaces the level directives, never those five:
 //! [`EnvFilter::add_directive`] replaces an equal-target directive, and a
-//! longer target beats the `saci` prefix, so all three survive `log_level
+//! longer target beats the `saci` prefix, so all five survive `log_level
 //! "off"` and `RUST_LOG=off` alike.
 //!
 //! ## Sampling
@@ -50,7 +50,7 @@ use crate::error::{SaciError, SaciResult};
 use crate::inspector::Inspector;
 use crate::service::config::{LogFormat, ObservabilityConfig};
 use crate::service::sampling::{
-    DLQ_TARGET, FLOW_CONTROL_TARGET, HEAL_TARGET, Sampler, WINDOWING_TARGET,
+    CLUSTER_TARGET, DLQ_TARGET, FLOW_CONTROL_TARGET, HEAL_TARGET, Sampler, WINDOWING_TARGET,
 };
 use crate::service::span_metrics::SpanMetricsLayer;
 
@@ -227,11 +227,11 @@ pub fn init_logging(
 /// error-only by default, and `tower_http` follows `log_level` so HTTP request
 /// lines appear only when the operator asks for them.
 ///
-/// The [`FLOW_CONTROL_TARGET`], [`WINDOWING_TARGET`], [`HEAL_TARGET`] and
-/// [`DLQ_TARGET`] directives are added
+/// The [`FLOW_CONTROL_TARGET`], [`WINDOWING_TARGET`], [`HEAL_TARGET`],
+/// [`DLQ_TARGET`] and [`CLUSTER_TARGET`] directives are added
 /// last and unconditionally. [`EnvFilter::add_directive`] replaces an
 /// equal-target directive, so they win over a `RUST_LOG` that names any of
-/// them, and a longer target beats the `saci` prefix directive, so all four
+/// them, and a longer target beats the `saci` prefix directive, so all five
 /// pass under `log_level "off"` and `RUST_LOG=off` alike.
 ///
 /// The windowing directive is `warn`, not `info`. Flow control reports a
@@ -263,6 +263,11 @@ pub(crate) fn env_filter_for(log_level: &str, rust_log: Option<&str>) -> EnvFilt
     )
     .add_directive(
         format!("{DLQ_TARGET}=warn")
+            .parse()
+            .expect("a static directive parses"),
+    )
+    .add_directive(
+        format!("{CLUSTER_TARGET}=warn")
             .parse()
             .expect("a static directive parses"),
     )

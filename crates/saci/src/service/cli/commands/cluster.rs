@@ -114,18 +114,37 @@ fn http_client() -> Result<reqwest::Client, SaciError> {
         .map_err(|e| SaciError::generic(format!("failed to build HTTP client: {e}")))
 }
 
-/// The error for a mutating request that got no answer. A timeout says the
-/// change may still have committed, so the operator checks before retrying.
+/// The error for a mutating request that got no answer: the client timed
+/// out, or the node answered HTTP 408 because the change did not finish
+/// inside its own request timeout. Either way the change may still have
+/// committed, so the operator checks before retrying.
+#[cfg(feature = "service-cluster")]
+fn no_answer_error() -> SaciError {
+    SaciError::generic(
+        "no answer before the request timed out; the change may have been applied, \
+         check 'cluster members'",
+    )
+}
+
+/// The error for a mutating request that could not be sent or answered.
 #[cfg(feature = "service-cluster")]
 fn mutation_send_error(base: &str, e: &reqwest::Error) -> SaciError {
     if e.is_timeout() {
-        SaciError::generic(format!(
-            "no response within {CLIENT_TIMEOUT_SECS}s; the change may have been applied, \
-             check 'cluster members'"
-        ))
+        no_answer_error()
     } else {
         SaciError::generic(format!("failed to reach {base}: {e}"))
     }
+}
+
+/// The error for a mutating request the node refused with `status`.
+#[cfg(feature = "service-cluster")]
+async fn mutation_status_error(path: &str, resp: reqwest::Response) -> SaciError {
+    let status = resp.status();
+    if status == reqwest::StatusCode::REQUEST_TIMEOUT {
+        return no_answer_error();
+    }
+    let text = resp.text().await.unwrap_or_default();
+    SaciError::generic(format!("{path} returned HTTP {status}: {text}"))
 }
 
 /// Show cluster status from the running node's HTTP API.
@@ -243,11 +262,7 @@ async fn cmd_join(
         .await
         .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(SaciError::generic(format!(
-            "/api/cluster/join returned HTTP {status}: {text}"
-        )));
+        return Err(mutation_status_error("/api/cluster/join", resp).await);
     }
     let body: ClusterMutationResponse = resp
         .json()
@@ -269,11 +284,7 @@ async fn cmd_leave(global: &GlobalOpts, node_id: u64, url: Option<&str>) -> Resu
         .await
         .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(SaciError::generic(format!(
-            "/api/cluster/leave returned HTTP {status}: {text}"
-        )));
+        return Err(mutation_status_error("/api/cluster/leave", resp).await);
     }
     let body: ClusterMutationResponse = resp
         .json()
@@ -301,11 +312,7 @@ async fn cmd_rebalance(
         .await
         .map_err(|e| mutation_send_error(&base, &e))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(SaciError::generic(format!(
-            "/api/cluster/rebalance returned HTTP {status}: {text}"
-        )));
+        return Err(mutation_status_error("/api/cluster/rebalance", resp).await);
     }
     let body: ClusterMutationResponse = resp.json().await.map_err(|e| {
         SaciError::generic(format!("failed to parse cluster rebalance response: {e}"))

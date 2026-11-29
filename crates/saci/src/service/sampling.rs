@@ -28,18 +28,20 @@
 //! ancestor to the nearest enabled one and so would report a dropped root's
 //! child as a root.
 //!
-//! ## The four exceptions
+//! ## The five exceptions
 //!
-//! [`FLOW_CONTROL_TARGET`], [`WINDOWING_TARGET`], [`HEAL_TARGET`] and
-//! [`DLQ_TARGET`] are
+//! [`FLOW_CONTROL_TARGET`], [`WINDOWING_TARGET`], [`HEAL_TARGET`],
+//! [`DLQ_TARGET`] and [`CLUSTER_TARGET`] are
 //! never sampled and never filtered by level: the adaptive flow controller's
 //! lines are how an operator sees admission control working at the error-only
 //! default, the windowing lines are how they see a windowed node dropping
 //! every arrival it is handed, which otherwise looks exactly like an idle
 //! pipeline, the self-healing lines are how they see a connector that had
 //! to be replaced, which otherwise looks exactly like one that never failed,
-//! and the dead letter lines are how they see a batch a sink refused, which
-//! otherwise looks exactly like a batch that was never produced.
+//! the dead letter lines are how they see a batch a sink refused, which
+//! otherwise looks exactly like a batch that was never produced, and the
+//! cluster lines are how they see rows held for an unreachable peer or a
+//! node leaving the cluster.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -80,12 +82,22 @@ pub const HEAL_TARGET: &str = "saci::heal";
 /// an operator gets of either.
 pub const DLQ_TARGET: &str = "saci::dlq";
 
+/// Target of the cluster lines.
+///
+/// Carried by the same always-on `EnvFilter` directive and the same
+/// [`Sampler`] bypass as [`FLOW_CONTROL_TARGET`], for the same reason: rows
+/// held for an unreachable peer, a batch poisoned after repeated releases
+/// and a node's own removal are what an operator must see at the
+/// error-only default.
+pub const CLUSTER_TARGET: &str = crate::distributed::CLUSTER_LOG_TARGET;
+
 /// Whether `target` bypasses both ratios and the level filter.
 fn never_sampled(target: &str) -> bool {
     target == FLOW_CONTROL_TARGET
         || target == WINDOWING_TARGET
         || target == HEAL_TARGET
         || target == DLQ_TARGET
+        || target == CLUSTER_TARGET
 }
 
 /// One whole unit of the fixed-point accumulator [`Ratio`] adds into.
@@ -447,6 +459,7 @@ mod tests {
             tracing::warn!(target: WINDOWING_TARGET, "w");
             tracing::warn!(target: HEAL_TARGET, "h");
             tracing::warn!(target: DLQ_TARGET, "d");
+            tracing::warn!(target: CLUSTER_TARGET, "c");
             tracing::info!("y");
             tracing::error!("z");
         });
@@ -458,9 +471,10 @@ mod tests {
                 (FLOW_CONTROL_TARGET, "x"),
                 (WINDOWING_TARGET, "w"),
                 (HEAL_TARGET, "h"),
-                (DLQ_TARGET, "d")
+                (DLQ_TARGET, "d"),
+                (CLUSTER_TARGET, "c")
             ],
-            "only the four bypassing targets survive: {logs:?}"
+            "only the five bypassing targets survive: {logs:?}"
         );
     }
 }

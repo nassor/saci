@@ -23,6 +23,7 @@ use super::super::records::{
 };
 
 use super::batch::{increment_release_attempts, reset_release_attempts};
+use super::membership::write_rebalanced_width;
 
 /// Scan `arrow_claims_by_batch` for a specific `batch_id` and check whether
 /// `[row_range_start, row_range_end)` overlaps any `Claimed` or `Completed`
@@ -701,18 +702,24 @@ fn partition_claimed(
     Ok((to_release, claimed_others))
 }
 
-/// Every accumulator checkpoint key, plus the batches to re-shard: the newest
-/// checkpoint per owning instance in instance order, then checkpoints whose
-/// claim is gone (earlier rebalance shards) in key order. A fixed order matters
-/// because the f64 merge is not associative and every replica must write the
-/// same bytes.
+/// Every accumulator checkpoint key to replace, plus the batches to re-shard:
+/// the newest checkpoint per owning instance in instance order, then
+/// checkpoints with no owner (earlier rebalance shards, and claims released
+/// back to the pool) in key order. A fixed order matters because the f64 merge
+/// is not associative and every replica must write the same bytes.
+///
+/// A checkpoint whose payload does not decode as a window accumulator stays
+/// where it is and joins no merge, so one bad payload cannot halt every
+/// replica's apply.
 #[cfg(feature = "windows")]
 fn collect_accumulators(
     rtxn: &redb::ReadTransaction,
 ) -> SaciResult<(Vec<[u8; 20]>, Vec<arrow_array::RecordBatch>)> {
     use super::super::records::{CHECKPOINTS, CheckpointRecord};
+    use crate::component::Component as _;
     use crate::distributed::accumulator_store::decode_accumulator_ipc;
     use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+    use crate::windows::WindowAccumulator;
 
     type Newest = ((u64, u64, [u8; 16]), arrow_array::RecordBatch);
 
@@ -748,10 +755,15 @@ fn collect_accumulators(
             continue;
         }
         let cp: CheckpointRecord = dec(v.value())?;
-        old_cp_keys.push(key_bytes);
-        let Some(batch) = decode_accumulator_ipc(&cp.ipc_bytes)? else {
-            continue;
+        let batch = match decode_accumulator_ipc(&cp.ipc_bytes) {
+            Ok(Some(batch)) if WindowAccumulator::from_record_batch(&batch).is_ok() => batch,
+            Ok(None) => {
+                old_cp_keys.push(key_bytes);
+                continue;
+            }
+            Ok(Some(_)) | Err(_) => continue,
         };
+        old_cp_keys.push(key_bytes);
         let mut claim_bytes = [0u8; 16];
         claim_bytes.copy_from_slice(&key_bytes[..16]);
         let owner = match &claims_table {
@@ -760,7 +772,8 @@ fn collect_accumulators(
                 .map_err(|e| SaciError::generic(format!("get claim (rebalance): {e}")))?
                 .map(|g| dec::<ClaimRecord>(g.value()))
                 .transpose()?
-                .map(|rec| rec.instance_id),
+                .map(|rec| rec.instance_id)
+                .filter(|instance| *instance != [0u8; 16]),
             None => None,
         };
         let Some(instance) = owner else {
@@ -794,7 +807,9 @@ fn collect_accumulators(
 ///    a runner that loaded the old state cannot save it over the new shards.
 ///
 /// A shard that would reach the checkpoint cap refuses the whole rebalance and
-/// writes nothing.
+/// writes nothing. Every other outcome records `new_num_instances` as the
+/// rebalanced width, so the leader can tell a rebalance for the current voter
+/// count already happened.
 pub(crate) fn apply_rebalance_partitions(
     db: &Database,
     new_num_instances: u32,
@@ -820,6 +835,12 @@ pub(crate) fn apply_rebalance_partitions(
     drop(rtxn);
 
     if to_release.is_empty() && acc_batches.is_empty() {
+        let txn = db
+            .begin_write()
+            .map_err(|e| SaciError::generic(format!("redb write txn (rebalance): {e}")))?;
+        write_rebalanced_width(&txn, new_num_instances.max(1))?;
+        txn.commit()
+            .map_err(|e| SaciError::generic(format!("commit (rebalance): {e}")))?;
         return Ok(ConsensusResponse::PartitionsRebalanced {
             released_claims: 0,
             rebalanced_accumulators: 0,
@@ -935,6 +956,7 @@ pub(crate) fn apply_rebalance_partitions(
         }
     }
 
+    write_rebalanced_width(&txn, new_num_instances.max(1))?;
     txn.commit()
         .map_err(|e| SaciError::generic(format!("commit (rebalance): {e}")))?;
     Ok(ConsensusResponse::PartitionsRebalanced {
@@ -2028,12 +2050,15 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].window_id, 2, "closed window 1 must not resurrect");
 
+        // The rebalance replaced claim2's checkpoint with the shard, so the
+        // save names the shard alone, as the runner does once the chain's
+        // checkpoint is gone.
         let claim3 = register_and_claim(&db, 3, inst, 400);
         let resp = save_acc(
             &db,
             claim3,
             window_ipc(2, 25.0),
-            Some(claim2),
+            None,
             Some(ConsumedShard {
                 ordinal: 1,
                 created_at: 300,
@@ -2298,5 +2323,40 @@ mod tests {
                 "a refused rebalance leaves every checkpoint in place"
             );
         }
+    }
+
+    /// A checkpoint that does not decode as a window accumulator joins no
+    /// merge: the rebalance applies and the checkpoint stays where it was.
+    #[cfg(feature = "windows")]
+    #[test]
+    fn rebalance_keeps_undecodable_accumulator_and_does_not_fail() {
+        use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+        use crate::distributed::consensus::state_machine::read_checkpoint;
+        use crate::distributed::consensus::state_machine::tests::{register_and_claim, save_acc};
+
+        let (db, _path) = temp_db();
+        let claim = register_and_claim(&db, 1, uuid::Uuid::now_v7(), 10);
+        let saved = save_acc(&db, claim, vec![1], None, None, 20);
+        assert!(
+            matches!(saved, ConsensusResponse::CheckpointWritten { .. }),
+            "{saved:?}"
+        );
+
+        let rebal = apply(
+            &db,
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 2,
+                removed_instance_ids: Vec::new(),
+                now_at_propose: 30,
+            },
+        );
+        assert!(
+            matches!(rebal, Ok(ConsensusResponse::PartitionsRebalanced { .. })),
+            "{rebal:?}"
+        );
+        let kept = read_checkpoint(&db, claim, ACCUMULATOR_STAGE_SENTINEL)
+            .unwrap()
+            .expect("the undecodable checkpoint stays");
+        assert_eq!(kept.ipc_bytes, vec![1]);
     }
 }

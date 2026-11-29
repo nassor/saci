@@ -27,7 +27,7 @@ use crate::distributed::consensus::snapshot::raft_impl::{
 use crate::distributed::consensus::state_machine::{
     KEY_SM_LAST_APPLIED, KEY_SM_LAST_MEMBERSHIP, apply as sm_apply,
 };
-use crate::distributed::consensus::types::{ConsensusResponse, SaciTypeConfig};
+use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse, SaciTypeConfig};
 
 /// State machine applying committed Arrow-IPC [`ConsensusCommand`](crate::distributed::consensus::ConsensusCommand) entries
 /// to the redb application database.
@@ -93,27 +93,29 @@ impl ArrowRedbStateMachine {
 
     /// Persist `last_applied` and `last_membership` to the app redb file in
     /// a single transaction (one fsync covers both fields).
-    ///
-    /// Used directly in tests to verify persistence without going through the
-    /// async `apply` / `install_snapshot` paths. In production, the equivalent
-    /// logic runs inside `spawn_blocking` at each call site.
-    #[cfg(test)]
-    fn persist_sm_meta(&self) -> io::Result<()> {
+    async fn persist_watermarks(&self) -> io::Result<()> {
+        let db = Arc::clone(&self.db);
         let applied_bytes = enc(&self.last_applied)?;
         let membership_bytes = enc(&self.last_membership)?;
-
-        let guard = self.db.lock().unwrap();
-        let txn = guard.begin_write().map_err(to_io)?;
-        {
-            let mut table = txn.open_table(SM_META_TABLE).map_err(to_io)?;
-            table
-                .insert(KEY_SM_LAST_APPLIED, applied_bytes.as_slice())
-                .map_err(to_io)?;
-            table
-                .insert(KEY_SM_LAST_MEMBERSHIP, membership_bytes.as_slice())
-                .map_err(to_io)?;
-        }
-        txn.commit().map_err(to_io)
+        // The redb commit issues an fsync, so it runs off the async workers.
+        tokio::task::spawn_blocking(move || {
+            let guard = db
+                .lock()
+                .map_err(|_| io::Error::other("db mutex poisoned"))?;
+            let txn = guard.begin_write().map_err(to_io)?;
+            {
+                let mut table = txn.open_table(SM_META_TABLE).map_err(to_io)?;
+                table
+                    .insert(KEY_SM_LAST_APPLIED, applied_bytes.as_slice())
+                    .map_err(to_io)?;
+                table
+                    .insert(KEY_SM_LAST_MEMBERSHIP, membership_bytes.as_slice())
+                    .map_err(to_io)?;
+            }
+            txn.commit().map_err(to_io)
+        })
+        .await
+        .map_err(join_to_io)?
     }
 }
 
@@ -152,6 +154,11 @@ impl RaftStateMachine<SaciTypeConfig> for ArrowRedbStateMachine {
                     }
                 }
                 EntryPayload::Normal(cmd) => {
+                    // A rebalance reads every claim and checkpoint it rewrites,
+                    // so replaying it over entries applied after it would
+                    // re-shard state it never saw: its watermark is made
+                    // durable before the next entry applies.
+                    let is_rebalance = matches!(cmd, ConsensusCommand::RebalancePartitions { .. });
                     // Propagate I/O errors out of sm_apply so openraft halts rather
                     // than silently skipping the entry. last_applied advances only
                     // after a successful apply, so a crash mid-apply cannot leave a
@@ -166,6 +173,9 @@ impl RaftStateMachine<SaciTypeConfig> for ArrowRedbStateMachine {
                     .await
                     .map_err(join_to_io)??;
                     self.last_applied = Some(log_id);
+                    if is_rebalance {
+                        self.persist_watermarks().await?;
+                    }
                     if let Some(r) = responder {
                         r.send(response);
                     }
@@ -183,33 +193,7 @@ impl RaftStateMachine<SaciTypeConfig> for ArrowRedbStateMachine {
         // Persist the watermarks after processing the full batch. A crash
         // here is safe: at-least-once semantics mean entries will be
         // re-applied after restart until the watermark advances past them.
-        // Run inside spawn_blocking: this issues an fsync via redb commit.
-        {
-            let db = Arc::clone(&self.db);
-            let last_applied = self.last_applied;
-            let last_membership = self.last_membership.clone();
-            tokio::task::spawn_blocking(move || {
-                let applied_bytes = enc(&last_applied)?;
-                let membership_bytes = enc(&last_membership)?;
-                let guard = db
-                    .lock()
-                    .map_err(|_| io::Error::other("db mutex poisoned"))?;
-                let txn = guard.begin_write().map_err(to_io)?;
-                {
-                    let mut table = txn.open_table(SM_META_TABLE).map_err(to_io)?;
-                    table
-                        .insert(KEY_SM_LAST_APPLIED, applied_bytes.as_slice())
-                        .map_err(to_io)?;
-                    table
-                        .insert(KEY_SM_LAST_MEMBERSHIP, membership_bytes.as_slice())
-                        .map_err(to_io)?;
-                }
-                txn.commit().map_err(to_io)
-            })
-            .await
-            .map_err(join_to_io)??;
-        }
-        Ok(())
+        self.persist_watermarks().await
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -253,27 +237,7 @@ impl RaftStateMachine<SaciTypeConfig> for ArrowRedbStateMachine {
             .map_err(join_to_io)??;
         } else {
             // Empty snapshot: no data to install, but still persist watermarks.
-            let db = Arc::clone(&self.db);
-            let applied_bytes = enc(&self.last_applied)?;
-            let membership_bytes = enc(&self.last_membership)?;
-            tokio::task::spawn_blocking(move || {
-                let guard = db
-                    .lock()
-                    .map_err(|_| io::Error::other("db mutex poisoned"))?;
-                let txn = guard.begin_write().map_err(to_io)?;
-                {
-                    let mut table = txn.open_table(SM_META_TABLE).map_err(to_io)?;
-                    table
-                        .insert(KEY_SM_LAST_APPLIED, applied_bytes.as_slice())
-                        .map_err(to_io)?;
-                    table
-                        .insert(KEY_SM_LAST_MEMBERSHIP, membership_bytes.as_slice())
-                        .map_err(to_io)?;
-                }
-                txn.commit().map_err(to_io)
-            })
-            .await
-            .map_err(join_to_io)??;
+            self.persist_watermarks().await?;
         }
         Ok(())
     }
@@ -323,19 +287,19 @@ mod tests {
     use openraft::type_config::alias::EntryOf;
     use tempfile::TempDir;
 
-    /// The `last_applied` index written by `persist_sm_meta` survives a `Database`
+    /// The `last_applied` index written by `persist_watermarks` survives a `Database`
     /// close and reopen.
     #[tokio::test]
     async fn test_persist_sm_meta_survives_reopen() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("meta_persist_test.redb");
 
-        // Write via open() + persist_sm_meta directly.
+        // Write via open() + persist_watermarks directly.
         {
             let app_db = Arc::new(Mutex::new(Database::create(&db_path).unwrap()));
             let mut sm = ArrowRedbStateMachine::open(Arc::clone(&app_db)).unwrap();
             sm.last_applied = Some(log_id(2, 10));
-            sm.persist_sm_meta().unwrap();
+            sm.persist_watermarks().await.unwrap();
         }
 
         let app_db2 = Arc::new(Mutex::new(Database::create(&db_path).unwrap()));
@@ -597,5 +561,30 @@ mod tests {
             sm.last_applied.is_none(),
             "last_applied must not advance when stream returns Err"
         );
+    }
+
+    /// A crash after a rebalance applied, before the batch ends, must not
+    /// replay the rebalance on restart: its watermark is already durable.
+    #[tokio::test]
+    async fn rebalance_watermark_is_durable_before_the_next_entry() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("rebalance_watermark.redb");
+        {
+            let app_db = Arc::new(Mutex::new(Database::create(&db_path).unwrap()));
+            let mut sm = ArrowRedbStateMachine::open(Arc::clone(&app_db)).unwrap();
+            let mut entry: EntryOf<SaciTypeConfig> = openraft::Entry::new_blank(log_id(1, 5));
+            entry.payload = openraft::EntryPayload::Normal(ConsensusCommand::RebalancePartitions {
+                new_num_instances: 2,
+                removed_instance_ids: Vec::new(),
+                now_at_propose: 10,
+            });
+            let stream =
+                futures_util::stream::iter(vec![Ok((entry, None)), Err(io::Error::other("crash"))]);
+            assert!(sm.apply(stream).await.is_err());
+        }
+
+        let reopened = Arc::new(Mutex::new(Database::create(&db_path).unwrap()));
+        let mut sm = ArrowRedbStateMachine::open(reopened).unwrap();
+        assert_eq!(sm.applied_state().await.unwrap().0, Some(log_id(1, 5)));
     }
 }

@@ -205,9 +205,19 @@ async fn handle_rebalance(
         )
             .into_response(),
         Err(e) => refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            rebalance_status(&e),
             format!("cluster rebalance failed: {e}"),
         ),
+    }
+}
+
+/// The status a failed rebalance answers with: 409 for a rebalance the state
+/// machine refused, 503 when the cluster has no leader to propose it to.
+fn rebalance_status(e: &crate::SaciError) -> StatusCode {
+    match e {
+        crate::SaciError::Configuration(_) => StatusCode::CONFLICT,
+        crate::SaciError::Distributed(_) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -331,6 +341,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_rejects_addr_with_whitespace() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        for addr in [" 10.0.0.2:9001", "10.0.0.2:9001 ", "\t10.0.0.2:9001"] {
+            let (status, body) = post(
+                &base,
+                "/api/cluster/join",
+                serde_json::json!({"node_id": 2, "addr": addr}),
+            )
+            .await;
+            assert_eq!(status, 400, "{addr:?}: {body}");
+            assert!(
+                body.contains("has leading or trailing whitespace"),
+                "{addr:?}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn join_rejects_malformed_body_with_422() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) =
+            post(&base, "/api/cluster/join", serde_json::json!({"nodeid": 4})).await;
+        assert_eq!(status, 422, "{body}");
+    }
+
+    #[tokio::test]
     async fn rebalance_rejects_non_uuid_instance() {
         let base = serve(state(ServiceModeLabel::Cluster, true)).await;
         let (status, body) = post(
@@ -341,6 +377,37 @@ mod tests {
         .await;
         assert_eq!(status, 400, "{body}");
         assert!(body.contains("invalid instance id 'node-3'"), "{body}");
+    }
+
+    #[test]
+    fn membership_status_maps_every_error() {
+        let cases = [
+            (MembershipError::NotMember(3), 404),
+            (MembershipError::LastVoter, 400),
+            (MembershipError::Conflict("c".to_string()), 409),
+            (MembershipError::NoLeader, 503),
+            (MembershipError::Timeout("t".to_string()), 504),
+            (MembershipError::NotLeader { leader_addr: None }, 502),
+            (MembershipError::Raft("r".to_string()), 502),
+            (MembershipError::Transport("t".to_string()), 502),
+        ];
+        for (error, status) in cases {
+            assert_eq!(membership_status(&error).as_u16(), status, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rebalance_status_maps_refusal_and_no_leader() {
+        use crate::SaciError;
+        assert_eq!(
+            rebalance_status(&SaciError::configuration("refused")).as_u16(),
+            409
+        );
+        assert_eq!(
+            rebalance_status(&SaciError::distributed("no leader")).as_u16(),
+            503
+        );
+        assert_eq!(rebalance_status(&SaciError::generic("other")).as_u16(), 500);
     }
 
     #[test]

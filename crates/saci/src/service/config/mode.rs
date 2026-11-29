@@ -222,16 +222,19 @@ pub struct PeerSpec {
     pub addr: String,
 }
 
-/// Check that `addr` is one a peer can dial: `host:port` with a non-empty
-/// host, a port from 1 to 65535, and a host that is not an unspecified IP
-/// (`0.0.0.0`, `::`), which binds every interface but reaches none.
+/// Check that `addr` is one a peer can dial: `host:port` with no leading or
+/// trailing whitespace, a non-empty host, a port from 1 to 65535, and a host
+/// that is not an unspecified IP (`0.0.0.0`, `::`), which binds every
+/// interface but reaches none.
 ///
 /// # Errors
 ///
 /// A message naming the part of `addr` that is wrong.
 pub(crate) fn validate_peer_addr(addr: &str) -> Result<(), String> {
-    let trimmed = addr.trim();
-    let Some((host, port)) = trimmed.rsplit_once(':') else {
+    if addr != addr.trim() {
+        return Err(format!("{addr:?} has leading or trailing whitespace"));
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else {
         return Err(format!("{addr:?} has no port; expected host:port"));
     };
     let host = host
@@ -621,5 +624,28 @@ cluster {{
             .to_kdl()
             .expect("writes");
         assert!(!auto(&off_written), "#false survives a round trip");
+    }
+
+    #[test]
+    fn validate_peer_addr_refusals() {
+        for addr in [
+            ":9000",
+            "[]:9000",
+            "h:0",
+            "h:70000",
+            "0.0.0.0:9000",
+            "[::]:9000",
+            " h:1",
+            "h:1 ",
+        ] {
+            assert!(validate_peer_addr(addr).is_err(), "{addr:?} is refused");
+        }
+        assert_eq!(
+            validate_peer_addr(" h:1").unwrap_err(),
+            "\" h:1\" has leading or trailing whitespace"
+        );
+        for addr in ["[::1]:9000", "node-1:9000"] {
+            assert_eq!(validate_peer_addr(addr), Ok(()), "{addr:?} is accepted");
+        }
     }
 }

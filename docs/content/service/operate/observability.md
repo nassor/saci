@@ -1,6 +1,6 @@
 +++
 title = "Logs, metrics and traces"
-description = "Pick the log format and level, probe the four endpoints, scrape the thirty-two series, export spans, and stop the process cleanly."
+description = "Pick the log format and level, probe the four endpoints, scrape the thirty-three series, export spans, and stop the process cleanly."
 template = "page.html"
 weight = 1
 aliases = ["/service/observability/"]
@@ -131,13 +131,15 @@ observability {
 | `otlp_endpoint` | string | none | collector root for OTLP over HTTP; omit the key and no span exporter is built |
 
 `log_level` becomes the filter
-`saci=<log_level>,tower_http=<log_level>,error`, plus three directives the
-block never changes: `saci::flow_control=info`, `saci::windowing=warn` and
-`saci::heal=warn`.
+`saci=<log_level>,tower_http=<log_level>,error`, plus five directives the
+block never changes: `saci::flow_control=info`, `saci::windowing=warn`,
+`saci::heal=warn`, `saci::dlq=warn` and `saci::cluster=warn`.
 Directives match by prefix, so the one `saci` directive covers everything this
 project logs, the dependency tree is error-only, and the flow-control,
-windowing and self-healing lines pass whatever the level says. A set
-`RUST_LOG` replaces the level directives; it does not replace those three.
+windowing, self-healing, dead letter and cluster lines pass whatever the level
+says. A set `RUST_LOG` replaces the level directives; it does not replace those
+five. The cluster target carries what a cluster operator must see:
+[What to watch](@/service/operate/cluster.md#what-to-watch).
 
 The default is `error`, so a healthy service prints its banner, the
 flow-control lines, and nothing else. The windowing target carries one
@@ -420,6 +422,9 @@ Each entry names the series, then its type and its labels, then what moves it.
 `saci_raft_leader_id` <small>gauge, no labels</small>
 :   the same. It reports `-1` when there is no leader, so a lost election shows up instead of a stale id
 
+`saci_exchange_outbox_entries` <small>gauge, no labels</small>
+:   the same: exchange chunks queued for a peer and not yet acknowledged. A value that stays above zero means a peer is unreachable or refusing rows
+
 `saci_processor_batch_duration_seconds` <small>histogram, labels `processor`</small>
 :   one processor call. This is the dashboard's per-node latency
 
@@ -474,7 +479,7 @@ Each entry names the series, then its type and its labels, then what moves it.
 `saci_dlq_letters_pending` <small>gauge, labels `workflow` only</small>
 :   after every record and every replay: the letters that workflow is holding
 
-The dashboard reads these same thirty-two series and introduces none of its
+The dashboard reads these same thirty-three series and introduces none of its
 own, so a dashboard number and a `/metrics` number are always the same value.
 
 ## What is not there

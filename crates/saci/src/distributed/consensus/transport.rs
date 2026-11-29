@@ -57,8 +57,8 @@ pub use client::TcpNetwork;
 pub use client::TcpNetworkFactory;
 #[cfg(feature = "distributed-raft")]
 pub(crate) use client::{
-    forward_proposal, request_cluster_join, request_cluster_leave, send_exchange_batch,
-    send_membership_notice,
+    forget_peer_pools, forward_proposal, request_cluster_join, request_cluster_leave,
+    request_membership, send_exchange_batch, send_membership_notice,
 };
 #[cfg(feature = "distributed-raft")]
 pub use server::RaftTcpServer;
@@ -103,9 +103,19 @@ const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
 ///
 /// The receiver only decodes and queues the frame, so a healthy peer answers
 /// well inside this. A send that times out stays in the sender's outbox and
-/// is retried; the receiver drops the duplicate if the first copy landed.
+/// is retried. A retried envelope whose first copy landed is dropped; a
+/// membership change between a lost acknowledgement and its retry
+/// re-partitions the batch under a new sequence, so those rows can arrive
+/// twice.
 #[cfg(feature = "distributed-raft")]
 const EXCHANGE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write timeout for one exchange batch.
+///
+/// A 4 MiB chunk is a 5.6 MiB frame once base64-encoded, so the 5 s
+/// [`RPC_WRITE_TIMEOUT`] would fail any peer link slower than about 1 MiB/s.
+#[cfg(feature = "distributed-raft")]
+const EXCHANGE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for establishing a new TCP connection to a peer.
 #[cfg(feature = "distributed-raft")]

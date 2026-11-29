@@ -162,7 +162,9 @@ batches, row-range claims, checkpoints and instance heartbeats, is replicated by
 itself and applied into each node's own redb file.
 
 **`distributed` feature:**
-- `PartitionSource`: claims, acks, and releases row-range batches across instances
+- `PartitionSource`: claims, acks, and releases row-range batches across instances.
+  `poison_batch(batch_id)` disqualifies a batch no runner can process; the trait default does
+  nothing, and `RedbSharedStore` proposes `ConsensusCommand::PoisonBatch`
 - `CheckpointStore`: persists Arrow IPC snapshots for crash recovery
 - `DistributedRunner` and `RunnerConfig`: holds a `Box<dyn PipelineRuntime>` template. Per claimed
   batch it calls `world_factory()` for a fresh `Dataset`, loads the window accumulator and the
@@ -172,13 +174,22 @@ itself and applied into each node's own redb file.
 - `PartitionSource::load_claimed_batch(&claim) -> SaciResult<Option<RecordBatch>>`: the claimed
   row range of the master batch. `Ok(None)` means the store keeps no payload, and the runner
   runs the world-factory dataset; `Err` (missing record, undecodable bytes, a row range past the
-  batch) makes the runner log `claimed batch hydration failed; releasing claim for retry` and
-  release the claim, whose `release_attempts` poison path bounds the retries. It never acks
-  unprocessed rows.
-- `RunnerConfig::dynamic_partition: Option<Arc<dyn Fn() -> Option<KeyPartition>>>`: read per
-  claim. `None` from the closure (a learner or removed node) releases the claim; `Some` selects
-  the accumulator shard ordinal and inserts no `KeyPartition` resource, because a claimed range
-  is exclusive. `partition_mask` still inserts the resource.
+  batch, a panicking IPC decode, which `decode_master_batch_slice` catches) makes the runner log
+  `claimed batch hydration failed; releasing claim for retry` and release the claim. It never
+  acks unprocessed rows.
+- `RunnerConfig::max_claim_releases` (default 8; 0 behaves as 1): every release-instead-of-ack
+  (hydration, accumulator or state load, a checkpoint or state save after the run, lease renewal
+  failure) counts against the batch and backs off 100 ms doubling to a 5 s cap, raced against
+  shutdown; a processor error alone releases once and returns `Err`. At the
+  limit the runner calls `poison_batch` and logs `batch poisoned after consecutive releases`
+  (or `poison_batch failed; the batch stays claimable`) at `error` on `saci::cluster`. An ack
+  clears the count and the backoff.
+- `RunnerConfig::dynamic_partition: Option<Arc<dyn Fn() -> Option<KeyPartition>>>`: read before
+  each claim. `None` from the closure (a learner, a removed or evicted node) claims nothing and
+  ends the run with `Ok(processed)`; `Some` selects the accumulator shard ordinal and inserts no
+  `KeyPartition` resource, because a claimed range is exclusive. `partition_mask` still inserts
+  the resource. When the prior claim's accumulator is gone (`Ok(None)`), the save passes
+  `supersedes: None`.
 - `MAX_LOG_ENTRY_BYTES` (1 MiB, `partition.rs`): caps the Arrow IPC payload of a registered master
   batch, and is the `CheckpointStore::max_checkpoint_bytes` trait default, which
   `RedbSharedStore` does not raise because a checkpoint travels inside a raft log entry
@@ -201,20 +212,35 @@ replicates:
   `arrow_claims_by_batch`, `arrow_checkpoints`, `arrow_instances`, `arrow_pending_batches`,
   `arrow_sm_meta`) plus the apply handlers, queries and snapshot IO. Records are JSON-encoded;
   only openraft-native persistence uses postcard, and `ConsensusCommand` is postcard-encoded by
-  variant index, so a new variant is appended last. No apply handler is `cfg`-gated: every
-  build writes the same bytes.
+  variant index, so a new variant is appended last (`postcard_variant_indices_are_pinned`:
+  `RebalancePartitions` 9, `SaveAccumulator` 10, `MemberRemoved` 11). Every Raft build writes the
+  same bytes: `distributed-raft` implies `windows`, so the `cfg(not(feature = "windows"))`
+  branch of `apply_rebalance_partitions` is reachable only from a non-Raft `distributed` build.
   `SaveAccumulator { claim_id, ipc_bytes, schema_id, supersedes, consumed_shard, now_at_propose }`
   writes the accumulator checkpoint in one transaction, removes the `supersedes` checkpoint when
-  it belongs to the same instance, and removes the consumed shard only when its `created_at`
-  still matches. It refuses a missing or non-`Claimed` claim, and a claim with
+  it belongs to the same instance or to a released claim (instance id all zeros), and removes
+  the consumed shard. It refuses a missing or non-`Claimed` claim, a claim with
   `ClaimRecord::accumulator_fenced` (`accumulator checkpoint refused: claim {id} predates a
-  partition rebalance`).
+  partition rebalance`), and a save built on stale state: a `supersedes` of another claim whose
+  checkpoint is gone (`accumulator checkpoint refused: superseded checkpoint of claim {prev} was
+  re-sharded by a partition rebalance`) or a consumed shard whose `created_at` differs or which
+  is gone (`accumulator checkpoint refused: shard {n} changed since it was loaded`). A replay of
+  a save already written, same content hash, still answers `CheckpointWritten`.
   `RebalancePartitions { new_num_instances, removed_instance_ids: Vec<Uuid> }` releases the
   removed instances' claims, merges the latest accumulator per instance in `BTreeMap` order (so
-  the non-associative f64 merge is byte-identical on every replica), re-shards it across the new
-  width, fences every other in-flight claim, and refuses the whole command when a shard would
-  reach `MAX_LOG_ENTRY_BYTES` (`rebalance refused: accumulator shard {ord} would be {n} bytes,
-  at or over the {MAX} byte checkpoint cap`)
+  the non-associative f64 merge is byte-identical on every replica; a released claim's
+  checkpoint counts as an orphan, and an undecodable one is skipped and left in place),
+  re-shards it across the new width, fences every other in-flight claim when accumulators were
+  re-sharded, records `KEY_SM_REBALANCED_WIDTH` (`new_num_instances.max(1)`, on the
+  nothing-to-do path too), and refuses the whole command when a shard would reach
+  `MAX_LOG_ENTRY_BYTES` (`rebalance refused: accumulator shard {ord} would be {n} bytes, at or
+  over the {MAX} byte checkpoint cap`). `ArrowRedbStateMachine::apply` persists the applied
+  watermark right after a rebalance, so a crash never replays one over later entries.
+  `MemberRemoved { node_id }` adds the id to `KEY_SM_REMOVED_MEMBERS` (JSON sorted `Vec<u64>`,
+  idempotent); `read_removed_members` and `read_rebalanced_width` read both keys.
+  `SNAPSHOT_VERSION` is 3: a `SnapshotChunk::Meta` carries every `arrow_sm_meta` entry except
+  the applied and membership watermarks (`dump_state` returns it as a fifth element,
+  `restore_state` takes it last), and a version 2 snapshot is refused
 - `storage/`: `ArrowRedbLogStore` (`RaftLogReader` + `RaftLogStorage`, calling
   `IOFlushed::io_completed` only after the redb commit) and `ArrowRedbStateMachine`
   (`RaftStateMachine`, `SnapshotData = Cursor<Vec<u8>>`), plus `validate_store_consistency`
@@ -226,43 +252,80 @@ replicates:
   `replication_lag_threshold` derived as `snapshot_log_interval.saturating_mul(2)`, which holds
   openraft's documented `replication_lag_threshold > LogsSinceLast` relation for any configured
   interval instead of leaving the library default of 5000 below it, with a cluster node filling it
-  in through `driver_config` (`src/service/cluster.rs`) from the `cluster` block. The handle exposes
+  in through `driver_config` (`src/service/cluster.rs`) from the `cluster` block.
+  `ArrowRaftDriverConfig::membership_change_timeout` (default `MEMBERSHIP_CHANGE_TIMEOUT`, 25 s)
+  bounds how long a membership caller waits. The handle exposes
   `propose`, `app_db`, `metrics`, `initialize`, `spawn_tcp_server`,
   `spawn_tcp_server_with_listener`, `shutdown`, `exchange_router`, `shared_peers`, `evicted`,
   `membership`, `sync_exchange_members`, `apply_membership_wire`, `key_partition` (through
-  `voter_partition`: sorted voter ids, `None` for a learner or absent node), `join_member` and
-  `remove_member`. Membership calls return `MembershipError` (`NotLeader`, `NoLeader`,
-  `NotMember`, `LastVoter`, `Conflict`, `Timeout`, `Raft`, `Transport`); `add_learner` plus
-  `change_membership` run under `MEMBERSHIP_CHANGE_TIMEOUT` (25 s), and a join of a known id at
-  another address is `Conflict`. After a leave the leader sends the removed node one best-effort
-  `MembershipNotice`, which sets its `evicted` flag
+  `voter_partition`: sorted voter ids, `None` for a learner, an absent node or once `evicted` is
+  set), `join_member`, `remove_member` and `membership_ctx`. Membership calls return
+  `MembershipError` (`NotLeader`, `NoLeader`, `NotMember`, `LastVoter`, `Conflict`, `Timeout`,
+  `Raft`, `Transport`). `apply_local_join`/`apply_local_leave` take a `MembershipCtx` (raft,
+  shared peers, exchange router, app db, change timeout): they run the preconditions inline,
+  then run the change in a detached `tokio::spawn` and await it under the timeout, so a
+  `Timeout` (`membership change still in progress after {timeout:?}; it completes in the
+  background, check 'cluster members'`, printed as `25s` or `500ms`) never abandons a change
+  half-way. `retry_until_leader_commits` also retries `ChangeMembershipError::InProgress`. A
+  join of a known id at another address, a removed id (`node {id} was removed from this
+  cluster; node ids are never reused, start it with a new node.id`) or a voter asked to become a
+  learner (`node {id} is already a voter; a voter cannot be demoted to a learner`) is
+  `Conflict`. A leave's detached task first commits `MemberRemoved`, inside the caller's
+  timeout (a failure leaves the membership unchanged), then changes the membership, then sends
+  the removed node
+  `MembershipNotice { wire, removed_node_id }` until it answers, 250 ms doubling to 5 s for at
+  most 120 s (`NOTICE_RETRY_START`, `NOTICE_RETRY_CAP`, `NOTICE_RETRY_WINDOW`). A forwarded call
+  that lands on a non-leader maps `NotLeader` to `NoLeader` (`after_forward`).
+  `sync_membership_caches` forgets the forward and exchange connection pools of every address
+  it drops (`forget_peer_pools`)
 - `transport.rs` and `transport/`: length-prefixed request/response TCP with a `serde_json` body,
   `MAX_FRAME_BYTES` 16 MiB. `TcpNetworkFactory`/`TcpNetwork` implement `RaftNetworkV2` over a
   peer pool with a circuit breaker; `RaftTcpServer` answers `AppendEntries`, `Vote`, snapshot
-  chunks, `ProposalForward`, `ExchangeBatch` (`ExchangeAck`), `ClusterJoin`, `ClusterLeave` and
-  `MembershipNotice` (`Ack`). `ClusterJoin`/`ClusterLeave` carry `forwarded`: a follower that
-  is not the leader forwards once to the leader with `forwarded = true`, and a forwarded request
-  that lands on a non-leader answers `not_leader`, so a request hops at most once. Errors cross
-  the wire as `MembershipErrorWire { kind, message }`. Exchange frames use a separate connection
-  pool and one attempt under `EXCHANGE_READ_TIMEOUT` (10 s). The wire carries openraft's `AppendEntriesResponse`, which names no
+  chunks, `ProposalForward`, `ExchangeBatch` (`ExchangeAck`), `ClusterJoin`, `ClusterLeave`,
+  `MembershipNotice` (`Ack`) and `MembershipQuery` (`ClusterMembershipResult` with the local
+  view). A notice evicts the server only when `removed_node_id` is its own id and the wire no
+  longer lists it; it then syncs the exchange ring to the wire before setting `evicted`, so the
+  node drains its outbox to the survivors. `ClusterJoin`/`ClusterLeave` carry `forwarded`: a
+  follower that is not the leader forwards once to the leader with `forwarded = true`, and a
+  forwarded request that lands on a non-leader answers `not_leader`, so a request hops at most
+  once. `RaftTcpServer::with_membership(ctx)` enables both; without it they answer
+  `membership changes are not configured on this server`. Errors cross the wire as
+  `MembershipErrorWire { kind, message }`. Exchange frames use a separate connection pool and one
+  attempt under `EXCHANGE_READ_TIMEOUT` (10 s) and `EXCHANGE_WRITE_TIMEOUT` (30 s; every other
+  RPC writes under `RPC_WRITE_TIMEOUT`). The wire carries openraft's `AppendEntriesResponse`, which names no
   log ids, so the server converts its `AppendResult` into one and `TcpNetwork::append_entries`
   rebuilds the `AppendResult` from the request's `prev_log_id` and `last_log_id()`
 - `exchange` (`src/distributed/exchange.rs`): `ExchangeRouter`, the peer-to-peer Arrow IPC
   shuffle that bypasses Raft. `enqueue_partitioned` partitions a batch over the ring, pushes the
   local slice to the local inbox and queues remote slices, chunked by `split_batch_for_frame` to
   `DEFAULT_EXCHANGE_CHUNK_BYTES` (4 MiB), in a per-workflow, per-target outbox; Broadcast
-  encodes once and shares the bytes. `shuffle_batch` is the synchronous enqueue-then-drain-local
-  form `ExchangeSystem` calls. `flush_outbox(wf)` re-routes entries queued under an older ring
-  hash, then sends each target's queue strictly in order, with exponential backoff from 50 ms to
-  a 5 s cap per failing target; it never holds the outbox lock across an await.
+  encodes once and shares the bytes (`ExchangeEnvelope::ipc_bytes` is an `Arc<Vec<u8>>`, so a
+  send copies no payload). `split_batch_for_frame` estimates from the slice's own buffers and
+  compacts dictionary columns before halving; a single row larger than the chunk size is one
+  payload, and `route` refuses any payload over `MAX_EXCHANGE_IPC_BYTES` (12 MiB less 64 KiB,
+  what a 16 MiB frame carries after base64) before queueing anything, so a batch routes all or
+  nothing. `with_max_chunk_bytes` clamps to `1024..=MAX_EXCHANGE_IPC_BYTES`. `shuffle_batch` is
+  the synchronous enqueue-then-drain-local form `ExchangeSystem` calls; `ExchangeSystem` aligns
+  peer batches to the local schema by column name (`evolve_batch`, strict) and refuses any
+  other (`exchange stage '{id}' received a '{component}' batch whose schema differs from this
+  node's: ..`). Every node of a workflow must use the same stage id; an undeclared operator
+  stage is accepted and wakes every processor. `flush_outbox(wf)` re-routes entries queued under
+  an older ring hash, then sends each target's queue strictly in order, with exponential backoff
+  from 50 ms to a 5 s cap per failing target; it never holds the outbox lock across an await.
+  `flush_target` sends a clone of the queue head and pops it only after the ack, when the head
+  still carries that sequence, so a dropped flush future loses nothing.
   `outbox_bytes`/`outbox_entries`/`outbox_rows` report what is queued. Each envelope carries
   `sender_epoch` (random per router) and `ring_hash` (FNV-1a over sorted member ids);
   `sequence` is per-sender and strictly increasing per workflow, and the receiver drops any
   value it has already accepted for `(source_node_id, sender_epoch, workflow_id)`, counted as
-  `duplicates_dropped`. `ingest_envelope` refuses, in order, an unregistered or closed workflow,
-  a non-member sender, a ring mismatch, an undeclared `link:` stage and a new inbox past
-  `MAX_INBOXES` (4096), then decodes every batch and pushes all or none. Inboxes are bounded at
-  `DEFAULT_INBOX_BYTES` (256 MiB) and always admit one batch into an empty queue.
+  `duplicates_dropped`; one `last_seq` entry per `(sender, workflow)` survives, so a restarted
+  sender's old epoch is dropped. `ingest_envelope` refuses, in order, an unregistered or closed
+  workflow, a ring mismatch (the only ring gate: a sender outside the ring is accepted when its
+  `ring_hash` matches, which is how a removed node hands its outbox to the survivors), an
+  undeclared `link:` stage and a new inbox past `MAX_INBOXES` (4096), then decodes every batch
+  and pushes all or none. Inboxes are bounded at `DEFAULT_INBOX_BYTES` (256 MiB), charged the
+  IPC size of a peer envelope and the Arrow memory size of a local batch, and always admit one
+  batch into an empty queue.
   `register_workflow`, `register_link_stage` and `close_workflow` gate ingest;
   `subscribe_activity` is a `watch` that cannot lose a wakeup. Link stage ids are
   `link:{from_id}:{to_id}`, so they agree across nodes
@@ -340,12 +403,18 @@ Key types:
   `ip:port` the node binds and advertises, checked by `validate_peer_addr` in `mode.rs`, as is
   every `peer.addr`; it lets a dynamic joiner sit outside the initial `peer` table), and
   `auto_rebalance` (defaults to `true`: the leader proposes `RebalancePartitions` when the voter
-  set changes; the exchange ring resyncs on every node regardless).
+  count differs from the last rebalanced width; the exchange ring resyncs on every node
+  regardless). `validate_peer_addr` refuses leading or trailing whitespace before anything else.
+  `ServiceConfig::validate` then refuses two peers sharing an addr, a `listen_addr` equal to
+  another peer's addr, a listed node whose `listen_addr` differs from its own `ip:port` peer
+  addr (a hostname peer addr is not compared), and a listed node with a hostname peer addr and
+  no `listen_addr`.
 - `WorkflowSpec`: one or more declared workflows (both standalone and cluster mode allow multiple
   workflows). Declares `codec`, `source` (with optional `on_corrupt` and `schema_evolution`), `wasm`,
   `plugin`, `operator` (`OperatorSpec`), and `sink` nodes (each with a mandatory id and an optional
   name), plus `link` nodes carrying `from`, `to`, optional `branch`, optional `schema_evolution`,
-  and optional `partition_by` (`PartitionBySpec`: shorthand string or structured `{ mode, keys, target_ordinal }`
+  and optional `partition_by` (`PartitionBySpec`, exported from `saci::service` and
+  `saci::service::config`: shorthand string or structured `{ mode, keys, target_ordinal }`
   resolved to `BuiltEdge::partition_by: Option<PartitionMode>`)
   (`workflow.schema_evolution` sets the workflow-wide default `EvolutionPolicy`: `strict`,
   `additive`, `compatible`). `operator` nodes run native Arrow operators (`sql`, `filter`,
@@ -516,8 +585,11 @@ Key types:
   `run_cluster` / `run_cluster_workflows` validate `node.data_dir` (`validate_data_dir`: a
   `raft-log.redb` without `bootstrap.lock`, a `node-id` naming another node, or a `removed.lock`
   refuses the start), start `ArrowRaftDriver`, and bind the peer listener eagerly, so a taken
-  address fails at startup. A node whose `listen_addr` is not in `peers` joins through each seed
-  in turn, raced against cancel, for up to 30 s; on timeout or cancel `abort_unjoined_start`
+  address fails at startup. A node whose `listen_addr` is not in `peers` joins through
+  `join_through_seeds` (`SeedJoin { Joined, Cancelled, Failed }`): each seed in turn, every
+  attempt under the 30 s deadline and raced against cancel; a seed that answers `Timeout` has
+  admitted the node, after which the deadline no longer applies and the join is re-sent to that
+  seed every 1 s until `Ok` or cancel. On `Failed` or `Cancelled` `abort_unjoined_start`
   stops the driver and deletes `raft-log.redb` and `cluster-app.redb` when no `bootstrap.lock`
   exists, so the next start passes `validate_data_dir`. `bootstrap.lock` and `node-id` are
   written on **every** node once it first reports a leader, which is what makes a follower's own
@@ -526,11 +598,31 @@ Key types:
   the registered-batch runner's `RunnerConfig::instance_id`, reported by
   `GET /api/cluster/members`). `service/cluster/membership.rs` holds `NodeRole { Pending,
   Learner, Voter, Removed }`, `node_role` (voter, else learner, else `Removed` once the node was
-  a member or its `evicted` flag is set, else `Pending`), `rebalance_due`, and
+  a member or its `evicted` flag is set, else `Pending`), `rebalance_due(auto_rebalance,
+  is_leader, voter_count, rebalanced_width)` (due when the replicated
+  `RedbSharedStore::rebalanced_width` differs from the voter count, so a new leader never
+  re-proposes a done rebalance, and a cluster that has never rebalanced gets one rebalance from
+  its leader at startup), `RebalanceGate`, `eviction_confirmed`, and
   `spawn_membership_watcher`, spawned unconditionally: every 500 ms it resyncs the exchange ring
-  when voters or addresses change, publishes the role on a `watch`, and, under
-  `auto_rebalance` on the leader, proposes a rebalance, recording the voter set only on success
-  so a failure is retried. The config's workflows split into at most one registered-batch
+  when voters or addresses change (skipped once `evicted` is set, so the ring a notice installed
+  stays), publishes the role on a `watch`, and, under `auto_rebalance` on the leader, runs the
+  rebalance proposal in a spawned task. `RebalanceGate::due(&mut self, width, now)` tracks the
+  width itself and starts afresh when it changes; it holds a refused width
+  (`SaciError::Configuration`, logged `auto-rebalance refused; not retrying until the voter
+  count changes` at `error`) and backs other failures off 1 s doubling to
+  60 s (`auto-rebalance failed; retrying with backoff` at `warn`, first failure only), both on
+  `saci::cluster`. A voter that has seen no leader for `EVICTION_PROBE_AFTER` (10 s) spawns a
+  probe that sends `MembershipQuery` to every other voter; on a reply that is
+  `eviction_confirmed` (the replying node is the leader in its own view and lists this node
+  neither as voter nor as learner) it installs that membership with `apply_membership_wire`, so
+  the exchange ring is the survivors', and then sets `evicted`. A negative probe re-arms after
+  `EVICTION_PROBE_INTERVAL` (5 s). The loop aborts both tasks on exit. `wait_for_raft_settled`
+  also returns once `evicted` is set, because a removed node that restarts can stay a candidate
+  that no member answers; while the node is still a candidate after `EVICTION_PROBE_AFTER` it
+  runs the same probe itself (`spawn_eviction_probe`), on the same interval, so a node that
+  restarts after the leader's notices ran out stops instead of timing out at
+  `RAFT_SETTLE_TIMEOUT`. A driver shutdown interrupts a proposal still waiting to commit, and its
+  caller gets `ArrowRaftDriver: reply channel closed`. The config's workflows split into at most one registered-batch
   workflow (exactly one `wasm` or `plugin` node and nothing else), run by `run_registered_batch`
   as a `DistributedRunner` loop only while the role is `Voter` (at-least-once, so the processor
   must be idempotent), and DAG workflows, each a `ClusterDagWorkflow::run` in
@@ -538,21 +630,33 @@ Key types:
   (`iteration_errors` counts errors the DAG runner continued past). A DAG workflow reads its own
   sources on every voter, polling each in an owned future raced only against the stop token, so
   a blocked source stalls nothing; it arms a source only when its outbox is empty and the role is
-  `Voter`, paces sources with `FlowController` exactly like `continuous`, skips link drains and
-  processors while the outbox is over `OUTBOX_HIGH_WATER` (64 MiB), counts and continues past
-  source, processor and append errors, delivers processor-to-processor edges with the same
+  `Voter`, and paces sources with `FlowController` exactly like `continuous`. While the outbox
+  holds more than `outbox_high_water` (`OUTBOX_HIGH_WATER`, 64 MiB) a pass admits no source rows,
+  runs no processor and drains only the link inboxes that feed a sink; a drain pass ignores the
+  limit. Each flush is bounded: by the interrupt in a normal pass, by the drain deadline in a
+  drain pass. The runner counts and continues past
+  source, processor and append errors, logs a batch it cannot partition as `exchange partition
+  error (dropping the batch)` (`warn`, `saci::cluster`, with `rows`), delivers
+  processor-to-processor edges with the same
   component selection as `forward_into_evolved`/`forward_with_branch_override`, and inserts only
   `DistributedExchangeResource` (never `KeyPartition`). On stop it closes the workflow on the
-  router, drains for up to `DRAIN_BUDGET` (10 s), finishes sinks, and finishes sources only when
-  the outbox emptied and no carry remains (else it logs `exchange outbox not empty at shutdown;
-  sources not finished`, so the input is read again on the next start). On `NodeRole::Removed`
-  the node logs `node {id} was removed from cluster membership; draining and stopping`, writes
-  `removed.lock`, drains, and `serve` exits clean. Cluster HTTP routes
+  router, drains for up to `DRAIN_BUDGET` (10 s) without replaying dead letters, finishes sinks,
+  and finishes sources only when everything drained (else it logs `undelivered rows at shutdown;
+  sources not finished` at `error` on `saci::cluster` with `outbox_rows`, `inbox_rows` and
+  `in_memory_rows`, so the input is read again on the next start). On `NodeRole::Removed`
+  the node logs `node {id} was removed from cluster membership; draining and stopping` (`warn`,
+  `saci::cluster`), writes `removed.lock`, drains, and `serve` exits clean. `validate_data_dir`
+  refuses that directory with `data_dir {dir:?} belongs to a node that was removed from the
+  cluster; node ids are never reused: delete the data directory and start the node with a new
+  node.id`. Cluster HTTP routes
   (`src/service/http/cluster.rs`): `GET /api/cluster/members` is always mounted in cluster
   mode (503 before the controller is set); `POST /api/cluster/{join,leave,rebalance}` only when
   `ServiceState::cluster_control` (from `http.control`); `MembershipError` maps to 404
   `NotMember`, 400 `LastVoter`, 409 `Conflict`, 503 `NoLeader`, 504 `Timeout`, 502 otherwise;
-  a bad join `addr` or a non-UUID instance id is 400. `/status` JSON carries no `cluster`
+  a bad join `addr` or a non-UUID instance id is 400; `rebalance` answers 409 for
+  `SaciError::Configuration` (refused), 503 for `SaciError::Distributed` (no leader), 500
+  otherwise; the router's 35 s timeout answers 408, which the CLI reports like its own client
+  timeout (`no_answer_error`). `/status` JSON carries no `cluster`
   object. Shutdown aborts the listener, signals the driver and awaits its task, because that
   task is what closes both redb files.
 - `serve`, `ServeOptions` and `ServeExit` (`src/service/serve.rs`, re-exported from
@@ -700,9 +804,9 @@ Key types:
   (`workflow 'w' sink 's': heal is not available for connector 'T': <reason>`); the same answer under
   an inherited policy silently skips the node, because a channel half appears in most
   multi-workflow configs and an inherited policy is not a request by name.
-  `ServiceConfig::validate` allows `heal` in both standalone and cluster DAG modes. Log lines ride `sampling::HEAL_TARGET` (`saci::heal`), one of four always-on
-  `EnvFilter` directives at `warn` beside `saci::flow_control`, `saci::windowing` and
-  `saci::dlq`, and are
+  `ServiceConfig::validate` allows `heal` in both standalone and cluster DAG modes. Log lines ride `sampling::HEAL_TARGET` (`saci::heal`), one of five always-on
+  `EnvFilter` directives beside `saci::flow_control`, `saci::windowing`, `saci::dlq` and
+  `saci::cluster`, and are
   never sampled. `Healer` also carries a `recovered: Arc<AtomicBool>`, latched in `success()`'s
   `Probing` arm and read through `HealingSink::recovered_flag`, which `build_sink_node` puts on
   `BuiltNode::heal_recovered`: the dead letter queue swaps it to replay the moment a sink comes
@@ -809,11 +913,14 @@ Key types:
   `set_tracer_provider` keeps a clone in a process-lifetime static.
   `env_filter_for(log_level, rust_log)` is what builds the filter:
   `saci=<log_level>,tower_http=<log_level>,error` when `RUST_LOG` is unset or unparsable, plus the
-  four always-on directives `add_directive` appends last, `saci::flow_control=info`,
-  `saci::windowing=warn`, `saci::heal=warn` and `saci::dlq=warn`, which a `RUST_LOG` cannot replace (a longer
+  five always-on directives `add_directive` appends last, `saci::flow_control=info`,
+  `saci::windowing=warn`, `saci::heal=warn`, `saci::dlq=warn` and `saci::cluster=warn`, which a `RUST_LOG` cannot replace (a longer
   target beats the `saci`
   prefix, so the lines pass under `log_level "off"` and `RUST_LOG=off` alike).
-- `Sampler`, `FLOW_CONTROL_TARGET`, `WINDOWING_TARGET`, `HEAL_TARGET` and `DLQ_TARGET`
+- `Sampler`, `FLOW_CONTROL_TARGET`, `WINDOWING_TARGET`, `HEAL_TARGET`, `DLQ_TARGET` and
+  `CLUSTER_TARGET` (`= crate::distributed::CLUSTER_LOG_TARGET`, the target every cluster line an
+  operator must see rides: exchange send and partition failures, auto-rebalance refusals,
+  poisoned batches, undelivered rows at shutdown, this node's removal)
   (`src/service/sampling.rs`): the per-layer
   `tracing_subscriber::layer::Filter` the format, inspector and OTLP layers share, so stdout, the
   dashboard and the collector see one sampled stream; `SpanMetricsLayer` sits outside it because
@@ -828,7 +935,7 @@ Key types:
   invisible to `Filter::enabled`, which is why the runners build their per-item children inside
   `batch_span.in_scope(...)`. `never_sampled` bypasses both ratios for `FLOW_CONTROL_TARGET`
   (`"saci::flow_control"`), `WINDOWING_TARGET` (`"saci::windowing"`), `HEAL_TARGET`
-  (`"saci::heal"`) and `DLQ_TARGET` (`"saci::dlq"`).
+  (`"saci::heal"`), `DLQ_TARGET` (`"saci::dlq"`) and `CLUSTER_TARGET` (`"saci::cluster"`).
 - Flow-control log lines (`src/service/runner.rs`'s `log_flow_start`, `record_flow_decision`,
   `log_flow_finish`, both runners): `flow control starting` per governed source at controller
   construction, `flow control decision` per episode, `flow control finished` per governed source at
@@ -1049,7 +1156,8 @@ collector, a scraper or external storage. Nothing leaves the process.
   own `SOURCE_ATTR`-attributed `saci_source_rows_total`. An edge whose end has not sampled is
   omitted rather than reported as zero, so `Snapshot::edges` is a lookup by `(from, to)`, not a
   fixed one-entry-per-edge list.
-- No new metric series. The inspector reads the existing thirty-two and adds `Snapshot::span_stats`,
+- No new metric series. The inspector reads the existing thirty-three (`saci_exchange_outbox_entries`,
+  the cluster gauge task's count of chunks queued for a peer, is the thirty-third) and adds `Snapshot::span_stats`,
   per-system p50/p95/max derived from retained spans, because `saci_stage_duration_seconds` is
   recorded with no attributes and per-system latency exists nowhere else for a native pipeline.
   Empty for a wasm-hosted processor, whose spans open inside the guest. A wasm processor's own
@@ -1192,7 +1300,7 @@ section. Every integration suite lives under `crates/saci/tests/` (nextest binar
 `connector-channel`) runs real multi-node clusters over loopback TCP: Raft listeners, exchange
 shuffles, membership HTTP routes and the CLI. `.config/nextest.toml` puts that binary in the
 `cluster-loopback` test group with `max-threads = 1` in both the `default` and `ci` profiles,
-so its clusters never compete for ports or election timing. Service suites: the in-memory store fixture
+so its clusters never compete with each other for ports or election timing. Service suites: the in-memory store fixture
 `tests/common/memory_store.rs` backs `distributed_scheduler`, `runner_chaos`, `checkpoint_chaos`,
 `wasm_chaos` and `distributed_processor_state`; `redb_store` drives a local redb file;
 `transport_chaos`, `raft_consensus_chaos`, `distributed_harness_smoke` and

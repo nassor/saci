@@ -14,8 +14,8 @@ use super::keys::{
     batch_range_end, batch_range_start, checkpoint_key, dec, decode_claims_by_batch_value,
 };
 use super::records::{
-    CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord, MASTER_BATCHES,
-    MasterBatchRecord, PENDING_BATCHES,
+    CHECKPOINTS, CLAIMS, CLAIMS_BY_BATCH, CheckpointRecord, ClaimRecord, KEY_SM_REBALANCED_WIDTH,
+    KEY_SM_REMOVED_MEMBERS, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES, SM_META_TABLE,
 };
 
 /// Read a [`MasterBatchRecord`] by `batch_id`. Returns `Ok(None)` if absent.
@@ -78,6 +78,41 @@ pub fn read_checkpoint(
         None => Ok(None),
         Some(guard) => dec(guard.value()).map(Some),
     }
+}
+
+/// Read the JSON value stored under `key` in `arrow_sm_meta`, or `Ok(None)`
+/// when the key or the table is absent.
+fn read_meta<T: for<'de> serde::Deserialize<'de>>(
+    db: &Database,
+    key: &str,
+) -> SaciResult<Option<T>> {
+    let txn = db
+        .begin_read()
+        .map_err(|e| SaciError::generic(format!("redb read txn: {e}")))?;
+    let table = match txn.open_table(SM_META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(SaciError::generic(format!("open sm_meta: {e}"))),
+    };
+    table
+        .get(key)
+        .map_err(|e| SaciError::generic(format!("get sm_meta {key}: {e}")))?
+        .map(|guard| dec(guard.value()))
+        .transpose()
+}
+
+/// The node ids `MemberRemoved` recorded: ids the cluster never admits again.
+pub fn read_removed_members(db: &Database) -> SaciResult<std::collections::BTreeSet<u64>> {
+    Ok(read_meta::<Vec<u64>>(db, KEY_SM_REMOVED_MEMBERS)?
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+/// The partition width of the last applied `RebalancePartitions`, or
+/// `Ok(None)` when no rebalance was applied.
+pub fn read_rebalanced_width(db: &Database) -> SaciResult<Option<u32>> {
+    read_meta(db, KEY_SM_REBALANCED_WIDTH)
 }
 
 /// Return the `schema_id` of any persisted *data* checkpoint, or `Ok(None)` when

@@ -180,6 +180,7 @@ async fn main() -> SaciResult<()> {
         election_timeout_min_ms: 150,
         election_timeout_max_ms: 300,
         snapshot_log_interval: 10_000,
+        ..ArrowRaftDriverConfig::default()
     };
 
     let log_db = args.data_dir.join("raft_log.redb");
@@ -240,6 +241,7 @@ async fn main() -> SaciResult<()> {
         lease_renewal_check_interval_millis: 5_000,
         workflow_id: "fulfillment".to_string(),
         processor_id: "fulfillment".to_string(),
+        max_claim_releases: 8,
         #[cfg(feature = "windows")]
         partition_mask: None,
         #[cfg(feature = "windows")]

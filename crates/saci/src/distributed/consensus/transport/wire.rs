@@ -63,10 +63,17 @@ pub(crate) enum RpcEnvelope {
         #[serde(default)]
         forwarded: bool,
     },
-    /// The leader's membership after it removed the receiving node, sent
-    /// because a removed node is not guaranteed to receive the log entry that
-    /// removes it.
-    MembershipNotice { wire: ClusterMembershipWire },
+    /// The leader's membership after it removed `removed_node_id`, sent to
+    /// that node because a removed node is not guaranteed to receive the log
+    /// entry that removes it. The receiver stops only when it is the node
+    /// named and `wire` does not list it.
+    MembershipNotice {
+        wire: ClusterMembershipWire,
+        removed_node_id: u64,
+    },
+    /// Ask a node for its own view of the membership, answered with
+    /// [`RpcResponse::ClusterMembershipResult`].
+    MembershipQuery,
 }
 
 /// Why a membership request failed, as carried in
@@ -381,7 +388,7 @@ mod tests {
             ring_hash: 7,
             target_ordinal: 1,
             sequence: 12,
-            ipc_bytes: vec![0, 1, 2, 255],
+            ipc_bytes: std::sync::Arc::new(vec![0, 1, 2, 255]),
         };
         match round_trip(&RpcEnvelope::ExchangeBatch(env)) {
             RpcEnvelope::ExchangeBatch(d) => {
@@ -389,7 +396,7 @@ mod tests {
                     (d.source_node_id, d.sender_epoch, d.ring_hash, d.sequence),
                     (4, 99, 7, 12)
                 );
-                assert_eq!(d.ipc_bytes, vec![0, 1, 2, 255]);
+                assert_eq!(*d.ipc_bytes, vec![0, 1, 2, 255]);
             }
             other => panic!("{other:?}"),
         }
@@ -416,10 +423,18 @@ mod tests {
         ));
         match round_trip(&RpcEnvelope::MembershipNotice {
             wire: sample_membership(),
+            removed_node_id: 3,
         }) {
-            RpcEnvelope::MembershipNotice { wire } => assert_eq!(wire, sample_membership()),
+            RpcEnvelope::MembershipNotice {
+                wire,
+                removed_node_id: 3,
+            } => assert_eq!(wire, sample_membership()),
             other => panic!("{other:?}"),
         }
+        assert!(matches!(
+            round_trip(&RpcEnvelope::MembershipQuery),
+            RpcEnvelope::MembershipQuery
+        ));
 
         assert!(matches!(
             round_trip(&RpcResponse::ExchangeAck {

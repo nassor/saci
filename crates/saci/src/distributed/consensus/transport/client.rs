@@ -44,9 +44,9 @@ use super::wire::{ClusterMembershipWire, read_frame, write_frame};
 #[cfg(feature = "distributed-raft")]
 use super::{
     CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, EXCHANGE_READ_TIMEOUT,
-    MAX_SNAPSHOT_CHUNK_BYTES, POOL_CAPACITY, POOL_MAX_IDLE, PROPOSAL_FORWARD_READ_TIMEOUT,
-    RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse, SNAPSHOT_CHUNK_BYTES,
-    SnapshotChunkMsg, SnapshotFinalMsg, TransportError,
+    EXCHANGE_WRITE_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES, POOL_CAPACITY, POOL_MAX_IDLE,
+    PROPOSAL_FORWARD_READ_TIMEOUT, RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse,
+    SNAPSHOT_CHUNK_BYTES, SnapshotChunkMsg, SnapshotFinalMsg, TransportError,
 };
 #[cfg(feature = "distributed-raft")]
 use crate::distributed::consensus::driver::MembershipError;
@@ -528,8 +528,8 @@ async fn get_exchange_pool(addr: &str) -> Arc<PeerPool> {
 
 /// Send one request frame over a connection from `pool` and read the response.
 ///
-/// Uses [`CONNECT_TIMEOUT`] for the TCP connect, [`RPC_WRITE_TIMEOUT`] for
-/// the frame write, and `read_timeout` for the response read.
+/// Uses [`CONNECT_TIMEOUT`] for the TCP connect, `write_timeout` for the
+/// frame write, and `read_timeout` for the response read.
 ///
 /// # Errors
 ///
@@ -541,6 +541,7 @@ async fn send_pooled_rpc(
     addr: &str,
     envelope: &RpcEnvelope,
     read_timeout: Duration,
+    write_timeout: Duration,
     label: &str,
 ) -> SaciResult<RpcResponse> {
     let mut stream = pool
@@ -551,7 +552,7 @@ async fn send_pooled_rpc(
     let bytes = serde_json::to_vec(envelope)
         .map_err(|e| SaciError::generic(format!("{label}: serialize envelope: {e}")))?;
 
-    let write_res = tokio::time::timeout(RPC_WRITE_TIMEOUT, write_frame(&mut stream, &bytes)).await;
+    let write_res = tokio::time::timeout(write_timeout, write_frame(&mut stream, &bytes)).await;
     match write_res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -614,6 +615,7 @@ pub(crate) async fn forward_proposal(
         addr,
         &envelope,
         PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
         "forward_proposal",
     )
     .await?
@@ -638,10 +640,12 @@ pub(crate) async fn forward_proposal(
 
 /// Send one peer-to-peer Arrow IPC exchange batch directly to `addr`.
 ///
-/// One attempt, bounded by [`EXCHANGE_READ_TIMEOUT`]: the router's outbox
-/// keeps the batch and retries it with backoff, and the receiver drops a
-/// sequence it already accepted, so a lost acknowledgement cannot duplicate
-/// rows.
+/// One attempt, bounded by [`EXCHANGE_WRITE_TIMEOUT`] for the write and
+/// [`EXCHANGE_READ_TIMEOUT`] for the answer: the router's outbox keeps the
+/// batch and retries it with backoff. A retried envelope whose first copy
+/// landed is dropped; a membership change between a lost acknowledgement and
+/// its retry re-partitions the batch under a new sequence, so those rows can
+/// arrive twice.
 ///
 /// # Errors
 ///
@@ -655,6 +659,7 @@ pub(crate) async fn send_exchange_batch(addr: &str, env: ExchangeEnvelope) -> Sa
         addr,
         &envelope,
         EXCHANGE_READ_TIMEOUT,
+        EXCHANGE_WRITE_TIMEOUT,
         "send_exchange_batch",
     )
     .await?;
@@ -726,6 +731,7 @@ pub(crate) async fn request_cluster_join(
         addr,
         &envelope,
         PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
         "request_cluster_join",
     )
     .await
@@ -750,6 +756,7 @@ pub(crate) async fn request_cluster_leave(
         addr,
         &envelope,
         PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
         "request_cluster_leave",
     )
     .await
@@ -757,8 +764,9 @@ pub(crate) async fn request_cluster_leave(
     membership_result(addr, node_id, "request_cluster_leave", resp)
 }
 
-/// Tell the node at `addr` the membership that no longer includes it. One
-/// attempt; the caller ignores the result.
+/// Tell the node at `addr` that it, `removed_node_id`, was removed, with the
+/// membership `wire` that no longer lists it. One attempt; the leader's
+/// notice task calls it again until it succeeds.
 ///
 /// # Errors
 ///
@@ -766,14 +774,19 @@ pub(crate) async fn request_cluster_leave(
 #[cfg(feature = "distributed-raft")]
 pub(crate) async fn send_membership_notice(
     addr: &str,
+    removed_node_id: u64,
     wire: ClusterMembershipWire,
 ) -> SaciResult<()> {
-    let envelope = RpcEnvelope::MembershipNotice { wire };
+    let envelope = RpcEnvelope::MembershipNotice {
+        wire,
+        removed_node_id,
+    };
     match send_pooled_rpc(
         get_forward_pool(addr).await,
         addr,
         &envelope,
         RPC_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
         "send_membership_notice",
     )
     .await?
@@ -783,6 +796,42 @@ pub(crate) async fn send_membership_notice(
             "send_membership_notice: unexpected response from {addr}: {other:?}"
         ))),
     }
+}
+
+/// Ask the node at `addr` for its own view of the membership.
+///
+/// # Errors
+///
+/// Returns [`MembershipError::Transport`] when `addr` cannot be reached or
+/// answers with anything but a membership.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn request_membership(
+    addr: &str,
+) -> Result<ClusterMembershipWire, MembershipError> {
+    let resp = send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &RpcEnvelope::MembershipQuery,
+        RPC_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "request_membership",
+    )
+    .await
+    .map_err(|e| MembershipError::Transport(e.to_string()))?;
+    match resp {
+        RpcResponse::ClusterMembershipResult { ok: Some(wire), .. } => Ok(wire),
+        other => Err(MembershipError::Transport(format!(
+            "request_membership: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Drop the pooled forwarding and exchange connections to `addr`, for an
+/// address no member uses any more.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn forget_peer_pools(addr: &str) {
+    FORWARD_PROPOSAL_POOLS.lock().await.remove(addr);
+    EXCHANGE_POOLS.lock().await.remove(addr);
 }
 
 /// Factory that creates [`TcpNetwork`] instances for each cluster peer, backed
@@ -1270,5 +1319,18 @@ mod tests {
             MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_CHUNK_BYTES,
             "client and server chunk caps must match"
         );
+    }
+
+    #[tokio::test]
+    async fn forget_peer_pools_drops_both_pools() {
+        let addr = "forget-peer-pools.invalid:1";
+        get_forward_pool(addr).await;
+        get_exchange_pool(addr).await;
+        assert!(FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr));
+        assert!(EXCHANGE_POOLS.lock().await.contains_key(addr));
+
+        forget_peer_pools(addr).await;
+        assert!(!FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr));
+        assert!(!EXCHANGE_POOLS.lock().await.contains_key(addr));
     }
 }

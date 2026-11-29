@@ -40,6 +40,7 @@ use crate::distributed::consensus::state_machine::{
     MasterBatchRecord, apply as sm_apply,
     find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id, find_first_pending_batch,
     read_checkpoint as sm_read_checkpoint, read_master_batch as sm_read_master_batch,
+    read_rebalanced_width as sm_read_rebalanced_width,
 };
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse};
 use crate::distributed::partition::{
@@ -158,6 +159,13 @@ impl SingleNodeStore {
             .await
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
+
+    async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || sm_read_rebalanced_width(&db))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
 }
 
 /// Internal storage for the multi-node (Raft) variant.
@@ -237,6 +245,18 @@ impl MultiNodeStore {
                 .lock()
                 .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
             sm_read_master_batch(&db, batch_id)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            sm_read_rebalanced_width(&db)
         })
         .await
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
@@ -408,15 +428,17 @@ impl RedbSharedStore {
     ///
     /// Releases all `Claimed` ranges owned by `removed_instance_ids` back to
     /// `Pending`, re-shards accumulator rows by
-    /// `key_hash.rem_euclid(new_num_instances)`, and fences every other live
-    /// claim's accumulator save. Returns
-    /// `(released_claims, rebalanced_accumulators)`.
+    /// `key_hash.rem_euclid(new_num_instances)` and, when accumulators were
+    /// re-sharded, fences every other live claim's accumulator save. Records
+    /// `new_num_instances` as the [rebalanced width](Self::rebalanced_width).
+    /// Returns `(released_claims, rebalanced_accumulators)`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the propose fails or the state machine refuses
-    /// the rebalance, as it does when a merged shard would reach the
-    /// checkpoint cap.
+    /// Returns [`SaciError::Configuration`] when the state machine refuses the
+    /// rebalance, as it does when a merged shard would reach the checkpoint
+    /// cap; [`SaciError::Distributed`] when the cluster has no leader to
+    /// propose to; and any other error the propose returns.
     pub async fn rebalance_partitions(
         &self,
         new_num_instances: u32,
@@ -432,12 +454,29 @@ impl RedbSharedStore {
                 released_claims,
                 rebalanced_accumulators,
             } => Ok((released_claims, rebalanced_accumulators)),
-            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+            ConsensusResponse::Error { message } => Err(SaciError::configuration(format!(
                 "rebalance_partitions: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "rebalance_partitions: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "rebalance_partitions unexpected response: {other:?}"
             ))),
+        }
+    }
+
+    /// Partition width of the last applied rebalance, read from this node's
+    /// replica, or `Ok(None)` when no rebalance was applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local replica cannot be read.
+    pub async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        match self {
+            Self::SingleNode(s) => s.rebalanced_width().await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.rebalanced_width().await,
         }
     }
 
@@ -628,6 +667,22 @@ impl PartitionSource for RedbSharedStore {
 
     async fn reclaim_expired(&self, now_millis: u64) -> SaciResult<u32> {
         self.propose_reclaim_expired(now_millis).await
+    }
+
+    async fn poison_batch(&self, batch_id: u64) -> SaciResult<()> {
+        let cmd = ConsensusCommand::PoisonBatch {
+            batch_id,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::BatchPoisoned { .. } => Ok(()),
+            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+                "poison_batch failed: {message}"
+            ))),
+            other => Err(SaciError::generic(format!(
+                "poison_batch unexpected response: {other:?}"
+            ))),
+        }
     }
 
     /// Reads the master batch from this node's own replica: `scan_pending` found

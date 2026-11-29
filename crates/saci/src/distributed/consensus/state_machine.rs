@@ -51,15 +51,16 @@ mod records;
 mod snapshot_io;
 
 use handlers::{
-    apply_ack_claim, apply_checkpoint, apply_claim_row_range, apply_heartbeat, apply_poison_batch,
-    apply_rebalance_partitions, apply_reclaim_expired, apply_register_master_batch,
-    apply_release_claim, apply_renew_claim, apply_save_accumulator,
+    apply_ack_claim, apply_checkpoint, apply_claim_row_range, apply_heartbeat,
+    apply_member_removed, apply_poison_batch, apply_rebalance_partitions, apply_reclaim_expired,
+    apply_register_master_batch, apply_release_claim, apply_renew_claim, apply_save_accumulator,
 };
 
 pub use queries::{
     count_completed_claims, find_data_checkpoint_schema_id, find_first_pending_batch,
     find_first_pending_claim, read_checkpoint, read_claim, read_master_batch,
 };
+pub use queries::{read_rebalanced_width, read_removed_members};
 pub use records::{BatchStatus, CheckpointRecord, ClaimRecord, InstanceRecord, MasterBatchRecord};
 pub use snapshot_io::{DumpedState, dump_state, restore_state};
 
@@ -184,6 +185,8 @@ pub fn apply(db: &Database, command: ConsensusCommand) -> SaciResult<ConsensusRe
             consumed_shard,
             now_at_propose,
         ),
+
+        ConsensusCommand::MemberRemoved { node_id } => apply_member_removed(db, node_id),
     }
 }
 

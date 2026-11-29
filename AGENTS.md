@@ -116,8 +116,8 @@ alone; which to reach for depends on why you're running tests:
   `runner_chaos`, `checkpoint_chaos`, `wasm_chaos`, `distributed_processor_state`) need no daemon
   either: the first drives a local redb file, the rest the in-memory store fixture in
   `tests/common/memory_store.rs`. Neither does `distributed_cluster_dag`, which starts real
-  two- to four-node Raft clusters in-process, each node binding its Raft, exchange and HTTP
-  listeners on `127.0.0.1` ports the OS assigns.
+  two- to four-node Raft clusters in-process, each node binding one Raft listener, which the
+  exchange shares, and one HTTP listener on `127.0.0.1` ports the OS assigns.
 - `cargo nextest run --workspace --all-features --profile ci --run-ignored all` (the `ci`
   profile): the full suite, including everything `default` skips and any `#[ignore]`d test (today,
   `saci`'s lib unit test `test_second_init_returns_error` (a global-tracing-subscriber
@@ -359,7 +359,9 @@ owns its startup calls `saci::service::serve(config, builder, ServeOptions { .. 
   called once after the last `next_batch`, and defaults to nothing. It is where a source whose
   delivery is a commitment makes it durable, so a caller that dropped the source instead sees the
   same data again; every wrapper (`Box`, `RetryingSource`, `HealingSource`)
-  forwards it, and the service's runners call it per exit path after the sinks are finished.
+  forwards it, and the service's runners call it per exit path after the sinks are finished,
+  except the cluster DAG runner, which drops a source unfinished when its drain did not
+  complete, so that input is read again.
 - **`System` trait** (`src/system.rs`): `meta()` declares field-level read/write access,
   `async fn run(&self, data: &mut Dataset)` does the work, `run_sync` is an optional sync fast path,
   and `retry()` returns the `RetryMode` for the system (default `RetryMode::None`).

@@ -14,8 +14,9 @@ pub(crate) mod raft_impl {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
+    use std::time::Duration;
 
     use openraft::BasicNode;
     use openraft::ChangeMembers;
@@ -32,8 +33,8 @@ pub(crate) mod raft_impl {
         ArrowRedbLogStore, ArrowRedbStateMachine, validate_store_consistency,
     };
     use crate::distributed::consensus::transport::{
-        ClusterMembershipWire, MembershipErrorWire, TcpNetworkFactory, request_cluster_join,
-        request_cluster_leave, send_membership_notice,
+        ClusterMembershipWire, MembershipErrorWire, TcpNetworkFactory, forget_peer_pools,
+        request_cluster_join, request_cluster_leave, send_membership_notice,
     };
     use crate::distributed::consensus::types::{
         ConsensusCommand as SmConsensusCommand, ConsensusResponse, SaciTypeConfig,
@@ -59,6 +60,13 @@ pub(crate) mod raft_impl {
         /// since the last one, which is what purges the log behind it.
         /// Carried into [`SnapshotPolicy::LogsSinceLast`]; must be at least 1.
         pub snapshot_log_interval: u64,
+        /// Longest a join or leave caller waits for its membership change to
+        /// commit. A change still running at the deadline answers
+        /// [`MembershipError::Timeout`] and completes in the background.
+        /// Defaults to 25 s, below the 35 s HTTP and forwarded-request read
+        /// timeouts, so a slow change answers instead of dropping the
+        /// connection.
+        pub membership_change_timeout: Duration,
     }
 
     impl Default for ArrowRaftDriverConfig {
@@ -71,6 +79,7 @@ pub(crate) mod raft_impl {
                 election_timeout_min_ms: 150,
                 election_timeout_max_ms: 300,
                 snapshot_log_interval: 10_000,
+                membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
             }
         }
     }
@@ -141,6 +150,8 @@ pub(crate) mod raft_impl {
         exchange_router: Arc<ExchangeRouter>,
         /// Set when the leader tells this node it was removed from membership.
         evicted: Arc<AtomicBool>,
+        /// [`ArrowRaftDriverConfig::membership_change_timeout`].
+        membership_change_timeout: Duration,
     }
 
     impl ArrowRaftDriverHandle {
@@ -228,6 +239,7 @@ pub(crate) mod raft_impl {
                 .with_exchange_router(Arc::clone(&self.exchange_router))
                 .with_shared_peers(Arc::clone(&self.shared_peers))
                 .with_evicted(Arc::clone(&self.evicted))
+                .with_membership(self.membership_ctx())
                 .bind_and_spawn()
                 .await
                 .map_err(|e| SaciError::store(format!("bind raft listener on {listen_addr}: {e}")))
@@ -253,6 +265,7 @@ pub(crate) mod raft_impl {
                 .with_exchange_router(Arc::clone(&self.exchange_router))
                 .with_shared_peers(Arc::clone(&self.shared_peers))
                 .with_evicted(Arc::clone(&self.evicted))
+                .with_membership(self.membership_ctx())
                 .spawn_with_listener(listener))
         }
 
@@ -276,11 +289,27 @@ pub(crate) mod raft_impl {
         }
 
         /// This node's [`KeyPartition`] among the sorted voter ids of the live
-        /// Raft membership, or `None` when it is not a voter: a learner, or a
-        /// node removed from membership, owns no partition.
+        /// Raft membership, or `None` when it is not a voter: a learner, a
+        /// node removed from membership, or a node told it was evicted, whose
+        /// own membership view may still list it, owns no partition.
         #[must_use]
         pub fn key_partition(&self) -> Option<KeyPartition> {
+            if self.evicted.load(Ordering::SeqCst) {
+                return None;
+            }
             voter_partition(&self.membership().voters, self.node_id)
+        }
+
+        /// Everything a membership change needs, owned, so the change can
+        /// run to completion in a task of its own.
+        pub(crate) fn membership_ctx(&self) -> MembershipCtx {
+            MembershipCtx {
+                raft: self.raft.clone(),
+                shared_peers: Some(Arc::clone(&self.shared_peers)),
+                exchange_router: Some(Arc::clone(&self.exchange_router)),
+                app_db: Arc::clone(&self.app_db),
+                change_timeout: self.membership_change_timeout,
+            }
         }
 
         /// Add (or upgrade) a peer in Raft cluster membership, forwarding the
@@ -297,22 +326,14 @@ pub(crate) mod raft_impl {
             voter: bool,
         ) -> Result<ClusterMembershipWire, MembershipError> {
             let addr = addr.into();
-            match apply_local_join(
-                &self.raft,
-                Some(&self.shared_peers),
-                Some(&self.exchange_router),
-                node_id,
-                addr.clone(),
-                voter,
-            )
-            .await
-            {
+            match apply_local_join(&self.membership_ctx(), node_id, addr.clone(), voter).await {
                 Err(MembershipError::NotLeader { leader_addr }) => {
                     let leader_addr = leader_addr
                         .or_else(|| self.resolve_leader_addr())
                         .ok_or(MembershipError::NoLeader)?;
-                    let wire =
-                        request_cluster_join(&leader_addr, node_id, addr, voter, true).await?;
+                    let wire = after_forward(
+                        request_cluster_join(&leader_addr, node_id, addr, voter, true).await,
+                    )?;
                     self.apply_membership_wire(&wire);
                     Ok(wire)
                 }
@@ -331,19 +352,13 @@ pub(crate) mod raft_impl {
             &self,
             node_id: u64,
         ) -> Result<ClusterMembershipWire, MembershipError> {
-            match apply_local_leave(
-                &self.raft,
-                Some(&self.shared_peers),
-                Some(&self.exchange_router),
-                node_id,
-            )
-            .await
-            {
+            match apply_local_leave(&self.membership_ctx(), node_id).await {
                 Err(MembershipError::NotLeader { leader_addr }) => {
                     let leader_addr = leader_addr
                         .or_else(|| self.resolve_leader_addr())
                         .ok_or(MembershipError::NoLeader)?;
-                    let wire = request_cluster_leave(&leader_addr, node_id, true).await?;
+                    let wire =
+                        after_forward(request_cluster_leave(&leader_addr, node_id, true).await)?;
                     self.apply_membership_wire(&wire);
                     Ok(wire)
                 }
@@ -516,6 +531,7 @@ pub(crate) mod raft_impl {
                 shared_peers: Arc::clone(&shared_peers),
                 exchange_router,
                 evicted: Arc::new(AtomicBool::new(false)),
+                membership_change_timeout: config.membership_change_timeout,
             };
 
             let raft_clone = raft.clone();
@@ -560,6 +576,11 @@ pub(crate) mod raft_impl {
         Some(KeyPartition::new(ordinal as u32, voter_ids.len() as u32))
     }
 
+    /// Point `shared_peers` and the exchange ring at the members of `wire`.
+    ///
+    /// An address no member uses any more also loses its pooled forwarding
+    /// and exchange connections, so a stale stream to a departed node is
+    /// not reused when another node later takes its address.
     pub(crate) fn sync_membership_caches(
         wire: &ClusterMembershipWire,
         shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
@@ -575,14 +596,30 @@ pub(crate) mod raft_impl {
             return;
         }
         if let Some(peers) = shared_peers {
-            let mut guard = peers
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|id, _| active_ids.contains(id));
-            for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
-                if !addr.is_empty() {
-                    guard.insert(*id, addr.clone());
+            let dropped: Vec<String> = {
+                let mut guard = peers
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let before: Vec<String> = guard.values().cloned().collect();
+                guard.retain(|id, _| active_ids.contains(id));
+                for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
+                    if !addr.is_empty() {
+                        guard.insert(*id, addr.clone());
+                    }
                 }
+                before
+                    .into_iter()
+                    .filter(|addr| !guard.values().any(|a| a == addr))
+                    .collect()
+            };
+            if !dropped.is_empty()
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(async move {
+                    for addr in dropped {
+                        forget_peer_pools(&addr).await;
+                    }
+                });
             }
         }
         if let Some(router) = exchange_router {
@@ -609,12 +646,30 @@ pub(crate) mod raft_impl {
         }
     }
 
-    /// Longest a join or leave waits for its membership change to commit.
-    ///
-    /// Below the 35 s HTTP and forwarded-request read timeouts, so a slow
-    /// change reports [`MembershipError::Timeout`] instead of a dropped
-    /// connection.
-    const MEMBERSHIP_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+    /// Default of [`ArrowRaftDriverConfig::membership_change_timeout`].
+    pub(crate) const MEMBERSHIP_CHANGE_TIMEOUT: Duration = Duration::from_secs(25);
+
+    /// First pause between attempts to tell a removed node of its removal.
+    const NOTICE_RETRY_START: Duration = Duration::from_millis(250);
+    /// Longest pause between those attempts.
+    const NOTICE_RETRY_CAP: Duration = Duration::from_secs(5);
+    /// How long the leader keeps trying to reach a removed node. A node down
+    /// for longer learns of its removal from the eviction probe of the
+    /// membership watcher once it restarts.
+    const NOTICE_RETRY_WINDOW: Duration = Duration::from_secs(120);
+
+    /// Everything a join or leave needs, owned, so the change itself runs in
+    /// a task of its own and completes even when its caller stops waiting.
+    #[derive(Clone)]
+    pub(crate) struct MembershipCtx {
+        pub raft: ArrowSaciRaft,
+        pub shared_peers: Option<Arc<RwLock<HashMap<u64, String>>>>,
+        pub exchange_router: Option<Arc<ExchangeRouter>>,
+        /// The replica the removed-node ids are read from.
+        pub app_db: Arc<std::sync::Mutex<redb::Database>>,
+        /// How long the caller waits for the change to commit.
+        pub change_timeout: Duration,
+    }
 
     /// Why a membership change was refused or did not complete.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -761,11 +816,13 @@ pub(crate) mod raft_impl {
         openraft::error::ClientWriteError<SaciTypeConfig>,
     >;
 
-    /// Run `op` until openraft stops refusing it because the leader has not
-    /// yet committed the blank entry of its term. A leader commits that entry
-    /// within a heartbeat or two of its election, so a join or leave sent just
-    /// after an election waits for it instead of failing. The caller's
-    /// [`MEMBERSHIP_CHANGE_TIMEOUT`] bounds the wait.
+    /// Run `op` until openraft stops refusing it for a reason that clears by
+    /// itself: the leader has not yet committed the blank entry of its term,
+    /// which it does within a heartbeat or two of its election, or another
+    /// membership change is still committing, as when two joins arrive
+    /// together. Runs until openraft accepts or refuses the change for any
+    /// other reason; the caller stops waiting after
+    /// [`MembershipCtx::change_timeout`], and the change goes on without it.
     async fn retry_until_leader_commits<T, Fut>(
         mut op: impl FnMut() -> Fut,
     ) -> Result<T, MembershipWriteError>
@@ -776,42 +833,105 @@ pub(crate) mod raft_impl {
         loop {
             match op().await {
                 Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                    ChangeMembershipError::UncommittedLeaderLog(_),
-                ))) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    ChangeMembershipError::UncommittedLeaderLog(_)
+                    | ChangeMembershipError::InProgress(_),
+                ))) => tokio::time::sleep(Duration::from_millis(50)).await,
                 result => return result,
             }
         }
     }
 
+    /// Map the answer of a request forwarded to the leader. A forwarded
+    /// request answered `not_leader` means leadership moved while it was in
+    /// flight, which the caller sees as a cluster with no leader to apply it.
+    pub(crate) fn after_forward<T>(
+        result: Result<T, MembershipError>,
+    ) -> Result<T, MembershipError> {
+        match result {
+            Err(MembershipError::NotLeader { .. }) => Err(MembershipError::NoLeader),
+            other => other,
+        }
+    }
+
+    /// Wait up to `timeout` for the detached membership change `change`.
+    async fn await_membership_change(
+        timeout: Duration,
+        change: tokio::task::JoinHandle<Result<ClusterMembershipWire, MembershipError>>,
+    ) -> Result<ClusterMembershipWire, MembershipError> {
+        match tokio::time::timeout(timeout, change).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(MembershipError::Raft(format!(
+                "membership task failed: {e}"
+            ))),
+            Err(_) => Err(MembershipError::Timeout(format!(
+                "membership change still in progress after {timeout:?}; it completes in the \
+                 background, check 'cluster members'"
+            ))),
+        }
+    }
+
     /// Add `node_id` as a learner and, when `voter`, promote it, on this node
     /// if it leads.
+    ///
+    /// The refusals are checked here: a known id at another address, a
+    /// learner request for a voter, and an id a leave removed, since node ids
+    /// are never reused. The change itself runs in a task of its own, so it
+    /// completes even when the caller gives up after
+    /// [`MembershipCtx::change_timeout`]; dropping an `add_learner` or
+    /// `change_membership` future part way can leave a joint configuration
+    /// nobody finishes.
     pub(crate) async fn apply_local_join(
-        raft: &ArrowSaciRaft,
-        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
-        exchange_router: Option<&Arc<ExchangeRouter>>,
+        ctx: &MembershipCtx,
         node_id: u64,
         addr: String,
         voter: bool,
     ) -> Result<ClusterMembershipWire, MembershipError> {
-        let current = snapshot_membership(raft);
-        if let Some((_, existing)) = current
-            .voters
-            .iter()
-            .chain(current.learners.iter())
-            .find(|(id, _)| *id == node_id)
-            && *existing != addr
-        {
-            return Err(MembershipError::Conflict(format!(
-                "node {node_id} is already a member at {existing}"
-            )));
+        let current = snapshot_membership(&ctx.raft);
+        let as_voter = current.voters.iter().find(|(id, _)| *id == node_id);
+        let as_learner = current.learners.iter().find(|(id, _)| *id == node_id);
+        match as_voter.or(as_learner) {
+            Some((_, existing)) if *existing != addr => {
+                return Err(MembershipError::Conflict(format!(
+                    "node {node_id} is already a member at {existing}"
+                )));
+            }
+            Some(_) if as_voter.is_some() && !voter => {
+                return Err(MembershipError::Conflict(format!(
+                    "node {node_id} is already a voter; a voter cannot be demoted to a learner"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                let removed = {
+                    let db = ctx
+                        .app_db
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::distributed::consensus::state_machine::read_removed_members(&db)
+                }
+                .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))?;
+                if removed.contains(&node_id) {
+                    return Err(MembershipError::Conflict(format!(
+                        "node {node_id} was removed from this cluster; node ids are never \
+                         reused, start it with a new node.id"
+                    )));
+                }
+            }
         }
 
-        let change = async {
+        let task = ctx.clone();
+        let change = tokio::spawn(async move {
+            let MembershipCtx {
+                raft,
+                shared_peers,
+                exchange_router,
+                ..
+            } = task;
             retry_until_leader_commits(|| {
                 raft.add_learner(node_id, BasicNode { addr: addr.clone() }, true)
             })
             .await
-            .map_err(|e| membership_write_error(raft, shared_peers, "add_learner", e))?;
+            .map_err(|e| membership_write_error(&raft, shared_peers.as_ref(), "add_learner", e))?;
             if voter {
                 retry_until_leader_commits(|| {
                     raft.change_membership(
@@ -820,30 +940,29 @@ pub(crate) mod raft_impl {
                     )
                 })
                 .await
-                .map_err(|e| membership_write_error(raft, shared_peers, "change_membership", e))?;
+                .map_err(|e| {
+                    membership_write_error(&raft, shared_peers.as_ref(), "change_membership", e)
+                })?;
             }
-            Ok(())
-        };
-        tokio::time::timeout(MEMBERSHIP_CHANGE_TIMEOUT, change)
-            .await
-            .map_err(|_| {
-                MembershipError::Timeout(format!(
-                    "membership change did not commit within {}s; the node may already be a learner",
-                    MEMBERSHIP_CHANGE_TIMEOUT.as_secs()
-                ))
-            })??;
-
-        let wire = snapshot_membership(raft);
-        sync_membership_caches(&wire, shared_peers, exchange_router);
-        Ok(wire)
+            let wire = snapshot_membership(&raft);
+            sync_membership_caches(&wire, shared_peers.as_ref(), exchange_router.as_ref());
+            Ok(wire)
+        });
+        await_membership_change(ctx.change_timeout, change).await
     }
 
     /// Remove `node_id` from membership on this node if it leads, then tell
-    /// the removed node, best effort.
+    /// the removed node.
+    ///
+    /// The removal is first recorded with `MemberRemoved`, so the id is
+    /// refused by every later join; a failure to record it leaves the
+    /// membership unchanged. The change runs in a task of its own, as in
+    /// [`apply_local_join`]. Once it commits, the leader sends the removed
+    /// node a `MembershipNotice` until it acknowledges, for up to
+    /// [`NOTICE_RETRY_WINDOW`], because a removed node is not guaranteed to
+    /// receive the log entry that removes it.
     pub(crate) async fn apply_local_leave(
-        raft: &ArrowSaciRaft,
-        shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
-        exchange_router: Option<&Arc<ExchangeRouter>>,
+        ctx: &MembershipCtx,
         node_id: u64,
     ) -> Result<ClusterMembershipWire, MembershipError> {
         use openraft::async_runtime::WatchReceiver;
@@ -851,17 +970,17 @@ pub(crate) mod raft_impl {
         // Check leadership before inspecting local voter/learner tables: a
         // follower whose local metrics lag a recent join would otherwise see
         // `is_voter || is_learner == false` and skip forwarding to the leader.
-        let m = raft.metrics().borrow_watched().clone();
+        let m = ctx.raft.metrics().borrow_watched().clone();
         if m.state != openraft::ServerState::Leader {
             return Err(match m.current_leader {
                 Some(id) => MembershipError::NotLeader {
-                    leader_addr: leader_address(raft, shared_peers, id, None),
+                    leader_addr: leader_address(&ctx.raft, ctx.shared_peers.as_ref(), id, None),
                 },
                 None => MembershipError::NoLeader,
             });
         }
 
-        let current = snapshot_membership(raft);
+        let current = snapshot_membership(&ctx.raft);
         let voter_addr = current.voters.iter().find(|(id, _)| *id == node_id);
         let learner_addr = current.learners.iter().find(|(id, _)| *id == node_id);
         let Some((_, removed_addr)) = voter_addr.or(learner_addr).cloned() else {
@@ -872,37 +991,67 @@ pub(crate) mod raft_impl {
             return Err(MembershipError::LastVoter);
         }
 
-        let ids = BTreeSet::from([node_id]);
-        let change = || {
-            let members = if is_voter {
-                ChangeMembers::RemoveVoters(ids.clone())
-            } else {
-                ChangeMembers::RemoveNodes(ids.clone())
-            };
-            raft.change_membership(members, false)
-        };
-        tokio::time::timeout(
-            MEMBERSHIP_CHANGE_TIMEOUT,
-            retry_until_leader_commits(change),
-        )
-        .await
-        .map_err(|_| {
-            MembershipError::Timeout(format!(
-                "membership change did not commit within {}s",
-                MEMBERSHIP_CHANGE_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|e| membership_write_error(raft, shared_peers, "change_membership", e))?;
+        let task = ctx.clone();
+        let change = tokio::spawn(async move {
+            let MembershipCtx {
+                raft,
+                shared_peers,
+                exchange_router,
+                ..
+            } = task;
+            let op = format!("record removal of node {node_id}");
+            match raft
+                .client_write(SmConsensusCommand::MemberRemoved { node_id })
+                .await
+                .map_err(|e| membership_write_error(&raft, shared_peers.as_ref(), &op, e))?
+                .data
+            {
+                ConsensusResponse::MemberRemoved { .. } => {}
+                other => return Err(MembershipError::Raft(format!("{op}: {other:?}"))),
+            }
 
-        let wire = snapshot_membership(raft);
-        sync_membership_caches(&wire, shared_peers, exchange_router);
-        if !removed_addr.is_empty() {
-            let notice = wire.clone();
-            tokio::spawn(async move {
-                let _ = send_membership_notice(&removed_addr, notice).await;
-            });
-        }
-        Ok(wire)
+            let ids = BTreeSet::from([node_id]);
+            retry_until_leader_commits(|| {
+                let members = if is_voter {
+                    ChangeMembers::RemoveVoters(ids.clone())
+                } else {
+                    ChangeMembers::RemoveNodes(ids.clone())
+                };
+                raft.change_membership(members, false)
+            })
+            .await
+            .map_err(|e| {
+                membership_write_error(&raft, shared_peers.as_ref(), "change_membership", e)
+            })?;
+
+            let wire = snapshot_membership(&raft);
+            sync_membership_caches(&wire, shared_peers.as_ref(), exchange_router.as_ref());
+            if !removed_addr.is_empty() {
+                spawn_removal_notice(removed_addr, node_id, wire.clone());
+            }
+            Ok(wire)
+        });
+        await_membership_change(ctx.change_timeout, change).await
+    }
+
+    /// Send `wire` to the removed node at `addr` until it acknowledges,
+    /// pausing [`NOTICE_RETRY_START`] doubling to [`NOTICE_RETRY_CAP`], for at
+    /// most [`NOTICE_RETRY_WINDOW`].
+    fn spawn_removal_notice(addr: String, removed_node_id: u64, wire: ClusterMembershipWire) {
+        tokio::spawn(async move {
+            let give_up = tokio::time::Instant::now() + NOTICE_RETRY_WINDOW;
+            let mut pause = NOTICE_RETRY_START;
+            while send_membership_notice(&addr, removed_node_id, wire.clone())
+                .await
+                .is_err()
+            {
+                if tokio::time::Instant::now() + pause >= give_up {
+                    break;
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(NOTICE_RETRY_CAP);
+            }
+        });
     }
 
     async fn run_loop(
@@ -919,8 +1068,16 @@ pub(crate) mod raft_impl {
                 proposal_opt = proposal_rx.recv() => {
                     match proposal_opt {
                         Some((cmd, reply_tx)) => {
-                            let result = write_command(&raft, &peers, cmd).await;
-                            let _ = reply_tx.send(result);
+                            // A proposal that cannot commit, such as one on
+                            // a leader removed from the membership, must not
+                            // hold up the shutdown; its caller sees the reply
+                            // channel close.
+                            tokio::select! {
+                                result = write_command(&raft, &peers, cmd) => {
+                                    let _ = reply_tx.send(result);
+                                }
+                                _ = &mut shutdown_rx => break,
+                            }
                         }
                         None => break,
                     }
@@ -1011,6 +1168,7 @@ pub(crate) mod raft_impl {
                 election_timeout_min_ms: 100,
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
+                membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
             };
 
             let (handle, task) = ArrowRaftDriver::start(
@@ -1027,6 +1185,46 @@ pub(crate) mod raft_impl {
                 .await
                 .expect("driver should stop within 3s");
             assert!(result.is_ok());
+        }
+
+        /// An evicted node may still find itself among the voters of its own
+        /// stale membership view; it owns no partition all the same.
+        #[tokio::test]
+        async fn key_partition_is_none_once_evicted() {
+            let dir = TempDir::new().unwrap();
+            let config = ArrowRaftDriverConfig {
+                node_id: 1,
+                listen_addr: free_addr(),
+                peers: HashMap::new(),
+                heartbeat_interval_ms: 30,
+                election_timeout_min_ms: 100,
+                election_timeout_max_ms: 200,
+                snapshot_log_interval: 1_000,
+                membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+            };
+            let (handle, task) = ArrowRaftDriver::start(
+                config,
+                dir.path().join("arrow_log.redb"),
+                dir.path().join("arrow_app.redb"),
+            )
+            .await
+            .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while handle.key_partition().is_none() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "single-node driver never became a voter"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(handle.key_partition(), Some(KeyPartition::new(0, 1)));
+
+            handle.evicted().store(true, Ordering::SeqCst);
+            assert_eq!(handle.key_partition(), None);
+
+            handle.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
 
         /// A log store that has purged past an empty state machine is the exact
@@ -1059,6 +1257,7 @@ pub(crate) mod raft_impl {
                 election_timeout_min_ms: 100,
                 election_timeout_max_ms: 200,
                 snapshot_log_interval: 1_000,
+                membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
             };
 
             let err = ArrowRaftDriver::start(config, &log_path, &app_path)
@@ -1070,6 +1269,126 @@ pub(crate) mod raft_impl {
                 msg.contains("store consistency violation"),
                 "error must name the consistency check; got: {msg}"
             );
+        }
+
+        #[test]
+        fn membership_error_round_trips_every_kind() {
+            let cases = [
+                (
+                    MembershipError::NotLeader {
+                        leader_addr: Some("10.0.0.1:9000".to_string()),
+                    },
+                    MembershipError::NotLeader { leader_addr: None },
+                ),
+                (MembershipError::NoLeader, MembershipError::NoLeader),
+                (MembershipError::NotMember(7), MembershipError::NotMember(7)),
+                (MembershipError::LastVoter, MembershipError::LastVoter),
+                (
+                    MembershipError::Conflict("conflict detail".to_string()),
+                    MembershipError::Conflict("conflict detail".to_string()),
+                ),
+                (
+                    MembershipError::Timeout("timeout detail".to_string()),
+                    MembershipError::Timeout("timeout detail".to_string()),
+                ),
+                (
+                    MembershipError::Raft("raft detail".to_string()),
+                    MembershipError::Raft("raft detail".to_string()),
+                ),
+                (
+                    MembershipError::Transport("transport detail".to_string()),
+                    MembershipError::Transport("transport detail".to_string()),
+                ),
+            ];
+            for (sent, expected) in cases {
+                let wire = sent.to_wire();
+                assert_eq!(wire.kind, sent.kind());
+                assert_eq!(wire.message, sent.to_string());
+                assert_eq!(MembershipError::from_wire(wire, 7), expected);
+            }
+        }
+
+        /// Start a driver serving on `listener`, with `peers` as its initial
+        /// peer table; an empty table bootstraps a single-node cluster.
+        async fn start_serving(
+            node_id: u64,
+            dir: &std::path::Path,
+            listener: tokio::net::TcpListener,
+            peers: HashMap<u64, String>,
+        ) -> (
+            ArrowRaftDriverHandle,
+            tokio::task::JoinHandle<SaciResult<()>>,
+            tokio::task::JoinHandle<std::io::Result<()>>,
+        ) {
+            let config = ArrowRaftDriverConfig {
+                node_id,
+                listen_addr: listener.local_addr().unwrap(),
+                peers,
+                heartbeat_interval_ms: 30,
+                election_timeout_min_ms: 100,
+                election_timeout_max_ms: 200,
+                snapshot_log_interval: 1_000,
+                membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
+            };
+            let (handle, task) =
+                ArrowRaftDriver::start(config, dir.join("log.redb"), dir.join("app.redb"))
+                    .await
+                    .unwrap();
+            let server = handle.spawn_tcp_server_with_listener(listener).unwrap();
+            (handle, task, server)
+        }
+
+        /// A join that a follower received as already forwarded is answered
+        /// there, not passed on to the leader a second time.
+        #[tokio::test]
+        async fn forwarded_join_on_follower_is_not_forwarded_again() {
+            use crate::distributed::consensus::transport::request_cluster_join;
+
+            let dir1 = TempDir::new().unwrap();
+            let dir2 = TempDir::new().unwrap();
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap().to_string();
+            let a2 = l2.local_addr().unwrap().to_string();
+            let (h1, t1, s1) = start_serving(1, dir1.path(), l1, HashMap::new()).await;
+            let (h2, t2, s2) =
+                start_serving(2, dir2.path(), l2, HashMap::from([(1, a1.clone())])).await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while h1.metrics().current_leader != Some(1) {
+                assert!(tokio::time::Instant::now() < deadline, "node 1 never led");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            h1.join_member(2, a2.clone(), false).await.unwrap();
+            while h2.metrics().current_leader != Some(1) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "node 2 never saw leader 1"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let result = request_cluster_join(&a2, 9, "127.0.0.1:1".to_string(), true, true).await;
+            assert!(
+                matches!(result, Err(MembershipError::NotLeader { .. })),
+                "{result:?}"
+            );
+            let members = h1.membership();
+            assert!(
+                members
+                    .voters
+                    .iter()
+                    .chain(members.learners.iter())
+                    .all(|(id, _)| *id != 9),
+                "{members:?}"
+            );
+
+            s1.abort();
+            s2.abort();
+            h1.shutdown().await;
+            h2.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), t1).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), t2).await;
         }
     }
 }

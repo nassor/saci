@@ -13,7 +13,11 @@
 //! A batch whose state cannot be persisted is never acked. On a checkpoint or state-save
 //! failure the runner calls [`PartitionSource::release_claim`] so the next runner retries
 //! it, and a dataset larger than [`MAX_LOG_ENTRY_BYTES`] fails with
-//! [`SaciError::configuration`] rather than being acked with partial state.
+//! [`SaciError::configuration`] rather than being acked with partial state. Each release
+//! is followed by a backoff (100 ms, doubling to 5 s), and after
+//! [`RunnerConfig::max_claim_releases`] consecutive releases of one batch the runner
+//! calls [`PartitionSource::poison_batch`], so a batch no runner can process does not
+//! hold the loop.
 //!
 //! Each claimed batch opens a `workflow.batch` root span holding one
 //! `runtime.run`, so one claim is one trace in the dashboard. `runtime.run` is
@@ -21,6 +25,7 @@
 //! native pipeline, `processor.batch` for a processor component or a native
 //! plugin.
 
+use std::collections::HashMap;
 #[cfg(feature = "windows")]
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,13 +40,18 @@ use crate::SaciError;
 use crate::SaciResult;
 use crate::dataset::Dataset;
 use crate::distributed::checkpoint::CheckpointStore;
-use crate::distributed::partition::{MAX_LOG_ENTRY_BYTES, PartitionSource};
+use crate::distributed::partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
 use crate::distributed::strategy::CheckpointStrategy;
 use crate::metrics::{SourceMetrics, WorkflowMetrics};
 #[cfg(test)]
 use crate::pipeline::Pipeline;
 
 pub use crate::partition::KeyPartition;
+
+/// First pause after a released claim; it doubles on each consecutive release.
+const RELEASE_BACKOFF_START: Duration = Duration::from_millis(100);
+/// Longest pause between a released claim and the next claim attempt.
+const RELEASE_BACKOFF_CAP: Duration = Duration::from_secs(5);
 
 /// Configuration for an [`DistributedRunner`].
 #[derive(Clone)]
@@ -63,6 +73,10 @@ pub struct RunnerConfig {
     /// `runtime.run`'s `processor` field. Defaults to an empty string so
     /// existing library tests keep compiling.
     pub processor_id: String,
+    /// Consecutive releases of one batch's claims after which the runner
+    /// calls [`PartitionSource::poison_batch`] for it. An ack of the batch
+    /// resets its count. Default 8; a value of 0 behaves as 1.
+    pub max_claim_releases: u32,
     /// Optional key-based partition mask for multi-instance window accumulation.
     ///
     /// When `Some`, the runner injects a [`KeyPartition`] resource that `WindowedSystem`
@@ -70,13 +84,13 @@ pub struct RunnerConfig {
     /// every runner process every row.
     #[cfg(feature = "windows")]
     pub partition_mask: Option<KeyPartition>,
-    /// Optional dynamic partition provider evaluated per claimed batch, so a
+    /// Optional dynamic partition provider evaluated before each claim, so a
     /// membership change moves accumulator shard ownership at once.
     ///
     /// `Some(kp)` selects the rebalanced accumulator shard of
     /// `kp.instance_ordinal`; no [`KeyPartition`] resource is inserted, because
     /// a claim already hands its rows to one runner exclusively. `None` means
-    /// this node is not a voter: the runner releases the claim and returns.
+    /// this node is not a voter: the runner claims nothing and returns.
     #[cfg(feature = "windows")]
     pub dynamic_partition: Option<Arc<dyn Fn() -> Option<KeyPartition> + Send + Sync>>,
 }
@@ -93,7 +107,8 @@ impl std::fmt::Debug for RunnerConfig {
                 &self.lease_renewal_check_interval_millis,
             )
             .field("workflow_id", &self.workflow_id)
-            .field("processor_id", &self.processor_id);
+            .field("processor_id", &self.processor_id)
+            .field("max_claim_releases", &self.max_claim_releases);
         #[cfg(feature = "windows")]
         s.field("partition_mask", &self.partition_mask)
             .field("dynamic_partition", &self.dynamic_partition.is_some());
@@ -111,6 +126,7 @@ impl Default for RunnerConfig {
             lease_renewal_check_interval_millis: 5_000,
             workflow_id: String::new(),
             processor_id: String::new(),
+            max_claim_releases: 8,
             #[cfg(feature = "windows")]
             partition_mask: None,
             #[cfg(feature = "windows")]
@@ -202,6 +218,9 @@ where
         // `windows` there is nothing to chain and no binding to declare.
         #[cfg(all(feature = "windows", feature = "distributed"))]
         let mut accumulator_claim_id: Option<Uuid> = None;
+        // Consecutive releases per batch id, and the pause after the next one.
+        let mut releases: HashMap<u64, u32> = HashMap::new();
+        let mut release_backoff = RELEASE_BACKOFF_START;
 
         loop {
             if let Some(max) = self.config.max_batches
@@ -236,24 +255,21 @@ where
                 }
             }
 
-            let claim = match self.store.claim_next_batch(self.config.instance_id).await? {
-                None => break,
-                Some(c) => c,
-            };
-
             // A dynamic provider reports this node's voter ordinal; `None`
-            // means it is not a voter and owns no partition, so the claim goes
-            // back and the runner returns for its caller to wait for a role.
+            // means it is not a voter and owns no partition, so the runner
+            // claims nothing and returns for its caller to wait for a role.
             #[cfg(all(feature = "windows", feature = "distributed"))]
             let shard_ordinal = match &self.config.dynamic_partition {
                 Some(current) => match current() {
                     Some(kp) => Some(kp.instance_ordinal),
-                    None => {
-                        Self::release_with_log(&self.store, &claim).await;
-                        return Ok(processed);
-                    }
+                    None => return Ok(processed),
                 },
                 None => self.config.partition_mask.map(|kp| kp.instance_ordinal),
+            };
+
+            let claim = match self.store.claim_next_batch(self.config.instance_id).await? {
+                None => break,
+                Some(c) => c,
             };
 
             // One root span per claimed batch, which is one trace in the
@@ -281,8 +297,8 @@ where
             // Auto-hydrate claimed row-range payloads from the backing store
             // when the caller's world factory provides an empty shell Dataset.
             // A payload that exists but cannot be produced is never acked: the
-            // claim goes back to the queue, and the store's release counter
-            // bounds the retries.
+            // claim goes back to the queue, and after `max_claim_releases`
+            // consecutive releases the runner poisons the batch.
             if partition_data.rows() == 0 {
                 let hydrated = match self.store.load_claimed_batch(&claim).await {
                     Ok(None) => Ok(()),
@@ -306,7 +322,17 @@ where
                         error = %_e,
                         "claimed batch hydration failed; releasing claim for retry"
                     );
-                    Self::release_with_log(&self.store, &claim).await;
+                    if !self
+                        .release_and_back_off(
+                            &claim,
+                            &mut releases,
+                            &mut release_backoff,
+                            &shutdown,
+                        )
+                        .await
+                    {
+                        return Ok(processed);
+                    }
                     continue;
                 }
             }
@@ -329,15 +355,28 @@ where
                 }
 
                 use crate::component::Component as _;
-                use crate::distributed::accumulator_store::load_accumulator_state;
+                use crate::distributed::accumulator_store::decode_accumulator_ipc;
+                use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
                 use crate::windows::WindowAccumulator;
 
                 // Load under the claim that last wrote an accumulator
-                // checkpoint, mirroring the processor-state chain; when that
-                // finds nothing (first claim, or a rebalance re-sharded it),
+                // checkpoint, mirroring the processor-state chain. When that
+                // checkpoint is gone (a rebalance re-sharded it) the chain
+                // restarts, so the save does not name it; with no prior state,
                 // fall back to this partition's rebalanced shard.
                 let prior = match accumulator_claim_id {
-                    Some(prior_id) => load_accumulator_state(&self.store, prior_id).await,
+                    Some(prior_id) => match self
+                        .store
+                        .load_checkpoint(prior_id, ACCUMULATOR_STAGE_SENTINEL)
+                        .await
+                    {
+                        Ok(Some(cp)) => decode_accumulator_ipc(&cp.payload),
+                        Ok(None) => {
+                            accumulator_claim_id = None;
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    },
                     None => Ok(None),
                 };
                 let loaded_acc = match prior {
@@ -383,7 +422,17 @@ where
                             error = %_e,
                             "accumulator load failed; releasing claim for retry"
                         );
-                        Self::release_with_log(&self.store, &claim).await;
+                        if !self
+                            .release_and_back_off(
+                                &claim,
+                                &mut releases,
+                                &mut release_backoff,
+                                &shutdown,
+                            )
+                            .await
+                        {
+                            return Ok(processed);
+                        }
                         continue;
                     }
                 }
@@ -410,7 +459,17 @@ where
                                 error = %_e,
                                 "processor state load failed; releasing claim for retry"
                             );
-                            Self::release_with_log(&self.store, &claim).await;
+                            if !self
+                                .release_and_back_off(
+                                    &claim,
+                                    &mut releases,
+                                    &mut release_backoff,
+                                    &shutdown,
+                                )
+                                .await
+                            {
+                                return Ok(processed);
+                            }
                             continue;
                         }
                     }
@@ -511,7 +570,17 @@ where
                 RunOutcome::Ran(r) => r,
                 RunOutcome::RenewalFailed => {
                     self.workflow_metrics.pass_error();
-                    Self::release_with_log(&self.store, &claim).await;
+                    if !self
+                        .release_and_back_off(
+                            &claim,
+                            &mut releases,
+                            &mut release_backoff,
+                            &shutdown,
+                        )
+                        .await
+                    {
+                        return Ok(processed);
+                    }
                     continue;
                 }
             };
@@ -520,7 +589,9 @@ where
                 Ok(out) => (out.state, None),
                 Err(e) => (None, Some(e)),
             };
-            let mut claim_released = false;
+            // A failed persist releases the claim once, below, instead of
+            // acking it.
+            let mut persist_failed = false;
 
             if run_error.is_none()
                 && self.config.checkpoint_strategy.should_checkpoint(0)
@@ -536,13 +607,12 @@ where
                     error = %e,
                     "checkpoint save failed; releasing claim for retry"
                 );
-                Self::release_with_log(&self.store, &claim).await;
-                claim_released = true;
+                persist_failed = true;
                 run_error = Some(e);
             }
 
             #[cfg(all(feature = "windows", feature = "distributed"))]
-            if run_error.is_none() && !claim_released {
+            if run_error.is_none() && !persist_failed {
                 use crate::distributed::accumulator_store::save_accumulator_state;
                 // One store write replaces the chain's previous checkpoint and
                 // the shard this claim loaded, so neither outlives the save.
@@ -567,15 +637,14 @@ where
                             error = %e,
                             "accumulator save failed; releasing claim for retry"
                         );
-                        Self::release_with_log(&self.store, &claim).await;
-                        claim_released = true;
+                        persist_failed = true;
                         run_error = Some(e);
                     }
                 }
             }
 
             if run_error.is_none()
-                && !claim_released
+                && !persist_failed
                 && let Some(blob) = next_state.as_deref()
             {
                 match crate::distributed::processor_state_store::save_processor_state(
@@ -598,14 +667,13 @@ where
                             error = %e,
                             "processor state save failed; releasing claim for retry"
                         );
-                        Self::release_with_log(&self.store, &claim).await;
-                        claim_released = true;
+                        persist_failed = true;
                         run_error = Some(e);
                     }
                 }
             }
 
-            match (run_error, claim_released) {
+            match (run_error, persist_failed) {
                 (Some(e), true) => {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
@@ -613,10 +681,21 @@ where
                         workflow = %self.config.workflow_id,
                         claim_id = %claim.claim_id,
                         error = %e,
-                        "skipping ack: claim was released on a post-run persist failure"
+                        "skipping ack: releasing the claim after a post-run persist failure"
                     );
                     self.workflow_metrics.pass_error();
                     let _ = e;
+                    if !self
+                        .release_and_back_off(
+                            &claim,
+                            &mut releases,
+                            &mut release_backoff,
+                            &shutdown,
+                        )
+                        .await
+                    {
+                        return Ok(processed);
+                    }
                     continue;
                 }
                 (Some(e), false) => {
@@ -628,6 +707,8 @@ where
                     self.store
                         .ack_claim(claim.claim_id, claim.instance_id)
                         .await?;
+                    releases.remove(&claim.batch_id);
+                    release_backoff = RELEASE_BACKOFF_START;
                     processed += 1;
                     self.workflow_metrics.pass();
                 }
@@ -637,7 +718,62 @@ where
         Ok(processed)
     }
 
-    async fn release_with_log(store: &S, claim: &crate::distributed::partition::BatchClaim) {
+    /// Release `claim`, count the release against its batch, poison the batch
+    /// once the count reaches `max_claim_releases`, then pause before the next
+    /// claim. Returns `false` when `shutdown` fired during the pause.
+    async fn release_and_back_off(
+        &self,
+        claim: &BatchClaim,
+        releases: &mut HashMap<u64, u32>,
+        release_backoff: &mut Duration,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        Self::release_with_log(&self.store, claim).await;
+        let count = releases.entry(claim.batch_id).or_insert(0);
+        *count += 1;
+        let released = *count;
+        if released >= self.config.max_claim_releases.max(1) {
+            match self.store.poison_batch(claim.batch_id).await {
+                Ok(()) => {
+                    releases.remove(&claim.batch_id);
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        workflow = %self.config.workflow_id,
+                        batch_id = claim.batch_id,
+                        releases = released,
+                        "batch poisoned after consecutive releases"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    eprintln!(
+                        "batch {} poisoned after {released} consecutive releases",
+                        claim.batch_id
+                    );
+                }
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        workflow = %self.config.workflow_id,
+                        batch_id = claim.batch_id,
+                        releases = released,
+                        error = %e,
+                        "poison_batch failed; the batch stays claimable"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    eprintln!("poison_batch failed for batch {}: {e}", claim.batch_id);
+                }
+            }
+        }
+        let pause = *release_backoff;
+        *release_backoff = (pause * 2).min(RELEASE_BACKOFF_CAP);
+        tokio::select! {
+            () = tokio::time::sleep(pause) => true,
+            () = shutdown.cancelled() => false,
+        }
+    }
+
+    async fn release_with_log(store: &S, claim: &BatchClaim) {
         if let Err(e) = store.release_claim(claim.claim_id, claim.instance_id).await {
             #[cfg(feature = "tracing")]
             tracing::error!(
@@ -1375,14 +1511,15 @@ mod tests {
         assert!(saw_key_partition(config).await);
     }
 
-    /// A node that is not a voter owns no partition: the claim goes back
-    /// unprocessed and the runner returns.
+    /// A node that is not a voter owns no partition: the runner returns
+    /// without claiming, so no claim sits released or leased on its behalf.
     #[cfg(feature = "windows")]
     #[tokio::test]
-    async fn dynamic_partition_none_releases_claim() {
+    async fn dynamic_partition_none_claims_nothing() {
         let source = HydrationSource::new(false);
         let release_count = Arc::clone(&source.release_count);
         let ack_count = Arc::clone(&source.ack_count);
+        let claims_issued = Arc::clone(&source.claims_issued);
         let config = RunnerConfig {
             checkpoint_strategy: CheckpointStrategy::None,
             dynamic_partition: Some(Arc::new(|| None)),
@@ -1391,7 +1528,8 @@ mod tests {
         let runner = DistributedRunner::new(source, Box::new(Pipeline::new("test")), config);
 
         assert_eq!(runner.run(empty_data).await.unwrap(), 0);
-        assert_eq!(release_count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(claims_issued.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(release_count.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(ack_count.load(AtomicOrdering::SeqCst), 0);
     }
 

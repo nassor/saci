@@ -47,6 +47,17 @@
   fenced, atomic command on `RedbSharedStore`.
 - `service`: `ClusterController::instance_id`, reported as `instance=` by `cluster members`, and
   `ClusterStats::iteration_errors`.
+- `metrics`: `saci_exchange_outbox_entries`, a cluster node's count of exchange chunks queued for
+  a peer and not yet acknowledged.
+- `service`: the `saci::cluster` log target, enabled at `warn` whatever `log_level` says and never
+  sampled. It carries refused exchange sends, dropped batches, auto-rebalance refusals, poisoned
+  batches, rows left undelivered at shutdown, and a node's own removal.
+- `distributed`: `RunnerConfig::max_claim_releases` (default 8) and `PartitionSource::poison_batch`.
+  A batch released that many times in a row is poisoned, and releases back off from 100 ms to 5 s.
+- `distributed-raft`: `ArrowRaftDriverConfig::membership_change_timeout` (default 25 s). A
+  membership change still running when it expires finishes in the background.
+- `distributed-raft`: `ConsensusCommand::MemberRemoved`, which records a removed node id.
+- `service`: `PartitionBySpec` is exported from `saci::service` and `saci::service::config`.
 
 ### Changed
 
@@ -54,6 +65,25 @@
   workflow, and `flow_control`, which paces cluster DAG sources.
 - `distributed-raft` implies `windows`.
 - In cluster mode every HTTP request has a 35-second timeout.
+- `service` cluster: node ids are never reused. A `join` under a removed id answers 409, and a
+  removed node's `data_dir` refuses to start with a message saying so.
+- `service` cluster: a removed node always learns of its removal. The leader notifies it for two
+  minutes, and a node that restarts later asks the other voters and stops within about 10
+  seconds. It hands its queued exchange rows to the survivors before it exits.
+- `service` cluster HTTP: `join` with `"voter": false` for a voter answers 409; `rebalance`
+  answers 409 when refused, 503 with no leader and 500 otherwise; a request forwarded while
+  leadership moves answers 503; a change that answers 504 still completes in the background.
+- `saci-service cluster join|leave|rebalance` reports an HTTP 408 like its own timeout: `no answer
+  before the request timed out; the change may have been applied, check 'cluster members'`.
+- `service` cluster: auto-rebalance proposes only when the voter count differs from the width of
+  the last rebalance (so once at startup on a cluster that has never rebalanced), and a refused
+  rebalance is not retried until the voter count changes.
+- `distributed::exchange`: a row over `MAX_EXCHANGE_IPC_BYTES` (about 12 MiB of Arrow IPC) is
+  refused at the sender, and its batch is dropped with an `exchange partition error` line, instead
+  of blocking the peer's queue.
+- `operators::ExchangeSystem`: a peer batch is aligned to the local schema by column name, and one
+  with different columns or types fails the stage instead of panicking.
+- `service`: an `exchange` operator whose `keys` names no column is refused.
 
 ### Fixed
 
@@ -64,12 +94,20 @@
 ### Breaking
 
 - New public fields: `ServiceState::cluster_control` (with `service-cluster`), `ClusterConfig::{listen_addr, auto_rebalance}`,
-  `LinkSpec::partition_by`, `BuiltEdge::partition_by`, `RunnerConfig::dynamic_partition`. Struct
-  literals naming these types need the new fields.
+  `LinkSpec::partition_by`, `BuiltEdge::partition_by`, `RunnerConfig::{dynamic_partition, max_claim_releases}`,
+  `ArrowRaftDriverConfig::membership_change_timeout`. Struct literals naming these types need the
+  new fields.
 - `POST /api/cluster/{join,leave,rebalance}` answer only with `http { control #true }`.
 - `saci-service cluster rebalance --removed-instance` takes a UUID and refuses anything else.
-- The Raft log gains `RebalancePartitions` and `SaveAccumulator` entries that older nodes cannot
-  decode: upgrade every node before changing membership, or set `auto_rebalance #false`.
+- `distributed-raft`: a rolling upgrade from an earlier release is not supported; stop every node,
+  upgrade, then start. An older node cannot decode the `SaveAccumulator`, `RebalancePartitions` and
+  `MemberRemoved` log entries or a version 3 snapshot.
+- `distributed-raft`: snapshots are version 3 and refuse version 2. `dump_state` returns a fifth
+  element and `restore_state` takes it as a trailing parameter: the replicated metadata entries.
+- `service` cluster config: `validate` refuses a peer `addr` with leading or trailing whitespace,
+  two peers sharing one `addr`, a `listen_addr` equal to another peer's `addr`, a `listen_addr`
+  that differs from this node's own `ip:port` peer `addr`, and a hostname as this node's own peer
+  `addr` without `listen_addr`.
 
 ## 0.3.1 - 2026-11-21
 

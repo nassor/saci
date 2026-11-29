@@ -30,6 +30,8 @@ use super::{
     SNAPSHOT_MAX_CONCURRENT_TRANSFERS, SNAPSHOT_MAX_TRANSFER_BYTES, SNAPSHOT_TRANSFER_IDLE_TIMEOUT,
 };
 #[cfg(feature = "distributed-raft")]
+use crate::distributed::consensus::driver::raft_impl::MembershipCtx;
+#[cfg(feature = "distributed-raft")]
 use crate::distributed::exchange::ExchangeRouter;
 
 /// In-flight snapshot transfer state on the server side.
@@ -53,6 +55,7 @@ pub struct RaftTcpServer {
     exchange_router: Option<Arc<ExchangeRouter>>,
     shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
     evicted: Option<Arc<AtomicBool>>,
+    membership: Option<MembershipCtx>,
 }
 
 #[cfg(feature = "distributed-raft")]
@@ -71,6 +74,7 @@ impl RaftTcpServer {
             exchange_router: None,
             shared_peers: None,
             evicted: None,
+            membership: None,
         }
     }
 
@@ -98,6 +102,15 @@ impl RaftTcpServer {
     #[must_use]
     pub fn with_evicted(mut self, evicted: Arc<AtomicBool>) -> Self {
         self.evicted = Some(evicted);
+        self
+    }
+
+    /// Attach what `ClusterJoin` and `ClusterLeave` need to apply a
+    /// membership change on this node. Without it both answer a transport
+    /// error.
+    #[must_use]
+    pub(crate) fn with_membership(mut self, membership: MembershipCtx) -> Self {
+        self.membership = Some(membership);
         self
     }
 
@@ -175,9 +188,10 @@ impl RaftTcpServer {
                     let exchange_router = self.exchange_router.clone();
                     let shared_peers = self.shared_peers.clone();
                     let evicted = self.evicted.clone();
+                    let membership = self.membership.clone();
                     connections.spawn(async move {
                         let _permit = permit;
-                        handle_connection(raft, exchange_router, shared_peers, evicted, stream).await;
+                        handle_connection(raft, exchange_router, shared_peers, evicted, membership, stream).await;
                         #[cfg(feature = "tracing")]
                         tracing::debug!(peer = %_peer_addr, "RaftTcpServer: connection closed");
                     });
@@ -203,6 +217,7 @@ async fn handle_connection(
     exchange_router: Option<Arc<ExchangeRouter>>,
     shared_peers: Option<Arc<std::sync::RwLock<HashMap<u64, String>>>>,
     evicted: Option<Arc<AtomicBool>>,
+    membership: Option<MembershipCtx>,
     mut stream: TcpStream,
 ) {
     // Per-connection reassembly state for snapshot transfers.
@@ -241,6 +256,7 @@ async fn handle_connection(
             exchange_router.as_ref(),
             shared_peers.as_ref(),
             evicted.as_deref(),
+            membership.as_ref(),
             envelope,
             &mut snapshot_transfers,
         )
@@ -268,6 +284,7 @@ async fn handle_envelope(
     exchange_router: Option<&Arc<ExchangeRouter>>,
     shared_peers: Option<&Arc<std::sync::RwLock<HashMap<u64, String>>>>,
     evicted: Option<&AtomicBool>,
+    membership: Option<&MembershipCtx>,
     envelope: RpcEnvelope,
     snapshot_transfers: &mut HashMap<u64, InFlightSnapshot>,
 ) -> RpcResponse {
@@ -404,45 +421,46 @@ async fn handle_envelope(
             forwarded,
         } => {
             use crate::distributed::consensus::driver::MembershipError;
-            let result = match crate::distributed::consensus::driver::raft_impl::apply_local_join(
-                raft,
-                shared_peers,
-                exchange_router,
-                node_id,
-                addr.clone(),
-                voter,
-            )
-            .await
-            {
+            use crate::distributed::consensus::driver::raft_impl::{
+                after_forward, apply_local_join,
+            };
+            let Some(ctx) = membership else {
+                return membership_unconfigured();
+            };
+            let result = match apply_local_join(ctx, node_id, addr.clone(), voter).await {
                 // One hop to the leader at most: a forwarded request that
                 // lands on a non-leader reports it rather than bouncing.
                 Err(MembershipError::NotLeader {
                     leader_addr: Some(leader),
-                }) if !forwarded => {
-                    super::request_cluster_join(&leader, node_id, addr, voter, true).await
-                }
+                }) if !forwarded => after_forward(
+                    super::request_cluster_join(&leader, node_id, addr, voter, true).await,
+                ),
                 other => other,
             };
             membership_response(result)
         }
         RpcEnvelope::ClusterLeave { node_id, forwarded } => {
             use crate::distributed::consensus::driver::MembershipError;
-            let result = match crate::distributed::consensus::driver::raft_impl::apply_local_leave(
-                raft,
-                shared_peers,
-                exchange_router,
-                node_id,
-            )
-            .await
-            {
+            use crate::distributed::consensus::driver::raft_impl::{
+                after_forward, apply_local_leave,
+            };
+            let Some(ctx) = membership else {
+                return membership_unconfigured();
+            };
+            let result = match apply_local_leave(ctx, node_id).await {
                 Err(MembershipError::NotLeader {
                     leader_addr: Some(leader),
-                }) if !forwarded => super::request_cluster_leave(&leader, node_id, true).await,
+                }) if !forwarded => {
+                    after_forward(super::request_cluster_leave(&leader, node_id, true).await)
+                }
                 other => other,
             };
             membership_response(result)
         }
-        RpcEnvelope::MembershipNotice { wire } => {
+        RpcEnvelope::MembershipNotice {
+            wire,
+            removed_node_id,
+        } => {
             use openraft::async_runtime::WatchReceiver;
             let me = raft.metrics().borrow_watched().id;
             let still_member = wire
@@ -450,11 +468,39 @@ async fn handle_envelope(
                 .iter()
                 .chain(wire.learners.iter())
                 .any(|(id, _)| *id == me);
-            if !still_member && let Some(flag) = evicted {
+            if removed_node_id == me
+                && !still_member
+                && let Some(flag) = evicted
+            {
+                // Re-partition under the survivors' ring before the flag
+                // starts the drain, so the outbox goes to the nodes that
+                // own the rows now.
+                crate::distributed::consensus::driver::raft_impl::sync_membership_caches(
+                    &wire,
+                    shared_peers,
+                    exchange_router,
+                );
                 flag.store(true, Ordering::SeqCst);
             }
             RpcResponse::Ack
         }
+        RpcEnvelope::MembershipQuery => RpcResponse::ClusterMembershipResult {
+            ok: Some(crate::distributed::consensus::driver::raft_impl::snapshot_membership(raft)),
+            err: None,
+        },
+    }
+}
+
+/// The answer to a membership change on a server started without
+/// [`RaftTcpServer::with_membership`].
+#[cfg(feature = "distributed-raft")]
+fn membership_unconfigured() -> RpcResponse {
+    RpcResponse::ClusterMembershipResult {
+        ok: None,
+        err: Some(super::MembershipErrorWire {
+            kind: "transport".to_string(),
+            message: "membership changes are not configured on this server".to_string(),
+        }),
     }
 }
 
@@ -526,13 +572,15 @@ mod tests {
         );
     }
 
-    /// A node started without an exchange router refuses a batch with an
-    /// error the sender keeps the batch for, rather than acking it.
-    #[tokio::test]
-    async fn exchange_batch_without_router_reports_error() {
+    /// A single-node driver with no peers, for dispatching envelopes to.
+    async fn single_node(
+        dir: &tempfile::TempDir,
+    ) -> (
+        crate::distributed::consensus::driver::ArrowRaftDriverHandle,
+        tokio::task::JoinHandle<crate::SaciResult<()>>,
+    ) {
         use crate::distributed::consensus::driver::{ArrowRaftDriver, ArrowRaftDriverConfig};
 
-        let dir = tempfile::TempDir::new().unwrap();
         let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -545,14 +593,23 @@ mod tests {
             election_timeout_min_ms: 100,
             election_timeout_max_ms: 200,
             snapshot_log_interval: 1_000,
+            ..ArrowRaftDriverConfig::default()
         };
-        let (handle, task) = ArrowRaftDriver::start(
+        ArrowRaftDriver::start(
             config,
             dir.path().join("log.redb"),
             dir.path().join("app.redb"),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A node started without an exchange router refuses a batch with an
+    /// error the sender keeps the batch for, rather than acking it.
+    #[tokio::test]
+    async fn exchange_batch_without_router_reports_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (handle, task) = single_node(&dir).await;
 
         let env = crate::distributed::exchange::ExchangeEnvelope {
             workflow_id: "wf".to_string(),
@@ -563,10 +620,11 @@ mod tests {
             ring_hash: 0,
             target_ordinal: 0,
             sequence: 1,
-            ipc_bytes: vec![1, 2, 3],
+            ipc_bytes: Arc::new(vec![1, 2, 3]),
         };
         let resp = handle_envelope(
             handle.raft(),
+            None,
             None,
             None,
             None,
@@ -580,6 +638,95 @@ mod tests {
                 err: Some(msg),
             } => assert!(msg.contains("exchange router not configured"), "{msg}"),
             other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        handle.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    /// A notice stops only the node it names, and only when the membership it
+    /// carries no longer lists that node.
+    #[tokio::test]
+    async fn membership_notice_evicts_only_its_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (handle, task) = single_node(&dir).await;
+        let flag = AtomicBool::new(false);
+        let wire = |ids: &[u64]| super::super::ClusterMembershipWire {
+            voters: ids
+                .iter()
+                .map(|id| (*id, format!("127.0.0.1:{id}")))
+                .collect(),
+            learners: Vec::new(),
+            leader_id: Some(2),
+            term: 3,
+        };
+        let notice = async |removed_node_id: u64, ids: &[u64]| {
+            let resp = handle_envelope(
+                handle.raft(),
+                None,
+                None,
+                Some(&flag),
+                None,
+                RpcEnvelope::MembershipNotice {
+                    wire: wire(ids),
+                    removed_node_id,
+                },
+                &mut HashMap::new(),
+            )
+            .await;
+            assert!(matches!(resp, RpcResponse::Ack), "{resp:?}");
+        };
+
+        notice(99, &[2, 3]).await;
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "a notice for another node evicts nothing"
+        );
+        notice(1, &[1, 2]).await;
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "a membership still listing this node evicts nothing"
+        );
+        notice(1, &[2, 3]).await;
+        assert!(flag.load(Ordering::SeqCst));
+
+        handle.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    #[tokio::test]
+    async fn membership_query_answers_the_local_view() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (handle, task) = single_node(&dir).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handle.metrics().current_leader != Some(1) {
+            assert!(Instant::now() < deadline, "single node never led");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let resp = handle_envelope(
+            handle.raft(),
+            None,
+            None,
+            None,
+            None,
+            RpcEnvelope::MembershipQuery,
+            &mut HashMap::new(),
+        )
+        .await;
+        match resp {
+            RpcResponse::ClusterMembershipResult {
+                ok: Some(wire),
+                err: None,
+            } => {
+                assert_eq!(wire, handle.membership());
+                assert_eq!(wire.leader_id, Some(1));
+                assert_eq!(
+                    wire.voters.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    vec![1]
+                );
+            }
+            other => panic!("expected the membership, got {other:?}"),
         }
 
         handle.shutdown().await;

@@ -457,6 +457,7 @@ impl RaftClusterHarness {
                 election_timeout_min_ms: 300,
                 election_timeout_max_ms: 500,
                 snapshot_log_interval: 1_000,
+                ..ArrowRaftDriverConfig::default()
             };
             let (handle, task) = ArrowRaftDriver::start(
                 config,

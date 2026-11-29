@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block title %}Tracing &amp; metrics — SACI{% endblock %}
-{% block description %}SACI emits a three-level span tree behind the tracing feature flag, and saci-service exposes a Prometheus /metrics endpoint carrying thirty-two series. The spans, the config keys, OTLP span export, and what is not there.{% endblock %}
+{% block description %}SACI emits a three-level span tree behind the tracing feature flag, and saci-service exposes a Prometheus /metrics endpoint carrying thirty-three series. The spans, the config keys, OTLP span export, and what is not there.{% endblock %}
 {% block og_title %}Tracing &amp; metrics — SACI{% endblock %}
 {% block og_description %}One feature flag decides whether anything is emitted at all. Exactly what comes out, and what does not.{% endblock %}
 
@@ -21,7 +21,7 @@
 
 <dl class="page-facts">
     <dt>In one line</dt>
-    <dd>A nested span tree, a <code>fmt</code> subscriber, optional OTLP span export, and a <strong>Prometheus endpoint carrying thirty-two series</strong></dd>
+    <dd>A nested span tree, a <code>fmt</code> subscriber, optional OTLP span export, and a <strong>Prometheus endpoint carrying thirty-three series</strong></dd>
     <dt>You need</dt>
     <dd>The <code>tracing</code> feature on <code>saci</code>; the <code>service</code> feature turns it on for you</dd>
     <dt>Read this if</dt>
@@ -49,7 +49,7 @@
             Every site sits behind the compile-time cfg(feature = "tracing") gate, and what
             passes it reaches one tracing subscriber, which forwards spans to an OTLP
             collector when one is configured. Separately, the watchdog and the runners
-            record thirty-two series that the GET /metrics route encodes in Prometheus text
+            record thirty-three series that the GET /metrics route encodes in Prometheus text
             format. One value crosses between the two exits: a layer on the subscriber
             times each pipeline.stage span and records it as a stage duration sample. The
             data plane carries no per-row instrumentation.
@@ -318,6 +318,8 @@ service = ["connector-api", "distributed", "parquet-checkpoint", "tracing", "ins
     <dd>One condition, per windowed processor node: every row of an arrival is beyond the node's <code>allowed_lateness_ms</code>, so no window opens or closes and its sinks receive nothing. One line opens the run and one ends it, and <code>saci_window_late_arrivals_total</code> counts every arrival in between. Enabled at <code>warn</code> whatever <code>log_level</code> says, and never sampled, because every other number reads healthy while it lasts.</dd>
     <dt><code>saci::heal</code> <small>warn</small></dt>
     <dd>The connector self-healing lines, every one carrying <code>workflow</code>, <code>node</code> and <code>role</code>: <code>connector heal scheduled</code> adds <code>attempt</code>, <code>delay_ms</code> and <code>consecutive</code>; <code>connector healed</code> adds <code>attempt</code>; <code>connector heal failed</code> adds <code>attempt</code> and <code>error</code>; <code>connector heal exhausted</code> adds <code>attempts</code>, the configured maximum it spent; and <code>connector recovered</code> carries the three common fields alone. <code>saci_connector_heals_total</code> and <code>saci_connector_heal_failures_total</code> count the outcomes. Enabled at <code>warn</code> whatever <code>log_level</code> says, and never sampled, so the pair a heal produces is never split by a level filter.</dd>
+    <dt><code>saci::cluster</code> <small>warn, error</small></dt>
+    <dd>The cluster lines an operator must see: an exchange send a peer refused (<code>peer</code>), a batch dropped because it could not be partitioned (<code>rows</code>), a refused or failing auto-rebalance, a registered batch poisoned after repeated releases (<code>batch_id</code>, <code>releases</code>), rows left undelivered at shutdown (<code>outbox_rows</code>, <code>inbox_rows</code>, <code>in_memory_rows</code>), and this node's own removal. Enabled at <code>warn</code> whatever <code>log_level</code> says, and never sampled.</dd>
     <dt><code>tower_http::trace</code> <small>info, debug</small></dt>
     <dd>Not SACI code, but it is in the output: <code>build_router</code> installs <code>TraceLayer::new_for_http()</code>, so each request to <code>/health</code>, <code>/ready</code>, <code>/metrics</code> or <code>/status</code> gets a span and request/response events.</dd>
 </dl>
@@ -498,7 +500,7 @@ telemetry.shutdown().await;</code></pre>
 </p>
 
 <p>
-    The keys that drive all of it, the thirty-two series on <code>/metrics</code> and what
+    The keys that drive all of it, the thirty-three series on <code>/metrics</code> and what
     the endpoint does not carry are on
     <a href="{{ get_url(path='@/service/operate/observability.md') }}">Logs, metrics and traces</a>.
 </p>

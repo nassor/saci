@@ -1003,8 +1003,8 @@ fn req_endpoint<'a>(val: Option<&'a str>, field: &str, ctx: &str) -> SaciResult<
 
 /// Resolve an `exchange` operator's `mode`, `keys` and `target_ordinal`
 /// options. `mode` defaults to `hash` when `keys` is set and `round_robin`
-/// otherwise; a wrong-typed option or one the mode does not use is an error
-/// naming the key.
+/// otherwise; a wrong-typed option, a `keys` naming no column, or an option
+/// the mode does not use is an error naming the key.
 fn exchange_partition_mode(
     cfg: &crate::config::ConfigMap,
     ctx: &str,
@@ -1025,6 +1025,11 @@ fn exchange_partition_mode(
             )));
         }
     };
+    if keys.is_empty() && cfg.get("keys").is_some() {
+        return Err(SaciError::configuration(format!(
+            "{ctx}: 'keys' is empty; name at least one column or drop 'keys' for round_robin"
+        )));
+    }
     let mode = match cfg.get("mode") {
         None if keys.is_empty() => "round_robin".to_string(),
         None => "hash".to_string(),
@@ -1595,6 +1600,11 @@ workflow "w" {{
             ("mode \"hash\"", "'keys'"),
             ("mode \"broadcast\"\nkeys \"id\"", "'keys'"),
             ("mode \"round_robin\"\ntarget_ordinal 1", "'target_ordinal'"),
+            ("keys \"\"", "'keys'"),
+            ("keys \",\"", "'keys'"),
+            ("key \"id\"", "key"),
+            ("partitions -1", "'partitions'"),
+            ("target_ordinal -1", "'target_ordinal'"),
         ] {
             let err = build_operator_pipeline(&spec("exchange", cfg), "w", None)
                 .err()

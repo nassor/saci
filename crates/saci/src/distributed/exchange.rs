@@ -15,10 +15,12 @@
 //! keeps the entry at the head of its target's queue and backs that target off
 //! from 50 ms, doubling to a 5 s cap. Each target's queue is sent strictly in
 //! order, and every envelope carries a sequence number that increases per
-//! sender, so a receiver that keeps the highest sequence it accepted per
-//! `(sender, sender_epoch, workflow)` drops a retried envelope whose first copy
-//! landed. Rows a receiver acknowledged sit in its memory and are lost if that
-//! node crashes.
+//! sender. A receiver keeps the highest sequence it accepted per
+//! `(sender, sender_epoch, workflow)`, so a retried envelope whose first copy
+//! landed is dropped; a membership change between a lost acknowledgement and
+//! its retry re-partitions the batch under a new sequence, so those rows can
+//! arrive twice. Rows a receiver acknowledged sit in its memory and are lost
+//! if that node crashes.
 //!
 //! ## Ring agreement
 //!
@@ -26,7 +28,9 @@
 //! member ids. A receiver refuses an envelope whose hash differs from its own,
 //! so a slice partitioned under an old ring is never accepted by a node that
 //! partitions under a new one. When the ring changes, `flush_outbox` first
-//! re-partitions every queued entry under the new ring.
+//! re-partitions every queued entry under the new ring. The sender's own
+//! membership is not checked, so a node removed from the ring re-partitions
+//! its outbox under the survivors' ring and still delivers it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
@@ -53,8 +57,8 @@ use crate::partition::{PartitionMode, partition_batch};
 /// TCP transport `MAX_FRAME_BYTES` ceiling.
 pub const DEFAULT_EXCHANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-/// Default byte capacity of one [`ExchangeInbox`], measured as the in-memory
-/// size of the queued batches.
+/// Default byte capacity of one [`ExchangeInbox`], measured as the IPC size of
+/// envelopes from peers and the in-memory size of batches pushed locally.
 ///
 /// A peer whose envelope would take an inbox past this gets an error and
 /// retries from its outbox, which is how backpressure reaches the sender.
@@ -62,8 +66,16 @@ pub const DEFAULT_INBOX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Most inboxes one router creates for envelopes arriving from peers.
 ///
-/// Bounds the memory a peer can pin by inventing stage or component names.
+/// Bounds the number of inboxes a peer can create; each holds up to
+/// [`DEFAULT_INBOX_BYTES`].
 pub const MAX_INBOXES: usize = 4096;
+
+/// Largest Arrow IPC payload one peer frame carries: the transport's 16 MiB
+/// frame limit times 3/4 for the base64 encoding, less room for the envelope.
+///
+/// A single row that encodes larger than this cannot be sent, and routing a
+/// batch that holds one fails before any of it is delivered or queued.
+pub const MAX_EXCHANGE_IPC_BYTES: usize = 12 * 1024 * 1024 - 64 * 1024;
 
 /// First retry delay for a target whose send failed.
 const BACKOFF_START: Duration = Duration::from_millis(50);
@@ -98,6 +110,8 @@ impl ExchangeKey {
 }
 
 mod ipc_bytes_serde {
+    use std::sync::Arc;
+
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -105,10 +119,11 @@ mod ipc_bytes_serde {
         s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
         let text = String::deserialize(d)?;
         base64::engine::general_purpose::STANDARD
             .decode(text)
+            .map(Arc::new)
             .map_err(serde::de::Error::custom)
     }
 }
@@ -134,9 +149,10 @@ pub struct ExchangeEnvelope {
     /// Per-sender, strictly increasing per workflow; the receiver drops any
     /// value it has already accepted.
     pub sequence: u64,
-    /// Arrow IPC stream bytes, base64-encoded in the JSON frame.
+    /// Arrow IPC stream bytes, base64-encoded in the JSON frame. Shared with
+    /// the outbox entry they were sent from, so a send copies no payload.
     #[serde(with = "ipc_bytes_serde")]
-    pub ipc_bytes: Vec<u8>,
+    pub ipc_bytes: Arc<Vec<u8>>,
 }
 
 /// Cumulative counters for an [`ExchangeRouter`].
@@ -219,25 +235,27 @@ impl ExchangeInbox {
     ///
     /// Returns [`SaciError::Generic`] when the inbox is full.
     pub fn try_push(&self, batch: RecordBatch) -> SaciResult<()> {
-        self.try_push_all(vec![batch])
+        let charge = batch.get_array_memory_size();
+        self.try_push_all(vec![batch], charge)
     }
 
-    /// Push every batch in `batches`, or none of them when together they
-    /// would take a non-empty inbox past its byte capacity.
-    fn try_push_all(&self, batches: Vec<RecordBatch>) -> SaciResult<()> {
-        let incoming: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    /// Push every batch in `batches`, charging `charge` bytes against the
+    /// capacity once, or push none of them when the charge would take a
+    /// non-empty inbox past its capacity.
+    fn try_push_all(&self, batches: Vec<RecordBatch>, charge: usize) -> SaciResult<()> {
         let mut queue = self.lock();
-        if !queue.batches.is_empty() && queue.bytes + incoming > self.capacity_bytes {
+        if !queue.batches.is_empty() && queue.bytes + charge > self.capacity_bytes {
             return Err(SaciError::generic(format!(
                 "exchange inbox full ({} of {} bytes queued): backpressure applied",
                 queue.bytes, self.capacity_bytes
             )));
         }
-        for batch in batches {
-            if batch.num_rows() > 0 {
-                queue.bytes += batch.get_array_memory_size();
-                queue.batches.push_back(batch);
-            }
+        let before = queue.batches.len();
+        queue
+            .batches
+            .extend(batches.into_iter().filter(|b| b.num_rows() > 0));
+        if queue.batches.len() > before {
+            queue.bytes += charge;
         }
         Ok(())
     }
@@ -267,7 +285,7 @@ impl ExchangeInbox {
         self.lock().batches.iter().map(RecordBatch::num_rows).sum()
     }
 
-    /// In-memory bytes currently queued in this inbox.
+    /// Bytes charged for the batches currently queued in this inbox.
     #[must_use]
     pub fn queued_bytes(&self) -> usize {
         self.lock().bytes
@@ -354,6 +372,16 @@ impl InMemoryExchangeMesh {
             .insert(node_id, Arc::clone(&router));
         router
     }
+
+    /// Register an already built `router`, such as one with a smaller inbox,
+    /// to receive through this mesh.
+    #[cfg(all(test, feature = "service-cluster"))]
+    pub(crate) fn insert(&self, router: Arc<ExchangeRouter>) {
+        self.routers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(router.node_id, router);
+    }
 }
 
 #[async_trait]
@@ -400,9 +428,7 @@ impl FlakySender {
         })
     }
 
-    /// Make every send fail while `down`; the cluster DAG runner's tests use
-    /// it to hold a peer unreachable.
-    #[cfg(feature = "service-cluster")]
+    /// Make every send fail while `down`, holding a peer unreachable.
     pub(crate) fn set_down(&self, down: bool) {
         self.down.store(down, Ordering::SeqCst);
     }
@@ -440,6 +466,51 @@ impl ExchangePeerSender for FlakySender {
         self.inner
             .send_exchange(target_node_id, target_addr, env)
             .await
+    }
+}
+
+/// Test sender that delivers through `inner` and then reports a failure for
+/// the first send per target, as when the acknowledgement is lost.
+#[cfg(test)]
+pub(crate) struct LostAckSender {
+    inner: Arc<dyn ExchangePeerSender>,
+    lost: Mutex<HashSet<u64>>,
+}
+
+#[cfg(test)]
+impl LostAckSender {
+    pub(crate) fn new(inner: Arc<dyn ExchangePeerSender>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            lost: Mutex::new(HashSet::new()),
+        })
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl ExchangePeerSender for LostAckSender {
+    async fn send_exchange(
+        &self,
+        target_node_id: u64,
+        target_addr: &str,
+        env: ExchangeEnvelope,
+    ) -> SaciResult<u32> {
+        let rows = self
+            .inner
+            .send_exchange(target_node_id, target_addr, env)
+            .await?;
+        if self
+            .lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target_node_id)
+        {
+            return Err(SaciError::generic(format!(
+                "acknowledgement from node {target_node_id} lost"
+            )));
+        }
+        Ok(rows)
     }
 }
 
@@ -591,10 +662,11 @@ impl ExchangeRouter {
         self
     }
 
-    /// Override the maximum Arrow IPC byte payload per outbound frame (for testing).
+    /// Override the maximum Arrow IPC byte payload per outbound frame,
+    /// clamped to `1024..=`[`MAX_EXCHANGE_IPC_BYTES`].
     #[must_use]
     pub fn with_max_chunk_bytes(mut self, bytes: usize) -> Self {
-        self.max_chunk_bytes = bytes.max(1024);
+        self.max_chunk_bytes = bytes.clamp(1024, MAX_EXCHANGE_IPC_BYTES);
         self
     }
 
@@ -612,15 +684,12 @@ impl ExchangeRouter {
         self.outbox.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Replace the member ring (`node_id -> addr`) and forget the dedup state
-    /// of senders that left it.
+    /// Replace the member ring (`node_id -> addr`).
+    ///
+    /// Every sender's dedup state is kept, so a node that left the ring still
+    /// delivers the outbox it re-partitions under the survivors' ring.
     pub fn set_members(&self, members: BTreeMap<u64, String>) {
-        let ring = Ring::new(members);
-        self.last_seq
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(sender, _, _), _| ring.contains(*sender));
-        *self.ring.write().unwrap_or_else(|e| e.into_inner()) = ring;
+        *self.ring.write().unwrap_or_else(|e| e.into_inner()) = Ring::new(members);
         self.bump_activity();
     }
 
@@ -789,10 +858,11 @@ impl ExchangeRouter {
     /// # Errors
     ///
     /// Refuses, before decoding, an envelope for a workflow this node does not
-    /// run or has closed, from a sender outside the ring, partitioned under
-    /// another ring, naming an undeclared `link:` stage, or needing a new inbox
-    /// past [`MAX_INBOXES`]. Refuses, queueing nothing, an envelope whose IPC
-    /// does not decode or whose batches do not fit the inbox.
+    /// run or has closed, partitioned under another ring, naming an undeclared
+    /// `link:` stage, or needing a new inbox past [`MAX_INBOXES`]. Refuses,
+    /// queueing nothing, an envelope whose IPC does not decode or whose
+    /// batches do not fit the inbox. The sender need not be in this node's
+    /// ring: a removed node hands its outbox to the survivors this way.
     pub fn ingest_envelope(&self, env: ExchangeEnvelope) -> SaciResult<u32> {
         let link_declared = {
             let workflows = self.workflows.read().unwrap_or_else(|e| e.into_inner());
@@ -808,12 +878,6 @@ impl ExchangeRouter {
                 }
             }
         };
-        if !self.is_member(env.source_node_id) {
-            return Err(SaciError::generic(format!(
-                "exchange sender {} is not a member of this node's ring",
-                env.source_node_id
-            )));
-        }
         if env.ring_hash != self.ring_hash() {
             return Err(SaciError::generic("exchange ring mismatch"));
         }
@@ -847,9 +911,10 @@ impl ExchangeRouter {
         }
 
         let byte_len = env.ipc_bytes.len() as u64;
-        let reader = StreamReader::try_new(Cursor::new(&env.ipc_bytes), None).map_err(|e| {
-            SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
-        })?;
+        let reader =
+            StreamReader::try_new(Cursor::new(env.ipc_bytes.as_slice()), None).map_err(|e| {
+                SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
+            })?;
         let mut batches = Vec::new();
         let mut total_rows: u32 = 0;
         for item in reader {
@@ -876,7 +941,11 @@ impl ExchangeRouter {
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(0);
             }
-            inbox.try_push_all(batches)?;
+            inbox.try_push_all(batches, env.ipc_bytes.len())?;
+            // One entry per `(sender, workflow)`: a restarted sender's old
+            // epoch never sends again.
+            let (sender, epoch, workflow) = &sender_key;
+            last_seq.retain(|(src, e, wf), _| !(src == sender && wf == workflow && e != epoch));
             last_seq.insert(sender_key, env.sequence);
         }
 
@@ -939,6 +1008,9 @@ impl ExchangeRouter {
 
     /// Partition `batch` under `ring`, deliver local slices, and return the
     /// remote ones, encoded and chunked, keyed by target node.
+    ///
+    /// Every remote slice is encoded before any local slice is delivered, so
+    /// a slice that cannot be encoded leaves no part of `batch` delivered.
     fn route(
         &self,
         key: &ExchangeKey,
@@ -946,16 +1018,22 @@ impl ExchangeRouter {
         batch: &RecordBatch,
         ring: &Ring,
     ) -> SaciResult<Vec<(u64, OutboxEntry)>> {
+        type Chunks = Vec<(RecordBatch, Arc<Vec<u8>>)>;
+        enum Routed {
+            Local(RecordBatch),
+            Remote(u64, u32, Chunks),
+        }
+
         let width = ring.members.len().max(1) as u32;
         let seed = self.round_robin.fetch_add(1, Ordering::Relaxed);
         let parts = partition_batch(batch, mode, width, seed)?;
-        let mut queued = Vec::new();
-        let mut broadcast_chunks: Option<Vec<(RecordBatch, Arc<Vec<u8>>)>> = None;
+        let mut routed = Vec::with_capacity(parts.len());
+        let mut broadcast_chunks: Option<Chunks> = None;
         for (ordinal, part) in parts {
             let target = match ring.members.get(ordinal as usize) {
                 Some((id, _)) if *id != self.node_id => *id,
                 _ => {
-                    self.push_local(key, part);
+                    routed.push(Routed::Local(part));
                     continue;
                 }
             };
@@ -967,29 +1045,49 @@ impl ExchangeRouter {
             } else {
                 self.encode_chunks(&part)?
             };
-            for (chunk, ipc_bytes) in chunks {
-                queued.push((
-                    target,
-                    OutboxEntry {
-                        key: key.clone(),
-                        mode: mode.clone(),
-                        batch: chunk,
-                        target_ordinal: ordinal,
-                        ring_hash: ring.hash,
-                        sequence: 0,
-                        ipc_bytes,
-                    },
-                ));
+            routed.push(Routed::Remote(target, ordinal, chunks));
+        }
+
+        let mut queued = Vec::new();
+        for slice in routed {
+            match slice {
+                Routed::Local(part) => self.push_local(key, part),
+                Routed::Remote(target, ordinal, chunks) => {
+                    queued.extend(chunks.into_iter().map(|(chunk, ipc_bytes)| {
+                        (
+                            target,
+                            OutboxEntry {
+                                key: key.clone(),
+                                mode: mode.clone(),
+                                batch: chunk,
+                                target_ordinal: ordinal,
+                                ring_hash: ring.hash,
+                                sequence: 0,
+                                ipc_bytes,
+                            },
+                        )
+                    }));
+                }
             }
         }
         Ok(queued)
     }
 
+    /// Encode `batch` into frame-sized chunks, refusing a chunk over
+    /// [`MAX_EXCHANGE_IPC_BYTES`], which only a single row can produce.
     fn encode_chunks(&self, batch: &RecordBatch) -> SaciResult<Vec<(RecordBatch, Arc<Vec<u8>>)>> {
-        Ok(split_batch_for_frame(batch, self.max_chunk_bytes)?
+        split_batch_for_frame(batch, self.max_chunk_bytes)?
             .into_iter()
-            .map(|(chunk, bytes)| (chunk, Arc::new(bytes)))
-            .collect())
+            .map(|(chunk, bytes)| {
+                if bytes.len() > MAX_EXCHANGE_IPC_BYTES {
+                    return Err(SaciError::generic(format!(
+                        "exchange row of {} IPC bytes exceeds the {MAX_EXCHANGE_IPC_BYTES} byte peer frame limit",
+                        bytes.len()
+                    )));
+                }
+                Ok((chunk, Arc::new(bytes)))
+            })
+            .collect()
     }
 
     fn push_local(&self, key: &ExchangeKey, batch: RecordBatch) {
@@ -1087,11 +1185,14 @@ impl ExchangeRouter {
                     // keep the rows with their old target rather than drop them.
                     #[cfg(feature = "tracing")]
                     tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
                         workflow = %workflow_id,
-                        target,
+                        peer = target,
                         error = %_e,
                         "exchange re-route failed; keeping the entry for its old target"
                     );
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = &_e;
                     requeued.push((
                         target,
                         OutboxEntry {
@@ -1143,16 +1244,19 @@ impl ExchangeRouter {
 
     async fn flush_target(&self, workflow_id: &str, target: u64, addr: &str, ring_hash: u64) {
         loop {
+            // The head stays queued until its send is acknowledged, so a
+            // dropped future loses nothing; the receiver drops a resent copy
+            // by its sequence.
             let entry = {
-                let mut outbox = self.lock_outbox();
-                let Some(queue) = outbox.get_mut(workflow_id).and_then(|t| t.get_mut(&target))
-                else {
+                let outbox = self.lock_outbox();
+                let Some(queue) = outbox.get(workflow_id).and_then(|t| t.get(&target)) else {
                     return;
                 };
-                match queue.entries.front() {
-                    Some(head) if head.ring_hash == ring_hash => queue.entries.pop_front(),
-                    _ => None,
-                }
+                queue
+                    .entries
+                    .front()
+                    .filter(|head| head.ring_hash == ring_hash)
+                    .cloned()
             };
             let Some(entry) = entry else {
                 return;
@@ -1166,7 +1270,7 @@ impl ExchangeRouter {
                 ring_hash: entry.ring_hash,
                 target_ordinal: entry.target_ordinal,
                 sequence: entry.sequence,
-                ipc_bytes: entry.ipc_bytes.as_ref().clone(),
+                ipc_bytes: Arc::clone(&entry.ipc_bytes),
             };
             match self.sender.send_exchange(target, addr, env).await {
                 Ok(_) => {
@@ -1181,6 +1285,13 @@ impl ExchangeRouter {
                     if let Some(queue) =
                         outbox.get_mut(workflow_id).and_then(|t| t.get_mut(&target))
                     {
+                        if queue
+                            .entries
+                            .front()
+                            .is_some_and(|head| head.sequence == entry.sequence)
+                        {
+                            queue.entries.pop_front();
+                        }
                         queue.failures = 0;
                         queue.backoff = Duration::ZERO;
                         queue.next_attempt = None;
@@ -1188,12 +1299,10 @@ impl ExchangeRouter {
                 }
                 Err(_e) => {
                     let mut outbox = self.lock_outbox();
-                    let queue = outbox
-                        .entry(workflow_id.to_string())
-                        .or_default()
-                        .entry(target)
-                        .or_default();
-                    queue.entries.push_front(entry);
+                    let Some(queue) = outbox.get_mut(workflow_id).and_then(|t| t.get_mut(&target))
+                    else {
+                        return;
+                    };
                     queue.failures = queue.failures.saturating_add(1);
                     queue.backoff = if queue.failures == 1 {
                         BACKOFF_START
@@ -1204,13 +1313,16 @@ impl ExchangeRouter {
                     #[cfg(feature = "tracing")]
                     if queue.failures == 1 || queue.backoff == BACKOFF_CAP {
                         tracing::warn!(
+                            target: crate::distributed::CLUSTER_LOG_TARGET,
                             workflow = %workflow_id,
-                            target,
+                            peer = target,
                             error = %_e,
                             queued = queue.entries.len(),
                             "exchange send failed; keeping the batch in the outbox"
                         );
                     }
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = &_e;
                     return;
                 }
             }
@@ -1278,10 +1390,13 @@ impl ExchangeRouter {
 /// `max_bytes`, completely independent of Raft's 1 MiB
 /// [`MAX_LOG_ENTRY_BYTES`](super::MAX_LOG_ENTRY_BYTES) cap.
 ///
-/// Oversized batches are pre-sliced using estimated array memory size so each
-/// slice is normally encoded once, falling back to binary halving only if an
-/// individual slice's IPC stream exceeds `max_bytes`. A single row larger than
-/// `max_bytes` is returned as one payload.
+/// Oversized batches are pre-sliced using the memory size of the rows the
+/// batch spans, not of the buffers it slices, so each slice is normally
+/// encoded once, falling back to binary halving only if an individual slice's
+/// IPC stream exceeds `max_bytes`. A slice still over `max_bytes` that holds
+/// dictionary columns is re-encoded with each dictionary compacted to the
+/// values its rows reference. A single row larger than `max_bytes` is returned
+/// as one payload; `route` refuses one over [`MAX_EXCHANGE_IPC_BYTES`].
 ///
 /// # Errors
 ///
@@ -1294,7 +1409,15 @@ pub fn split_batch_for_frame(
     if n_rows == 0 {
         return Ok(Vec::new());
     }
-    let est_bytes = batch.get_array_memory_size();
+    let est_bytes: usize = batch
+        .columns()
+        .iter()
+        .map(|c| {
+            c.to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| c.get_array_memory_size())
+        })
+        .sum();
     if est_bytes > max_bytes && n_rows > 1 {
         let est_chunks = est_bytes.div_ceil(max_bytes.max(1)).clamp(2, n_rows);
         let rows_per_chunk = n_rows.div_ceil(est_chunks);
@@ -1318,7 +1441,15 @@ fn split_slice_halving(
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
-    let ipc = encode_batch_ipc(batch)?;
+    let mut ipc = encode_batch_ipc(batch)?;
+    let mut compacted = None;
+    if ipc.len() > max_bytes
+        && let Some(smaller) = compact_dictionaries(batch)?
+    {
+        ipc = encode_batch_ipc(&smaller)?;
+        compacted = Some(smaller);
+    }
+    let batch = compacted.as_ref().unwrap_or(batch);
     if ipc.len() <= max_bytes || batch.num_rows() == 1 {
         return Ok(vec![(batch.clone(), ipc)]);
     }
@@ -1328,6 +1459,43 @@ fn split_slice_halving(
     let mut out = split_slice_halving(&left, max_bytes)?;
     out.extend(split_slice_halving(&right, max_bytes)?);
     Ok(out)
+}
+
+/// Rebuild every top-level dictionary column of `batch` holding values its
+/// rows do not reference, keeping only the referenced ones. The IPC writer
+/// sends a slice's whole dictionary, so a slice of a large dictionary column
+/// encodes far larger than its rows.
+///
+/// Returns `None` when no dictionary column shrinks. A column the garbage
+/// collector refuses is kept as it is.
+fn compact_dictionaries(batch: &RecordBatch) -> SaciResult<Option<RecordBatch>> {
+    use arrow_array::cast::AsArray;
+
+    let mut changed = false;
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for column in batch.columns() {
+        let compacted = column.as_any_dictionary_opt().and_then(|dict| {
+            arrow_select::dictionary::garbage_collect_any_dictionary(dict)
+                .ok()
+                .filter(|gc| {
+                    gc.as_any_dictionary_opt()
+                        .is_some_and(|d| d.values().len() < dict.values().len())
+                })
+        });
+        match compacted {
+            Some(gc) => {
+                changed = true;
+                columns.push(gc);
+            }
+            None => columns.push(Arc::clone(column)),
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    RecordBatch::try_new(batch.schema(), columns)
+        .map(Some)
+        .map_err(|e| SaciError::generic(format!("exchange dictionary compaction: {e}")))
 }
 
 /// Encode a single [`RecordBatch`] into Arrow IPC stream bytes.
@@ -1428,7 +1596,7 @@ mod tests {
             ring_hash: from.ring_hash(),
             target_ordinal: 0,
             sequence,
-            ipc_bytes,
+            ipc_bytes: Arc::new(ipc_bytes),
         }
     }
 
@@ -1484,7 +1652,7 @@ mod tests {
 
     /// A peer that refuses two sends still receives each row once, after the
     /// backoff lets the third flush through.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn outbox_retries_until_peer_accepts_and_delivers_once() {
         let mesh = InMemoryExchangeMesh::new();
         let ring = members(&[1, 2]);
@@ -1504,9 +1672,10 @@ mod tests {
         // Inside the 50 ms backoff the target is skipped, not retried.
         r1.flush_outbox("wf").await;
         assert_eq!(flaky.attempts(2), 1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(60)).await;
         assert!(r1.flush_outbox("wf").await > 0);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(flaky.attempts(2), 2);
+        tokio::time::advance(Duration::from_millis(120)).await;
         assert_eq!(r1.flush_outbox("wf").await, 0);
 
         assert_eq!(r1.outbox_bytes("wf"), 0);
@@ -1558,12 +1727,12 @@ mod tests {
     }
 
     #[test]
-    fn ingest_refuses_unknown_workflow_closed_workflow_non_member_and_ring_mismatch() {
+    fn ingest_refuses_unknown_workflow_closed_workflow_and_ring_mismatch() {
         let mesh = InMemoryExchangeMesh::new();
         let ring = members(&[1, 2]);
         let r1 = mesh.add_router(1, ring.clone());
         let r2 = mesh.add_router(2, ring);
-        let outsider = ExchangeRouter::new(9, members(&[1, 2, 9]));
+        let outsider = ExchangeRouter::new(9, members(&[9]));
         let ipc = encode_batch_ipc(&make_large_batch(2, 4)).unwrap();
         let refusal = |env: ExchangeEnvelope| r2.ingest_envelope(env).unwrap_err().to_string();
 
@@ -1579,10 +1748,11 @@ mod tests {
         );
         r2.register_workflow("wf");
 
-        assert!(
-            refusal(envelope(&outsider, "wf", "ex", 1, ipc.clone()))
-                .contains("exchange sender 9 is not a member of this node's ring")
-        );
+        // A sender outside the ring, as a removed node is, is accepted when
+        // it partitioned under this node's ring.
+        let mut stranger = envelope(&outsider, "wf", "ex", 1, ipc.clone());
+        stranger.ring_hash = r2.ring_hash();
+        assert_eq!(r2.ingest_envelope(stranger).unwrap(), 2);
         let mut skewed = envelope(&r1, "wf", "ex", 1, ipc.clone());
         skewed.ring_hash ^= 1;
         assert!(refusal(skewed).contains("exchange ring mismatch"));
@@ -1635,7 +1805,7 @@ mod tests {
     #[test]
     fn ingest_is_all_or_nothing_on_full_inbox() {
         let one = make_large_batch(8, 64);
-        let size = one.get_array_memory_size();
+        let size = encode_batch_ipc(&one).unwrap().len();
         let mesh = InMemoryExchangeMesh::new();
         let ring = members(&[1, 2]);
         let r1 = mesh.add_router(1, ring.clone());
@@ -1725,7 +1895,7 @@ mod tests {
             ring_hash: 4,
             target_ordinal: 0,
             sequence: 7,
-            ipc_bytes: raw.clone(),
+            ipc_bytes: Arc::new(raw.clone()),
         };
         let encoded = serde_json::to_vec(&env).unwrap();
         // Base64 expands 4096 bytes to ~5464 bytes, far less than ~16 KB integer arrays.
@@ -1735,6 +1905,348 @@ mod tests {
             encoded.len()
         );
         let decoded: ExchangeEnvelope = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.ipc_bytes, raw);
+        assert_eq!(*decoded.ipc_bytes, raw);
+    }
+
+    /// A node removed from the ring re-partitions its outbox under the
+    /// survivors' ring and hands every row to them, each exactly once.
+    #[tokio::test]
+    async fn departed_sender_drains_outbox_to_survivors() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2, 3]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 = mesh.add_router(2, ring.clone());
+        let r3 = mesh.add_router(3, ring);
+        for r in [&r1, &r2, &r3] {
+            r.register_workflow("wf");
+        }
+        r3.enqueue_partitioned(
+            "wf",
+            "ex",
+            "Order",
+            &make_large_batch(64, 8),
+            &hash_by_key(),
+        )
+        .unwrap();
+        assert!(r3.outbox_entries("wf") > 0);
+
+        let survivors = members(&[1, 2]);
+        for r in [&r1, &r2, &r3] {
+            r.set_members(survivors.clone());
+        }
+        r3.close_workflow("wf");
+        assert_eq!(r3.flush_outbox("wf").await, 0);
+
+        let mut all = r1.inbox("wf", "ex", "Order").drain();
+        all.extend(r2.inbox("wf", "ex", "Order").drain());
+        all.extend(r3.inbox("wf", "ex", "Order").drain());
+        assert_eq!(vals(&all), (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn oversized_row_is_refused_before_queueing() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let _r2 = mesh.add_router(2, ring);
+        let batch = make_large_batch(1, 13 << 20);
+
+        for mode in [
+            PartitionMode::Gather { target_ordinal: 1 },
+            PartitionMode::Broadcast,
+        ] {
+            let err = r1
+                .enqueue_partitioned("wf", "ex", "Order", &batch, &mode)
+                .unwrap_err();
+            assert!(err.to_string().contains("peer frame limit"), "{err}");
+            assert_eq!(r1.outbox_entries("wf"), 0);
+            assert_eq!(
+                r1.inbox("wf", "ex", "Order").pending_rows(),
+                0,
+                "no local slice of a refused batch"
+            );
+        }
+    }
+
+    #[test]
+    fn inbox_charges_remote_envelopes_by_wire_size() {
+        let fields: Vec<Field> = (0..16)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+            .collect();
+        let columns: Vec<ArrayRef> = (0..16)
+            .map(|_| Arc::new(Int64Array::from((0..1024).collect::<Vec<i64>>())) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let ipc = encode_batch_ipc(&batch).unwrap();
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 =
+            ExchangeRouter::with_sender(2, ring, Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>)
+                .with_inbox_bytes(4 * ipc.len());
+        r2.register_workflow("wf");
+
+        r2.ingest_envelope(envelope(&r1, "wf", "ex", 1, ipc.clone()))
+            .unwrap();
+        r2.ingest_envelope(envelope(&r1, "wf", "ex", 2, ipc))
+            .unwrap();
+        assert_eq!(r2.inbox("wf", "ex", "Order").pending_rows(), 2048);
+    }
+
+    #[test]
+    fn split_compacts_dictionary_per_chunk() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, Int32Array};
+
+        let values: Vec<String> = (0..16)
+            .map(|i| format!("{i:02}").repeat(8 * 1024))
+            .collect();
+        let keys = Int32Array::from((0..64).map(|i| i % 16).collect::<Vec<i32>>());
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(StringArray::from(values)))
+            .unwrap();
+        let schema = Schema::new(vec![Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(dict) as ArrayRef]).unwrap();
+
+        let payloads = split_batch_for_frame(&batch, 64 * 1024).unwrap();
+        assert!(payloads.iter().all(|(_, ipc)| ipc.len() <= 64 * 1024));
+        let total: usize = payloads.iter().map(|(_, ipc)| ipc.len()).sum();
+        assert!(
+            total < 4 << 20,
+            "{total} bytes across {} payloads",
+            payloads.len()
+        );
+        let mut rows = 0;
+        for (_, ipc) in &payloads {
+            for decoded in StreamReader::try_new(Cursor::new(ipc), None).unwrap() {
+                rows += decoded.unwrap().num_rows();
+            }
+        }
+        assert_eq!(rows, 64);
+    }
+
+    #[test]
+    fn split_estimates_from_slice_not_parent_buffers() {
+        let slice = make_large_batch(100_000, 100).slice(0, 1000);
+        assert_eq!(
+            split_batch_for_frame(&slice, DEFAULT_EXCHANGE_CHUNK_BYTES)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unowned_operator_inbox_wakes_every_processor() {
+        let ids = ["p1".to_string(), "p2".to_string()];
+        let batch = make_large_batch(2, 4);
+        let pending_for_p1 = |stage: &str| {
+            let router = ExchangeRouter::new(1, members(&[1]));
+            router
+                .inbox("wf", stage, "T")
+                .try_push(batch.clone())
+                .unwrap();
+            router.has_pending_for_processor("wf", "p1", &ids)
+        };
+        assert!(pending_for_p1("custom"));
+        assert!(pending_for_p1("p1"));
+        assert!(!pending_for_p1("link:src:out"));
+        assert!(!pending_for_p1("p2"));
+    }
+
+    /// The first send lands but its acknowledgement is lost; the retry is
+    /// acknowledged and dropped by sequence.
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_lost_ack_is_deduplicated() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r2 = mesh.add_router(2, ring.clone());
+        let lossy = LostAckSender::new(Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>);
+        let r1 = mesh.add_router_with_sender(1, ring, lossy as Arc<dyn ExchangePeerSender>);
+        r1.register_workflow("wf");
+        r2.register_workflow("wf");
+
+        r1.enqueue_partitioned(
+            "wf",
+            "ex",
+            "Order",
+            &make_large_batch(64, 8),
+            &hash_by_key(),
+        )
+        .unwrap();
+        assert!(r1.flush_outbox("wf").await > 0);
+        tokio::time::advance(BACKOFF_START).await;
+        assert_eq!(r1.flush_outbox("wf").await, 0);
+
+        assert!(r2.stats().duplicates_dropped >= 1);
+        assert_eq!(r1.outbox_entries("wf"), 0);
+        let mut all = r1.inbox("wf", "ex", "Order").drain();
+        all.extend(r2.inbox("wf", "ex", "Order").drain());
+        assert_eq!(vals(&all), (0..64).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_reroute_keeps_member_targets_drops_departed() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2, 3]);
+        let r2 = mesh.add_router(2, ring.clone());
+        let r3 = mesh.add_router(3, ring.clone());
+        let flaky = FlakySender::new(Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>, 0);
+        flaky.set_down(true);
+        let r1 =
+            mesh.add_router_with_sender(1, ring, Arc::clone(&flaky) as Arc<dyn ExchangePeerSender>);
+        for r in [&r1, &r2, &r3] {
+            r.register_workflow("wf");
+        }
+
+        let batch = make_large_batch(64, 8);
+        r1.enqueue_partitioned("wf", "ex", "Order", &batch, &PartitionMode::Broadcast)
+            .unwrap();
+        assert!(r1.flush_outbox("wf").await > 0);
+
+        let survivors = members(&[1, 2]);
+        r1.set_members(survivors.clone());
+        r2.set_members(survivors);
+        flaky.set_down(false);
+        tokio::time::advance(BACKOFF_START).await;
+        assert_eq!(r1.flush_outbox("wf").await, 0);
+
+        assert_eq!(
+            vals(&r2.inbox("wf", "ex", "Order").drain()),
+            (0..64).collect::<Vec<_>>()
+        );
+        assert_eq!(r3.inbox("wf", "ex", "Order").pending_rows(), 0);
+        assert_eq!(r1.outbox_entries("wf"), 0);
+    }
+
+    #[test]
+    fn ingest_refuses_new_inbox_past_max_inboxes() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 = mesh.add_router(2, ring);
+        r2.register_workflow("wf");
+        {
+            let mut inboxes = r2.inboxes.write().unwrap();
+            for i in 0..MAX_INBOXES {
+                inboxes.insert(
+                    ExchangeKey::new("wf", format!("s{i}"), "Order"),
+                    Arc::new(ExchangeInbox::new(1)),
+                );
+            }
+        }
+        let ipc = encode_batch_ipc(&make_large_batch(2, 4)).unwrap();
+
+        let err = r2
+            .ingest_envelope(envelope(&r1, "wf", "ex", 1, ipc.clone()))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exchange inbox limit 4096 reached"),
+            "{err}"
+        );
+        assert_eq!(
+            r2.ingest_envelope(envelope(&r1, "wf", "s0", 1, ipc))
+                .unwrap(),
+            2,
+            "an existing inbox still accepts"
+        );
+    }
+
+    #[test]
+    fn split_batch_for_frame_boundaries() {
+        assert!(
+            split_batch_for_frame(&make_large_batch(0, 4), 1024)
+                .unwrap()
+                .is_empty()
+        );
+
+        let wide = split_batch_for_frame(&make_large_batch(1, 4096), 1024).unwrap();
+        assert_eq!(wide.len(), 1);
+        assert!(wide[0].1.len() > 1024);
+
+        let batch = make_large_batch(10, 100);
+        let exact = encode_batch_ipc(&batch).unwrap().len();
+        assert_eq!(split_batch_for_frame(&batch, exact).unwrap().len(), 1);
+        assert!(split_batch_for_frame(&batch, exact - 1).unwrap().len() > 1);
+    }
+
+    #[test]
+    fn concurrent_duplicate_ingest_queues_once() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 = mesh.add_router(2, ring);
+        r2.register_workflow("wf");
+        let env = envelope(
+            &r1,
+            "wf",
+            "ex",
+            1,
+            encode_batch_ipc(&make_large_batch(5, 4)).unwrap(),
+        );
+        let barrier = std::sync::Barrier::new(2);
+
+        let queued: u32 = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let env = env.clone();
+                    let (r2, barrier) = (&r2, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        r2.ingest_envelope(env).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+
+        assert_eq!(queued, 5);
+        assert_eq!(r2.inbox("wf", "ex", "Order").pending_rows(), 5);
+        assert_eq!(r2.stats().duplicates_dropped, 1);
+    }
+
+    /// The retry delay doubles from 50 ms and stops growing at 5 s, reached
+    /// after the eighth consecutive failure.
+    #[tokio::test(start_paused = true)]
+    async fn backoff_caps_at_five_seconds() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r2 = mesh.add_router(2, ring.clone());
+        let flaky = FlakySender::new(Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>, 10);
+        let r1 =
+            mesh.add_router_with_sender(1, ring, Arc::clone(&flaky) as Arc<dyn ExchangePeerSender>);
+        r1.register_workflow("wf");
+        r2.register_workflow("wf");
+        r1.enqueue_partitioned(
+            "wf",
+            "ex",
+            "Order",
+            &make_large_batch(64, 8),
+            &hash_by_key(),
+        )
+        .unwrap();
+
+        let mut backoff = BACKOFF_START;
+        for failure in 1..=8 {
+            r1.flush_outbox("wf").await;
+            assert_eq!(flaky.attempts(2), failure);
+            if failure < 8 {
+                tokio::time::advance(backoff).await;
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+            }
+        }
+        assert_eq!(backoff, BACKOFF_CAP);
+
+        tokio::time::advance(BACKOFF_CAP - Duration::from_millis(1)).await;
+        r1.flush_outbox("wf").await;
+        assert_eq!(flaky.attempts(2), 8, "no send inside the capped backoff");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        r1.flush_outbox("wf").await;
+        assert_eq!(flaky.attempts(2), 9);
     }
 }

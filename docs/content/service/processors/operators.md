@@ -320,7 +320,7 @@ operator "validate_orders" kind="quality" component="Orders" {
 
 ## Distributed shuffle (`exchange` / `repartition` / `shuffle`)
 
-`kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. `mode` defaults to `hash` when `keys` is set and to `round_robin` otherwise. In cluster mode the operator partitions across the voters, and `partitions` is ignored. In standalone mode `hash` and `round_robin` partition locally into `partitions` buckets and coalesce the rows, while `broadcast` and `gather` pass rows through unchanged. `partition_by` on a `link` runs the same partitioning on that edge.
+`kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. `mode` defaults to `hash` when `keys` is set and to `round_robin` otherwise; a `keys` that names no column is an error. In cluster mode the operator partitions across the voters, and `partitions` is ignored. A batch from a peer may order its columns differently, but it must carry the same column names and types as this node's; any other batch fails the stage with an error saying its schema differs from this node's. In standalone mode `hash` and `round_robin` partition locally into `partitions` buckets and coalesce the rows, while `broadcast` and `gather` pass rows through unchanged. `partition_by` on a `link` runs the same partitioning on that edge.
 
 ```kdl,name=Hash repartitioning across cluster nodes before stateful aggregation
 operator "shuffle_orders" kind="exchange" component="Orders" {

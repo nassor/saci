@@ -48,6 +48,11 @@ pub use partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
 pub use runner::{DistributedRunner, KeyPartition, RunnerConfig};
 pub use strategy::CheckpointStrategy;
 
+/// Target of the cluster lines an operator must see at the default
+/// `log_level "error"`: exchange send failures, poisoned batches, refused
+/// rebalances, undelivered rows at shutdown and a node's own removal.
+pub const CLUSTER_LOG_TARGET: &str = "saci::cluster";
+
 // Parquet archival checkpoint store; requires both `distributed` and
 // `parquet-checkpoint`.
 #[cfg(feature = "parquet-checkpoint")]
