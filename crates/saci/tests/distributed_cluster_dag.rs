@@ -894,7 +894,17 @@ workflow "w" {{
         .await
         .unwrap();
 
-        // 3. Remove node 3 via CLI on follower.
+        // 3. Verify removing an unknown node ID returns 404 Not Found even when
+        // sent through the follower (testing leadership check & forwarding).
+        let rm_unknown = client
+            .post(format!("{base_url}/api/cluster/leave"))
+            .json(&ClusterLeaveRequest { node_id: 999 })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rm_unknown.status(), StatusCode::NOT_FOUND);
+
+        // 4. Remove node 3 via CLI on follower.
         run_cluster_cli(
             &global,
             &ClusterCmd::Leave {
@@ -906,7 +916,7 @@ workflow "w" {{
         .unwrap();
         assert_eq!(ctrl1.members().voters.len(), 2);
 
-        // 4. Remove the follower itself, then verify removing the last remaining voter returns 400.
+        // 5. Remove the follower itself, then verify removing the last remaining voter returns 400.
         let leader_http_addr = reserve_port();
         let leader_listener = tokio::net::TcpListener::bind(leader_http_addr)
             .await
@@ -1171,4 +1181,152 @@ workflow "xform_dlq" {{
     );
     r1.unwrap();
     r2.unwrap();
+}
+
+struct FailFirstBatchSystem {
+    failed_once: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl saci::System for FailFirstBatchSystem {
+    fn meta(&self) -> saci::SystemMeta {
+        saci::SystemMeta::new("fail_first").reads_all_named("Order")
+    }
+
+    async fn run(&self, _data: &mut Dataset) -> SaciResult<()> {
+        if !self
+            .failed_once
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(saci::SaciError::generic("transient processor failure"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cluster_dag_route_branch_and_processor_error_recovery() {
+    use saci::operators::{BranchRule, RouteMode, RouteSystem};
+
+    let dir = TempDir::new().unwrap();
+    let p1 = reserve_port();
+    let kdl = format!(
+        r#"
+mode "cluster"
+node id=1 data_dir="{}"
+cluster {{
+    bootstrap #true
+    election_timeout_ms 150
+    heartbeat_interval_ms 50
+    lease_ttl_ms 2000
+    peer id=1 addr="{p1}"
+}}
+workflow "w" {{
+    source "in" connector="noop" component="Order"
+    wasm "proc" path="noop.wasm"
+    sink "high_out" connector="noop" component="Order"
+    sink "std_out" connector="noop" component="Order"
+    link from="in" to="proc"
+    link from="proc" to="high_out" branch="high"
+    link from="proc" to="std_out" branch="standard"
+}}
+"#,
+        dir.path().display()
+    );
+    let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
+
+    let high_rows = Arc::new(Mutex::new(Vec::new()));
+    let std_rows = Arc::new(Mutex::new(Vec::new()));
+
+    let mut proc_pipeline = Pipeline::new("route_and_recover")
+        .system(FailFirstBatchSystem {
+            failed_once: std::sync::atomic::AtomicBool::new(false),
+        })
+        .system(
+            RouteSystem::new(
+                "Order",
+                vec![BranchRule::parse("high", "amount >= 100").unwrap()],
+            )
+            .unwrap()
+            .mode(RouteMode::Row)
+            .exclusive(true)
+            .default_branch("standard"),
+        );
+    proc_pipeline
+        .data_mut()
+        .register_schema("Order", order_schema())
+        .unwrap();
+
+    let dag = BuiltWorkflow::builder("w")
+        .source(
+            "in",
+            "Order",
+            VecSource::new(vec![
+                // Batch 1 hits FailFirstBatchSystem; must clear dataset without poison loop.
+                make_orders(&[("poison", 999)]),
+                // Batch 2 succeeds and splits across RouteSystem branch_batches.
+                make_orders(&[("vip", 250), ("regular", 25)]),
+            ]),
+        )
+        .processor("proc", proc_pipeline)
+        .sink(
+            "high_out",
+            "Order",
+            CollectingSink::new(Arc::clone(&high_rows)),
+        )
+        .sink(
+            "std_out",
+            "Order",
+            CollectingSink::new(Arc::clone(&std_rows)),
+        )
+        .link("in", "proc")
+        .link_branch("proc", "high_out", "high")
+        .link_branch("proc", "std_out", "standard")
+        .build()
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let driver = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let h: usize = high_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            let s: usize = std_rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            if h == 1 && s == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for routed batches (high={h}, std={s})"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        cancel.cancel();
+    };
+
+    let (res, ()) = tokio::join!(
+        run_cluster_workflows(vec![dag], &cfg, cancel.clone(), None),
+        driver
+    );
+    let stats = res.unwrap();
+    assert_eq!(stats.batches_failed, 1, "only batch 1 should fail");
+    assert_eq!(
+        high_rows.lock().unwrap()[0].num_rows(),
+        1,
+        "only non-poisoned VIP row should reach high_out"
+    );
+    assert_eq!(
+        std_rows.lock().unwrap()[0].num_rows(),
+        1,
+        "only non-poisoned regular row should reach std_out"
+    );
 }

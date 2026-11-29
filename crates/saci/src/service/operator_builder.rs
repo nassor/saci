@@ -460,6 +460,17 @@ fn build_operator_pipeline(
                     )));
                 }
             };
+            if let crate::partition::PartitionMode::Hash { keys } = &partition_mode
+                && let Some(in_schema) = schemas.and_then(|m| m.get(src))
+            {
+                for key in keys {
+                    if in_schema.field_with_name(key).is_err() {
+                        return Err(SaciError::configuration(format!(
+                            "{ctx}: partition key '{key}' not found in input component '{src}' schema"
+                        )));
+                    }
+                }
+            }
             let mut sys =
                 ExchangeSystem::new(src, dst, partition_mode)?.with_stage_id(spec.id.clone());
             if let Some(parts) = opt_usize(cfg, "partitions", &ctx)? {
@@ -1472,5 +1483,39 @@ workflow "w" {{
             .position(|e| e.branch.as_deref() == Some("quarantine"))
             .expect("quarantine edge");
         assert!(assert_node.edge_evolution(q_edge_idx).drop_extra_columns);
+    }
+
+    #[test]
+    fn exchange_operator_rejects_missing_hash_key_in_schema() {
+        use arrow_schema::{DataType, Field};
+
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "Order".to_string(),
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("amount", DataType::Int64, false),
+            ])),
+        );
+        let spec = OperatorSpec {
+            id: "shuffle_orders".to_string(),
+            name: None,
+            kind: "exchange".to_string(),
+            component: Some("Order".to_string()),
+            left: None,
+            into: None,
+            right: None,
+            config: crate::config::from_kdl_str("mode \"hash\"\nkeys \"nonexistent_col\"")
+                .expect("parse exchange config"),
+            window: None,
+        };
+        let err = build_operator_pipeline(&spec, "w", Some(&schemas))
+            .err()
+            .expect("missing partition key must fail build validation");
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.to_string().contains("nonexistent_col"),
+            "unexpected error: {err}"
+        );
     }
 }

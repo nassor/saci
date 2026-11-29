@@ -42,9 +42,9 @@ use crate::distributed::strategy::CheckpointStrategy;
 use crate::operators::DistributedExchangeResource;
 use crate::service::builder::{BuiltEdge, BuiltNodeKind, BuiltWorkflow, edge_selected};
 use crate::service::config::{ClusterConfig, ServiceConfig, ServiceMode};
-use crate::service::dlq::DeadLetterQueue;
+use crate::service::dlq::{DeadLetterQueue, ReplayCtx};
 use crate::service::runner::{
-    NodeRunKind, Nodes, PassLog, finish_all_sinks, finish_all_sources, write_staged,
+    NodeRunKind, Nodes, PassLog, finish_all_sources, flush_and_finish_all, write_staged,
 };
 use crate::service::standalone::WorkflowStats;
 
@@ -558,6 +558,7 @@ struct ClusterDagWorkflow {
     prior: Vec<Option<Vec<u8>>>,
     dlq: Option<DeadLetterQueue>,
     wf_stats: WorkflowStats,
+    workflow_metrics: crate::metrics::WorkflowMetrics,
     /// Precomputed inbound partitioned links `(from_idx, to_idx, edge_idx)` so
     /// asynchronous slices from remote peers can be drained every tick.
     partitioned_inbound: Vec<(usize, usize, usize)>,
@@ -566,7 +567,14 @@ struct ClusterDagWorkflow {
 impl ClusterDagWorkflow {
     fn from_built(built: BuiltWorkflow) -> Self {
         let workflow_id = built.workflow_id;
-        let nodes = Nodes::from_built(built.nodes);
+        let mut nodes = Nodes::from_built(built.nodes);
+        for (i, policy) in nodes.on_corrupt.iter().enumerate() {
+            if *policy != crate::service::config::CorruptRecordPolicy::Fail
+                && let Some(src) = nodes.sources[i].as_mut()
+            {
+                src.set_skip_corrupt(true);
+            }
+        }
         let n = nodes.ids.len();
         let mut partitioned_inbound = Vec::new();
         for (from, edges) in nodes.downstream.iter().enumerate() {
@@ -577,18 +585,32 @@ impl ClusterDagWorkflow {
             }
         }
         let dlq = built.dlq;
+        let workflow_metrics = crate::metrics::instruments().workflow(&workflow_id);
         Self {
             workflow_id,
             nodes,
             prior: vec![None; n],
             dlq,
             wf_stats: WorkflowStats::default(),
+            workflow_metrics,
             partitioned_inbound,
         }
     }
 
     async fn finish(&mut self) {
         let ids = &self.nodes.ids;
+        flush_and_finish_all(
+            &mut self.nodes.sinks,
+            &mut self.nodes.staged,
+            ids,
+            &self.nodes.sink_metrics,
+            &self.nodes.components,
+            &self.workflow_id,
+            &mut self.nodes.node_stats,
+            &mut self.wf_stats,
+            self.dlq.as_mut(),
+        )
+        .await;
         finish_all_sources(
             &mut self.nodes.sources,
             ids,
@@ -597,15 +619,9 @@ impl ClusterDagWorkflow {
             &mut self.wf_stats,
         )
         .await;
-        finish_all_sinks(
-            &mut self.nodes.sinks,
-            ids,
-            &self.workflow_id,
-            &mut self.nodes.node_stats,
-            &mut self.wf_stats,
-            false,
-        )
-        .await;
+        if let Some(dlq) = self.dlq.as_mut() {
+            dlq.finish().await;
+        }
     }
 
     async fn step_once(
@@ -623,6 +639,18 @@ impl ClusterDagWorkflow {
             workflow_id: &self.workflow_id,
             iteration: self.wf_stats.iterations + 1,
         };
+
+        if let Some(dlq) = self.dlq.as_mut() {
+            dlq.at_head(ReplayCtx {
+                sinks: &mut self.nodes.sinks,
+                ids: &self.nodes.ids,
+                recovered: &self.nodes.recovered,
+                node_stats: &mut self.nodes.node_stats,
+                stats: &mut self.wf_stats,
+                cancel,
+            })
+            .await;
+        }
 
         // 1. Drain any batches already waiting in partitioned link inboxes.
         for &(from, to, edge_idx) in &self.partitioned_inbound {
@@ -660,7 +688,17 @@ impl ClusterDagWorkflow {
                     let Some(source) = self.nodes.sources[i].as_mut() else {
                         continue;
                     };
-                    match source.next_batch().await {
+                    let read = source.next_batch().await;
+                    let corrupt = source.drain_corrupt();
+                    if !corrupt.is_empty()
+                        && self.nodes.on_corrupt[i]
+                            == crate::service::config::CorruptRecordPolicy::Dlq
+                        && let Some(q) = self.dlq.as_mut()
+                    {
+                        q.record_corrupt(&self.nodes.ids[i], comp, &corrupt, &mut self.wf_stats)
+                            .await;
+                    }
+                    match read {
                         Ok(Some(batch)) if batch.num_rows() > 0 => {
                             made_progress = true;
                             let rows = batch.num_rows() as u64;
@@ -739,11 +777,24 @@ impl ClusterDagWorkflow {
                     let ds = self.nodes.datasets[i]
                         .as_mut()
                         .expect("processor node keeps dataset");
-                    let out = runtime.run_batch(ds, self.prior[i].as_deref()).await?;
+                    let out = match runtime.run_batch(ds, self.prior[i].as_deref()).await {
+                        Ok(out) => out,
+                        Err(e) => {
+                            self.wf_stats.iteration_errors += 1;
+                            self.nodes.node_stats[i].errors += 1;
+                            self.workflow_metrics.pass_error();
+                            self.nodes.datasets[i].replace(runtime.template_dataset());
+                            return Err(e);
+                        }
+                    };
                     self.prior[i] = out.state;
 
-                    let rows_out = ds.rows() as u64;
+                    let branch_rows: u64 = out.branch_batches.as_ref().map_or(0, |b| {
+                        b.batches.values().map(|rb| rb.num_rows() as u64).sum()
+                    });
+                    let rows_out = (ds.rows() as u64).max(branch_rows);
                     if rows_in == 0 && rows_out == 0 {
+                        self.nodes.datasets[i].replace(runtime.template_dataset());
                         continue;
                     }
                     made_progress = true;
@@ -806,8 +857,23 @@ impl ClusterDagWorkflow {
             }
         }
 
+        if !cancel.is_cancelled()
+            && let Some(dlq) = self.dlq.as_mut()
+        {
+            dlq.at_tail(ReplayCtx {
+                sinks: &mut self.nodes.sinks,
+                ids: &self.nodes.ids,
+                recovered: &self.nodes.recovered,
+                node_stats: &mut self.nodes.node_stats,
+                stats: &mut self.wf_stats,
+                cancel,
+            })
+            .await;
+        }
+
         if made_progress {
             self.wf_stats.iterations += 1;
+            self.workflow_metrics.pass();
         }
         Ok(made_progress)
     }

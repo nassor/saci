@@ -155,7 +155,9 @@ async fn handle_leave(
             .into_response(),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("cannot remove the last remaining voter") {
+            let status = if msg.contains("not a member of the cluster") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("last remaining voter") {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::BAD_GATEWAY

@@ -54,11 +54,13 @@ cluster {
 // SACI_NODE_ID is 1, 2, or 3, set per instance via env var.
 node id="${SACI_NODE_ID}" name="saci-node-${SACI_NODE_ID}" data_dir="${SACI_DATA_DIR:-/tmp/saci-cluster}"
 
-// A cluster-mode workflow declares exactly one processor node and no source,
-// sink or link: the distributed runner ingests through `PartitionSource` and
-// drives this one runtime per node, checkpointing its output rather than
-// draining it into a locally-declared sink. Build the module with
-// `cargo build --release --target wasm32-wasip3`.
+// Cluster mode runs both single-node Raft `DistributedRunner` pipelines and full
+// multi-node `source -> operator/processor -> sink` workflow DAGs (including
+// `link ... partition_by="..."` peer-to-peer Arrow IPC shuffle edges,
+// `operator kind="exchange"`, and service-level `flow_control`, `heal`, `window`,
+// and `dlq` blocks). This minimal fixture declares one processor node so
+// `validate` can parse-check it without external broker fixtures. Build the
+// module with `cargo build --release --target wasm32-wasip3`.
 workflow "events" {
     wasm "process_events" path="pipelines/events.wasm"
 }
@@ -70,7 +72,5 @@ http bind="0.0.0.0:8080" enabled=#true
 // production Raft cluster's own span volume (append entries, elections,
 // snapshot transfer) is worth more visibility than a single-node batch demo,
 // but full sampling on every node would be excessive for a steady-state
-// cluster. error_sample_ratio stays at 1.0. Cluster mode declares no source,
-// so it takes no `flow_control` block: `ServiceConfig::validate` rejects one,
-// the same as a `store` block.
+// cluster. error_sample_ratio stays at 1.0.
 observability log_format="json" log_level="${LOG_LEVEL:-info}" sample_ratio=0.5 error_sample_ratio=1.0

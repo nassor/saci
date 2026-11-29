@@ -228,11 +228,17 @@ pub fn build_router(state: ServiceState) -> Router {
         router = router.merge(cluster::routes());
     }
 
+    let timeout = if matches!(state.mode, ServiceModeLabel::Cluster) {
+        Duration::from_secs(35)
+    } else {
+        Duration::from_secs(10)
+    };
+
     router
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(10),
+            timeout,
         ))
         .with_state(state)
 }
@@ -302,6 +308,15 @@ async fn handle_root(State(state): State<ServiceState>) -> Response {
 
     let mut body = String::from("saci-service\n\n");
     body.push_str(PROBE_INDEX);
+    #[cfg(feature = "service-cluster")]
+    if matches!(state.mode, ServiceModeLabel::Cluster) {
+        body.push_str(
+            "  GET  /api/cluster/members   active Raft voters, learners, leader, and partition assignment\n\
+             \x20 POST /api/cluster/join      add a node to the Raft cluster\n\
+             \x20 POST /api/cluster/leave     remove a node from the Raft cluster\n\
+             \x20 POST /api/cluster/rebalance trigger partition and window state rebalancing\n",
+        );
+    }
     if api_mounted {
         body.push_str(API_INDEX);
         body.push_str(

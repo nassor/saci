@@ -121,6 +121,7 @@ pub fn validate_workflow_graph(workflow_id: &str, nodes: &[BuiltNode]) -> SaciRe
                 edge.branch.as_deref(),
                 evolution,
             )?;
+            validate_edge_partition_keys(workflow_id, nodes, &declared, &templates, i, edge)?;
         }
     }
 
@@ -470,6 +471,88 @@ fn validate_edge(
                  workflow cannot produce; validate the config before building it",
                 from_node.id, to_node.id
             )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_edge_partition_keys(
+    workflow_id: &str,
+    nodes: &[BuiltNode],
+    declared: &[Option<Vec<String>>],
+    templates: &[Option<Dataset>],
+    from: usize,
+    edge: &super::builder::BuiltEdge,
+) -> SaciResult<()> {
+    let Some(crate::partition::PartitionMode::Hash { keys }) = &edge.partition_by else {
+        return Ok(());
+    };
+    let from_node = &nodes[from];
+    let to = edge.node;
+    let to_node = &nodes[to];
+
+    let mut candidate_schemas: Vec<(String, arrow_schema::Fields)> = Vec::new();
+    match (&from_node.kind, &to_node.kind) {
+        (BuiltNodeKind::Source(source), _) => {
+            let component = from_node
+                .component
+                .expect("a source node always declares its component")
+                .to_string();
+            candidate_schemas.push((component, source.schema().fields().clone()));
+        }
+        (BuiltNodeKind::Processor { .. }, BuiltNodeKind::Sink(sink)) => {
+            let component = to_node
+                .component
+                .expect("a sink node always declares its component");
+            let up_fields = templates[from]
+                .as_ref()
+                .and_then(|t| output_fields_of(t, component));
+            let fields = up_fields.unwrap_or_else(|| sink.schema().fields().clone());
+            candidate_schemas.push((component.to_string(), fields));
+        }
+        (BuiltNodeKind::Processor { .. }, BuiltNodeKind::Processor { .. }) => {
+            let up = declared[from].as_deref().unwrap_or(&[]);
+            let down = declared[to].as_deref().unwrap_or(&[]);
+            let up_template = templates[from].as_ref();
+            let down_template = templates[to].as_ref();
+            let components: Vec<&String> = if !up.is_empty() && !down.is_empty() {
+                down.iter().filter(|c| up.contains(c)).collect()
+            } else if !up.is_empty() {
+                up.iter().collect()
+            } else {
+                down.iter().collect()
+            };
+            for component in components {
+                let fields = up_template
+                    .and_then(|t| output_fields_of(t, component))
+                    .or_else(|| down_template.and_then(|t| fields_of(t, component)));
+                if let Some(fields) = fields {
+                    candidate_schemas.push((component.clone(), fields));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for (component, fields) in &candidate_schemas {
+        let diag_ok_fields = if matches!(
+            from_node.connector.as_str(),
+            "operator:quality" | "operator:assert"
+        ) && edge.branch.as_deref() == Some("quarantine")
+        {
+            Some(with_quality_diagnostic_fields(fields))
+        } else {
+            None
+        };
+        let active_fields = diag_ok_fields.as_ref().unwrap_or(fields);
+        for key in keys {
+            if !active_fields.iter().any(|f| f.name() == key.as_str()) {
+                return Err(SaciError::configuration(format!(
+                    "workflow '{workflow_id}': link '{}' -> '{}': partition_by column '{key}' not found in component '{component}' schema",
+                    from_node.id, to_node.id
+                )));
+            }
         }
     }
 
@@ -1275,6 +1358,31 @@ mod tests {
         let q_sink = sink_node("bad_out", "Order", q_diag_schema);
         validate_workflow_graph("w", &[dq, valid_sink, q_sink]).expect(
             "quarantine branch with diagnostic columns must validate without quarantine_into",
+        );
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn validate_edge_rejects_missing_partition_by_column() {
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("customer_id", DataType::Utf8, false),
+            Field::new("amount", DataType::Int64, false),
+        ]));
+        let mut src = source_node("in", "Order", in_schema.clone());
+        src.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: Some(crate::partition::PartitionMode::Hash {
+                keys: vec!["missing_col".to_string()],
+            }),
+        });
+        let sink = sink_node("out", "Order", in_schema);
+        let err = validate_workflow_graph("w", &[src, sink])
+            .expect_err("partition_by referencing unknown column must fail validation");
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.to_string().contains("missing_col"),
+            "unexpected error: {err}"
         );
     }
 }

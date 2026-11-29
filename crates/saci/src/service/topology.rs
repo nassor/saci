@@ -71,6 +71,26 @@ fn scalar_at(config: &ConfigValue, dotted: &str) -> Option<String> {
     }
 }
 
+fn append_operator_detail(spec: &super::config::OperatorSpec, detail: &mut Vec<(String, String)>) {
+    if !matches!(spec.kind.as_str(), "exchange" | "repartition" | "shuffle") {
+        return;
+    }
+    if let Some(mode) = scalar_at(&spec.config, "mode") {
+        detail.push(("exchange.mode".to_string(), mode));
+    }
+    if let Some(keys) = scalar_at(&spec.config, "keys")
+        .or_else(|| scalar_at(&spec.config, "partition_by"))
+        .or_else(|| scalar_at(&spec.config, "key"))
+    {
+        detail.push(("exchange.keys".to_string(), keys));
+    } else if let Some(ConfigValue::Array(items)) = spec.config.get("keys") {
+        let joined: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+        if !joined.is_empty() {
+            detail.push(("exchange.keys".to_string(), joined.join(", ")));
+        }
+    }
+}
+
 /// Every allowlisted `(key, value)` pair for one connector instance: the keys
 /// the registered connector `connector` lists for `role`. A connector the
 /// registry does not hold gets no detail at all.
@@ -149,6 +169,15 @@ fn node_view(config: &ServiceConfig, registry: &Registry, node: &BuiltNode) -> T
                     "window.allowed_lateness_ms".to_string(),
                     window.allowed_lateness_ms.to_string(),
                 ));
+            }
+
+            if let Some(op) = config
+                .workflows
+                .iter()
+                .flat_map(|w| w.operator.iter())
+                .find(|o| o.id == node.id)
+            {
+                append_operator_detail(op, &mut detail);
             }
 
             // The processor's or plugin's own name identifies which artifact is
@@ -495,6 +524,7 @@ fn processor_topo_node_from_spec(
 ) -> TopoNode {
     #[cfg(feature = "windows")]
     let mut win_cfg: Option<&crate::service::config::WindowConfig> = None;
+    let mut op_cfg: Option<&super::config::OperatorSpec> = None;
 
     let (name, type_name, component, artifact): (
         Option<String>,
@@ -523,6 +553,7 @@ fn processor_topo_node_from_spec(
         {
             win_cfg = o.window.as_ref();
         }
+        op_cfg = Some(o);
         (o.name.clone(), format!("operator:{}", o.kind), None, None)
     } else {
         (None, "processor".to_string(), None, None)
@@ -535,6 +566,9 @@ fn processor_topo_node_from_spec(
             detail.push(("version".to_string(), info.version.clone()));
         }
         detail.push(("stateful".to_string(), info.stateful.to_string()));
+    }
+    if let Some(op) = op_cfg {
+        append_operator_detail(op, &mut detail);
     }
     if let Some(path) = artifact {
         let file_name = std::path::Path::new(path)
@@ -1244,6 +1278,52 @@ field "v" type="int64" nullable=#false
                 from: "bridge_out".to_string(),
                 to: "bridge_in".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn topology_populates_exchange_operator_detail() {
+        let workflow = WorkflowSpec {
+            id: "shuffle_wf".to_string(),
+            name: None,
+            codecs: Vec::new(),
+            schemas: Vec::new(),
+            sources: Vec::new(),
+            wasm: Vec::new(),
+            plugin: Vec::new(),
+            operator: vec![super::super::config::OperatorSpec {
+                id: "ex".to_string(),
+                name: None,
+                kind: "exchange".to_string(),
+                component: Some("Order".to_string()),
+                left: None,
+                into: None,
+                right: None,
+                config: cfg("mode \"hash\"\nkeys \"customer_id\"\n"),
+                window: None,
+            }],
+            sinks: Vec::new(),
+            links: Vec::new(),
+            dlq: None,
+            run: None,
+            schema_evolution: None,
+        };
+        let config = service_config_many(vec![workflow]);
+        let proc = BuiltWorkflow::builder("shuffle_wf")
+            .processor("ex", Pipeline::new("ex"))
+            .build()
+            .unwrap()
+            .nodes
+            .remove(0);
+        let topology = build_topology(&config, &detail_registry(), &[&[proc]], 1);
+        let detail = &topology.workflows[0].nodes[0].detail;
+        assert!(
+            detail.contains(&("exchange.mode".to_string(), "hash".to_string())),
+            "detail={detail:?}"
+        );
+        assert!(
+            detail.contains(&("exchange.keys".to_string(), "customer_id".to_string())),
+            "detail={detail:?}"
         );
     }
 }

@@ -678,11 +678,41 @@ pub(crate) mod raft_impl {
         exchange_router: Option<&Arc<ExchangeRouter>>,
         node_id: u64,
     ) -> Result<ClusterMembershipWire, JoinLeaveError> {
+        use openraft::async_runtime::WatchReceiver;
         use openraft::error::{ClientWriteError, RaftError};
+
+        // Check leadership before inspecting local voter/learner tables: a
+        // follower whose local metrics lag a recent join would otherwise see
+        // `is_voter || is_learner == false` and skip forwarding to the leader.
+        let m = raft.metrics().borrow_watched().clone();
+        if m.state != openraft::ServerState::Leader {
+            let leader_addr = m.current_leader.and_then(|id| {
+                shared_peers
+                    .and_then(|p| {
+                        p.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&id)
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        m.membership_config
+                            .membership()
+                            .get_node(&id)
+                            .map(|n| n.addr.clone())
+                    })
+            });
+            return Err(JoinLeaveError::ForwardToLeader(leader_addr));
+        }
 
         let current = snapshot_membership(raft);
         let is_voter = current.voters.iter().any(|(id, _)| *id == node_id);
         let is_learner = current.learners.iter().any(|(id, _)| *id == node_id);
+
+        if !is_voter && !is_learner {
+            return Err(JoinLeaveError::Fatal(format!(
+                "node {node_id} is not a member of the cluster"
+            )));
+        }
 
         if is_voter && current.voters.len() <= 1 {
             return Err(JoinLeaveError::Fatal(
@@ -690,31 +720,29 @@ pub(crate) mod raft_impl {
             ));
         }
 
-        if is_voter || is_learner {
-            let mut ids = BTreeSet::new();
-            ids.insert(node_id);
-            let change = if is_voter {
-                ChangeMembers::RemoveVoters(ids)
-            } else {
-                ChangeMembers::RemoveNodes(ids)
-            };
-            match raft.change_membership(change, false).await {
-                Ok(_) => {}
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
-                    let leader_addr = fwd.leader_id.and_then(|id| {
-                        shared_peers
-                            .and_then(|p| {
-                                p.read()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .get(&id)
-                                    .cloned()
-                            })
-                            .or_else(|| fwd.leader_node.as_ref().map(|n| n.addr.clone()))
-                    });
-                    return Err(JoinLeaveError::ForwardToLeader(leader_addr));
-                }
-                Err(e) => return Err(JoinLeaveError::Fatal(format!("remove_member: {e}"))),
+        let mut ids = BTreeSet::new();
+        ids.insert(node_id);
+        let change = if is_voter {
+            ChangeMembers::RemoveVoters(ids)
+        } else {
+            ChangeMembers::RemoveNodes(ids)
+        };
+        match raft.change_membership(change, false).await {
+            Ok(_) => {}
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                let leader_addr = fwd.leader_id.and_then(|id| {
+                    shared_peers
+                        .and_then(|p| {
+                            p.read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(&id)
+                                .cloned()
+                        })
+                        .or_else(|| fwd.leader_node.as_ref().map(|n| n.addr.clone()))
+                });
+                return Err(JoinLeaveError::ForwardToLeader(leader_addr));
             }
+            Err(e) => return Err(JoinLeaveError::Fatal(format!("remove_member: {e}"))),
         }
 
         let wire = snapshot_membership(raft);

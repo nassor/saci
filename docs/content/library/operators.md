@@ -1,6 +1,6 @@
 +++
 title = "Relational & stream operators"
-description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, DataQualitySystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
+description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, DataQualitySystem, ExchangeSystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
 template = "page.html"
 weight = 8
 +++
@@ -97,6 +97,7 @@ The `saci::operators` module (re-exported in `saci::prelude`) provides a Tokio-f
 | `WindowAggregateSystem` | Stateful cross-batch tumbling, sliding, and session window aggregations (`windows` feature) | `sdk::State<WindowAggregateState>` |
 | `RouteSystem` | Evaluates boolean predicates to partition rows (`RouteMode::Row`) or route batches (`FirstRow`, `BatchAny`, `BatchAll`) | Stateless |
 | `DataQualitySystem` | Checks declarative `QualityRule` assertions (`NotNull`, `NotEmpty`, `Regex`, `Range`, `InSet`, `Unique`, `Check`) and routes passing/quarantined rows with optional `__dq_*` diagnostics | Optional `sdk::State<DataQualityState>` (when a `Unique` rule has `stateful: true`) |
+| `ExchangeSystem` | Repartitions or shuffles batches (`Hash`, `RoundRobin`, `Broadcast`, `Gather`) locally via `KeyPartition` or across cluster peers via `DistributedExchangeResource` | Stateless |
 | `SqlSystem` | Embedded SQL `SELECT [DISTINCT] ... FROM ... [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ... OFFSET ...]` | Stateless |
 
 ## Composing operators in Rust
@@ -266,6 +267,42 @@ let quality = DataQualitySystem::new(
 .on_violation(QualityFailureAction::Quarantine)
 .quarantine_into("QuarantinedOrder")
 .include_diagnostics(true);
+```
+
+## Distributed shuffle & repartitioning in Rust
+
+Use `ExchangeSystem` with `PartitionMode` (`Hash`, `RoundRobin`, `Broadcast`, `Gather`) to repartition components in place or into a downstream component, or call `saci::partition_batch` directly on an Arrow `RecordBatch`. In `cluster` mode with `DistributedExchangeResource` attached, `ExchangeSystem` shuffles slices to the owning peer over Arrow IPC; locally with `KeyPartition` or `.with_partitions(n)`, it filters or re-buckets rows in-process:
+
+```rust,name=ExchangeSystem and partition_batch in Rust
+use saci::prelude::*;
+
+let hash_shuffle = ExchangeSystem::new(
+    "Orders",
+    "ShuffledOrders",
+    PartitionMode::Hash {
+        keys: vec!["customer_id".to_string()],
+    },
+)?
+.with_stage_id("shuffle_orders");
+
+let rr_local = ExchangeSystem::in_place("Orders", PartitionMode::RoundRobin)?
+    .with_partitions(4);
+
+let batch = saci::arrow_array::RecordBatch::new_empty(std::sync::Arc::new(
+    saci::arrow_schema::Schema::new(vec![saci::arrow_schema::Field::new(
+        "customer_id",
+        saci::arrow_schema::DataType::Utf8,
+        false,
+    )]),
+));
+let slices = saci::partition_batch(
+    &batch,
+    &PartitionMode::Hash {
+        keys: vec!["customer_id".to_string()],
+    },
+    4,
+    0,
+)?;
 ```
 
 ## Resizing batches with `set_batch`
