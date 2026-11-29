@@ -23,7 +23,7 @@
 //!
 //! Version 3 is the current format: version 2 plus a trailing `Meta` chunk that
 //! carries the `arrow_sm_meta` entries other than the openraft watermarks (the
-//! removed-member set and the rebalanced width). A version 2 snapshot lacks
+//! removed-member set, the poisoned-batch list and the rebalanced width). A version 2 snapshot lacks
 //! them and is refused, as is a version 1 snapshot, which used JSON chunks.
 //!
 //! ## Install procedure
@@ -253,9 +253,16 @@ pub(crate) mod raft_impl {
         async fn build_snapshot(
             &mut self,
         ) -> Result<SnapshotOf<SaciTypeConfig, Self::SnapshotData>, std::io::Error> {
-            let db = self.db.lock().unwrap();
-            let payload = build_snapshot_bytes(&db)
-                .map_err(|e| std::io::Error::other(format!("build_snapshot: {e}")))?;
+            let db = Arc::clone(&self.db);
+            let payload = tokio::task::spawn_blocking(move || {
+                let guard = db
+                    .lock()
+                    .map_err(|_| std::io::Error::other("db mutex poisoned"))?;
+                build_snapshot_bytes(&guard)
+                    .map_err(|e| std::io::Error::other(format!("build_snapshot: {e}")))
+            })
+            .await
+            .map_err(|e| std::io::Error::other(format!("build_snapshot join: {e}")))??;
 
             let meta = SnapshotMeta {
                 last_log_id: self.last_applied,

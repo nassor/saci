@@ -374,8 +374,13 @@ async fn handle_envelope(
             // a structured error instead of a TCP drop.
             use openraft::error::{ClientWriteError, RaftError};
             const SERVER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
-            let write_result =
-                tokio::time::timeout(SERVER_WRITE_TIMEOUT, raft.client_write(command)).await;
+            let write_result = tokio::time::timeout(
+                SERVER_WRITE_TIMEOUT,
+                crate::distributed::consensus::driver::raft_impl::client_write_with_lease_retry(
+                    raft, command,
+                ),
+            )
+            .await;
             match write_result {
                 Ok(Ok(resp)) => RpcResponse::ProposalResult {
                     ok: Some(resp.data),

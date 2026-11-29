@@ -18,7 +18,7 @@
 //!
 //! A batch whose state cannot be persisted is never acked. On a checkpoint or state-save
 //! failure the runner calls [`PartitionSource::release_claim`] so the next runner retries
-//! it, and a dataset larger than [`MAX_LOG_ENTRY_BYTES`] fails with
+//! it, and a dataset at or above the store's checkpoint cap fails with
 //! [`SaciError::configuration`] rather than being acked with partial state. Each release
 //! is followed by a backoff (100 ms, doubling to 5 s). Every release counts toward
 //! [`RunnerConfig::max_claim_releases`], a processor error's included, except two: state
@@ -49,7 +49,7 @@ use crate::SaciError;
 use crate::SaciResult;
 use crate::dataset::Dataset;
 use crate::distributed::checkpoint::CheckpointStore;
-use crate::distributed::partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
+use crate::distributed::partition::{BatchClaim, PartitionSource};
 use crate::distributed::strategy::CheckpointStrategy;
 use crate::metrics::{SourceMetrics, WorkflowMetrics};
 #[cfg(test)]
@@ -804,7 +804,8 @@ where
 
     /// Serialize `data` as Arrow IPC and write a checkpoint.
     ///
-    /// The serialized dataset must fit within [`MAX_LOG_ENTRY_BYTES`]; anything larger is
+    /// The serialized dataset must fit strictly below
+    /// [`CheckpointStore::max_checkpoint_bytes`]; anything larger is
     /// a [`SaciError::configuration`] error, never a truncated or empty checkpoint.
     async fn write_checkpoint(
         &self,
@@ -815,12 +816,12 @@ where
         let mut buf = Vec::new();
         data.write_ipc(&mut buf)?;
 
-        if buf.len() > MAX_LOG_ENTRY_BYTES {
+        let cap = self.store.max_checkpoint_bytes();
+        if buf.len() >= cap {
             return Err(SaciError::configuration(format!(
-                "checkpoint dataset size {} bytes exceeds MAX_LOG_ENTRY_BYTES {} — \
+                "checkpoint dataset size {} bytes reaches the {cap} byte checkpoint cap — \
                  reduce pipeline state or shorten batches",
                 buf.len(),
-                MAX_LOG_ENTRY_BYTES
             )));
         }
 

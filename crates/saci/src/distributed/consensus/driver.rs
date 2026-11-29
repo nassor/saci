@@ -1104,6 +1104,21 @@ pub(crate) mod raft_impl {
         voter: bool,
         give_up_at: tokio::time::Instant,
     ) -> Result<ClusterMembershipWire, MembershipError> {
+        use openraft::async_runtime::WatchReceiver;
+
+        // Check leadership before inspecting local voter/learner/removed tables:
+        // a follower whose local state lags the leader would otherwise answer
+        // from stale membership or removed-member data instead of forwarding.
+        let m = ctx.raft.metrics().borrow_watched().clone();
+        if m.state != openraft::ServerState::Leader {
+            return Err(match m.current_leader {
+                Some(id) => MembershipError::NotLeader {
+                    leader_addr: leader_address(&ctx.raft, ctx.shared_peers.as_ref(), id, None),
+                },
+                None => MembershipError::NoLeader,
+            });
+        }
+
         let current = snapshot_membership(&ctx.raft);
         let as_voter = current.voters.iter().find(|(id, _)| *id == node_id);
         let as_learner = current.learners.iter().find(|(id, _)| *id == node_id);
@@ -1404,6 +1419,30 @@ pub(crate) mod raft_impl {
     /// regain it, or for another leader to be elected.
     const LEASE_RETRY: Duration = Duration::from_secs(5);
 
+    /// Propose `cmd` to `raft`, retrying if the leader's quorum lease lapsed.
+    pub(crate) async fn client_write_with_lease_retry(
+        raft: &ArrowSaciRaft,
+        cmd: SmConsensusCommand,
+    ) -> Result<
+        openraft::raft::ClientWriteResponse<SaciTypeConfig>,
+        openraft::error::RaftError<
+            SaciTypeConfig,
+            openraft::error::ClientWriteError<SaciTypeConfig>,
+        >,
+    > {
+        use openraft::error::{ClientWriteError, RaftError};
+        let give_up_at = tokio::time::Instant::now() + LEASE_RETRY;
+        let mut result = raft.client_write(cmd.clone()).await;
+        while let Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) = &result
+            && lease_lapsed(fwd)
+            && tokio::time::Instant::now() + WRITE_RETRY_INTERVAL < give_up_at
+        {
+            tokio::time::sleep(WRITE_RETRY_INTERVAL).await;
+            result = raft.client_write(cmd.clone()).await;
+        }
+        result
+    }
+
     /// Propose `cmd`: on this node if it leads, else forwarded to the leader.
     ///
     /// A leader whose quorum lease lapsed refuses the write naming no
@@ -1418,15 +1457,7 @@ pub(crate) mod raft_impl {
         // `D = ConsensusCommand`, `R = ConsensusResponse` on `SaciTypeConfig`.
         // The state machine returns a `ConsensusResponse` via the responder.
         use openraft::error::{ClientWriteError, RaftError};
-        let give_up_at = tokio::time::Instant::now() + LEASE_RETRY;
-        let mut result = raft.client_write(cmd.clone()).await;
-        while let Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) = &result
-            && lease_lapsed(fwd)
-            && tokio::time::Instant::now() + WRITE_RETRY_INTERVAL < give_up_at
-        {
-            tokio::time::sleep(WRITE_RETRY_INTERVAL).await;
-            result = raft.client_write(cmd.clone()).await;
-        }
+        let result = client_write_with_lease_retry(raft, cmd.clone()).await;
         match result {
             Ok(r) => Ok(r.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {

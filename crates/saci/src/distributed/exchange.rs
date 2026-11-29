@@ -1001,21 +1001,33 @@ impl ExchangeRouter {
         }
 
         let byte_len = env.ipc_bytes.len() as u64;
-        let reader =
-            StreamReader::try_new(Cursor::new(env.ipc_bytes.as_slice()), None).map_err(|e| {
-                SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
-            })?;
-        let mut batches = Vec::new();
-        let mut total_rows: u32 = 0;
-        for item in reader {
-            let batch = item.map_err(|e| {
-                SaciError::generic(format!("exchange ingest IPC batch decode failed: {e}"))
-            })?;
-            if batch.num_rows() > 0 {
-                total_rows = total_rows.saturating_add(batch.num_rows() as u32);
-                batches.push(batch);
-            }
-        }
+        // `arrow_ipc::reader::StreamReader` can panic on corrupt buffer spans,
+        // so isolate decoding inside `catch_unwind` before mutating inbox or dedup state.
+        let (batches, total_rows) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> SaciResult<(Vec<RecordBatch>, u32)> {
+                let reader = StreamReader::try_new(Cursor::new(env.ipc_bytes.as_slice()), None)
+                    .map_err(|e| {
+                        SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
+                    })?;
+                let mut batches = Vec::new();
+                let mut total_rows: u32 = 0;
+                for item in reader {
+                    let batch = item.map_err(|e| {
+                        SaciError::generic(format!("exchange ingest IPC batch decode failed: {e}"))
+                    })?;
+                    if batch.num_rows() > 0 {
+                        total_rows = total_rows.saturating_add(batch.num_rows() as u32);
+                        batches.push(batch);
+                    }
+                }
+                Ok((batches, total_rows))
+            },
+        ))
+        .unwrap_or_else(|_| {
+            Err(SaciError::generic(
+                "exchange ingest IPC decode panicked: malformed Arrow IPC stream",
+            ))
+        })?;
         let batch_count = batches.len() as u64;
 
         {
@@ -1230,32 +1242,35 @@ impl ExchangeRouter {
     /// member and is dropped otherwise; every other mode is partitioned again.
     fn reroute_stale(&self, workflow_id: &str) {
         let ring = self.ring();
-        let stale: Vec<(u64, OutboxEntry)> = {
+        let mut drained: Vec<(u64, OutboxEntry)> = {
             let mut outbox = self.lock_outbox();
             let Some(targets) = outbox.get_mut(workflow_id) else {
                 return;
             };
-            let mut stale = Vec::new();
+            if targets
+                .values()
+                .all(|q| q.entries.iter().all(|e| e.ring_hash == ring.hash))
+            {
+                return;
+            }
+            let mut all = Vec::new();
             for (target, queue) in targets.iter_mut() {
-                if queue.entries.iter().all(|e| e.ring_hash == ring.hash) {
-                    continue;
-                }
-                let (keep, old): (VecDeque<_>, VecDeque<_>) = queue
-                    .entries
-                    .drain(..)
-                    .partition(|e| e.ring_hash == ring.hash);
-                queue.entries = keep;
-                stale.extend(old.into_iter().map(|entry| (*target, entry)));
+                all.extend(queue.entries.drain(..).map(|entry| (*target, entry)));
             }
             targets.retain(|_, queue| !queue.entries.is_empty());
-            stale
+            all
         };
-        if stale.is_empty() {
+        if drained.is_empty() {
             return;
         }
+        drained.sort_by_key(|(_, entry)| entry.sequence);
 
         let mut requeued = Vec::new();
-        for (target, entry) in stale {
+        for (target, entry) in drained {
+            if entry.ring_hash == ring.hash {
+                requeued.push((target, entry));
+                continue;
+            }
             if matches!(entry.mode, PartitionMode::Broadcast) {
                 if ring.contains(target) {
                     requeued.push((
@@ -2481,5 +2496,84 @@ mod tests {
         assert_eq!(ids(&router), [2, 3, 4]);
         router.set_members(members(&[1]));
         assert_eq!(ids(&router), [2, 3, 4]);
+    }
+
+    /// A corrupt Arrow IPC stream whose buffer spans trigger an assertion panic
+    /// inside `arrow_ipc` must return an error without unwinding the task.
+    #[test]
+    fn ingest_envelope_catches_panicking_corrupt_ipc() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/arrow-ipc-conformance/vectors/buffer_overruns_body.saci");
+        let vector = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("read conformance vector {}: {e}", path.display()));
+        let len = u32::from_le_bytes(vector[..4].try_into().unwrap()) as usize;
+        let frame = vector[4..4 + len].to_vec();
+
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 = mesh.add_router(2, ring);
+        r2.register_workflow("wf");
+
+        let err = r2
+            .ingest_envelope(envelope(&r1, "wf", "ex", 1, frame))
+            .expect_err("overrunning buffer must be refused");
+        assert!(
+            err.to_string().contains("exchange ingest IPC"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(r2.stats().batches_received, 0);
+        assert_eq!(r2.inbox("wf", "ex", "Order").pending_rows(), 0);
+    }
+
+    /// When batches under a new ring are queued behind un-flushed entries from
+    /// an earlier ring targeting the same node, re-routing preserves FIFO order.
+    #[tokio::test]
+    async fn reroute_stale_preserves_fifo_order_when_new_ring_entries_queued_before_flush() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring_a = members(&[1, 2, 3]);
+        let r1 = mesh.add_router(1, ring_a.clone());
+        let r2 = mesh.add_router(2, ring_a);
+        r1.register_workflow("wf");
+        r2.register_workflow("wf");
+
+        let batch1 = make_large_batch(8, 8);
+        let batch2 = RecordBatch::try_new(
+            batch1.schema(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0".to_string(); 8])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["xxxxxxxx".to_string(); 8])) as ArrayRef,
+                Arc::new(Int64Array::from((8..16).collect::<Vec<i64>>())) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let mode = PartitionMode::Gather { target_ordinal: 1 };
+        r1.enqueue_partitioned("wf", "ex", "Order", &batch1, &mode)
+            .unwrap();
+
+        let ring_b = members(&[1, 2]);
+        r1.set_members(ring_b.clone());
+        r2.set_members(ring_b);
+
+        r1.enqueue_partitioned("wf", "ex", "Order", &batch2, &mode)
+            .unwrap();
+
+        assert_eq!(r1.flush_outbox("wf").await, 0);
+        let received_in_order: Vec<i64> = r2
+            .inbox("wf", "ex", "Order")
+            .drain()
+            .into_iter()
+            .flat_map(|b| {
+                b.column_by_name("val")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(received_in_order, (0..16).collect::<Vec<_>>());
     }
 }

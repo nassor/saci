@@ -56,7 +56,9 @@ impl ArrowRedbStateMachine {
     /// open).
     pub fn open(db: Arc<Mutex<Database>>) -> io::Result<Self> {
         let (last_applied, last_membership) = {
-            let guard = db.lock().unwrap();
+            let guard = db
+                .lock()
+                .map_err(|_| io::Error::other("db mutex poisoned"))?;
 
             // Ensure the SM metadata table exists. redb requires a write txn to create
             // a table for the first time; the txn is a no-op once it exists.

@@ -254,14 +254,34 @@ async fn checkpoint_over_cap_is_rejected() {
         "the store must not advertise an envelope larger than a log entry"
     );
 
-    let err = store
-        .save_checkpoint(claim.claim_id, 0, vec![0u8; MAX_LOG_ENTRY_BYTES + 1], 1)
-        .await
-        .expect_err("an oversize checkpoint must be rejected");
-    assert!(
-        err.to_string().contains("MAX_LOG_ENTRY_BYTES"),
-        "error should name the cap: {err}"
-    );
+    for len in [MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_BYTES + 1] {
+        let err = store
+            .save_checkpoint(claim.claim_id, 0, vec![0u8; len], 1)
+            .await
+            .expect_err("checkpoint at or over cap must be rejected");
+        assert!(
+            err.to_string().contains("MAX_LOG_ENTRY_BYTES"),
+            "error should name the cap: {err}"
+        );
+
+        let err = store
+            .save_accumulator_checkpoint(claim.claim_id, vec![0u8; len], 1, None, None)
+            .await
+            .expect_err("accumulator checkpoint at or over cap must be rejected");
+        assert!(
+            err.to_string().contains("MAX_LOG_ENTRY_BYTES"),
+            "error should name the cap: {err}"
+        );
+
+        let err = store
+            .register_master_batch(99, "Order".to_string(), 1, vec![0u8; len], 1)
+            .await
+            .expect_err("master batch at or over cap must be rejected");
+        assert!(
+            err.to_string().contains("MAX_LOG_ENTRY_BYTES"),
+            "error should name the cap: {err}"
+        );
+    }
 }
 
 /// The standalone/stream persistence path: config bytes, processor priors and
@@ -1111,6 +1131,53 @@ async fn runner_does_not_poison_batches_when_state_exceeds_cap() {
             .expect("poisoned")
             .is_empty(),
         "every batch stays active"
+    );
+}
+
+#[tokio::test]
+async fn runner_does_not_poison_batches_when_stage_checkpoint_exceeds_cap() {
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    wrapped.checkpoint_cap = Some(64);
+    for batch_id in 0..3 {
+        register_empty(&wrapped.inner, batch_id).await;
+    }
+    let (pipeline, _entry_rows) = accumulating_pipeline();
+    let config = RunnerConfig {
+        max_claim_releases: 2,
+        checkpoint_strategy: CheckpointStrategy::EveryStage,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(pipeline), config);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop.cancel();
+    });
+    let processed = tokio::time::timeout(
+        Duration::from_secs(3),
+        runner.run_with_shutdown(accumulator_world, shutdown),
+    )
+    .await
+    .expect("the runner stops at shutdown");
+    assert!(matches!(processed, Ok(0)), "{processed:?}");
+    assert!(
+        wrapped.released().len() >= 3,
+        "the oversized stage checkpoint was retried: {:?}",
+        wrapped.released()
+    );
+    assert!(
+        wrapped
+            .inner
+            .poisoned_batches()
+            .expect("poisoned")
+            .is_empty(),
+        "every batch stays active when write_checkpoint hits store cap"
     );
 }
 

@@ -588,11 +588,17 @@ async fn send_pooled_rpc(
         }
     };
 
-    pool.record_success().await;
-    pool.release(stream).await;
-
-    serde_json::from_slice(&raw)
-        .map_err(|e| SaciError::generic(format!("{label}: response decode: {e}")))
+    match serde_json::from_slice(&raw) {
+        Ok(resp) => {
+            pool.record_success().await;
+            pool.release(stream).await;
+            Ok(resp)
+        }
+        Err(e) => {
+            pool.record_failure().await;
+            Err(SaciError::generic(format!("{label}: response decode: {e}")))
+        }
+    }
 }
 
 /// Forward a [`ConsensusCommand`] to the leader at `addr` (`"host:port"`).

@@ -372,9 +372,9 @@ impl RedbSharedStore {
         ipc_bytes: Vec<u8>,
         total_rows: u32,
     ) -> SaciResult<()> {
-        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
             return Err(SaciError::generic(format!(
-                "register_master_batch: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES ({}). \
+                "register_master_batch: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES ({}). \
                  Split the batch before proposing.",
                 ipc_bytes.len(),
                 MAX_LOG_ENTRY_BYTES
@@ -742,9 +742,9 @@ impl CheckpointStore for RedbSharedStore {
         ipc_bytes: Vec<u8>,
         schema_id: u32,
     ) -> SaciResult<()> {
-        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
             return Err(SaciError::generic(format!(
-                "save_checkpoint: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES. Split per component.",
+                "save_checkpoint: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES. Split per component.",
                 ipc_bytes.len()
             )));
         }
@@ -776,9 +776,9 @@ impl CheckpointStore for RedbSharedStore {
         supersedes: Option<Uuid>,
         consumed_shard: Option<crate::distributed::checkpoint::ConsumedShard>,
     ) -> SaciResult<()> {
-        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
             return Err(SaciError::generic(format!(
-                "save_accumulator_checkpoint: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES",
+                "save_accumulator_checkpoint: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES",
                 ipc_bytes.len()
             )));
         }
@@ -989,15 +989,17 @@ mod tests {
         let path = temp_path();
         let store = make_store(&path);
 
-        // Exactly MAX_LOG_ENTRY_BYTES is allowed; one byte over is rejected.
-        let big_ipc = vec![0u8; MAX_LOG_ENTRY_BYTES + 1];
-        let result = store
-            .register_master_batch(0, "x".to_string(), 1, big_ipc, 1)
-            .await;
-        assert!(
-            result.is_err(),
-            "should reject payload > MAX_LOG_ENTRY_BYTES"
-        );
+        // Exactly MAX_LOG_ENTRY_BYTES and one byte over are both rejected.
+        for len in [MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_BYTES + 1] {
+            let big_ipc = vec![0u8; len];
+            let result = store
+                .register_master_batch(0, "x".to_string(), 1, big_ipc, 1)
+                .await;
+            assert!(
+                result.is_err(),
+                "should reject payload of {len} bytes (>= MAX_LOG_ENTRY_BYTES)"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1009,13 +1011,15 @@ mod tests {
         let instance = Uuid::now_v7();
         let claim = store.claim_next_batch(instance).await.unwrap().unwrap();
 
-        // One byte over the limit must be rejected.
-        let big = vec![0u8; MAX_LOG_ENTRY_BYTES + 1];
-        let result = store.save_checkpoint(claim.claim_id, 0, big, 1).await;
-        assert!(
-            result.is_err(),
-            "should reject checkpoint > MAX_LOG_ENTRY_BYTES"
-        );
+        // Exactly MAX_LOG_ENTRY_BYTES and one byte over must both be rejected.
+        for len in [MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_BYTES + 1] {
+            let big = vec![0u8; len];
+            let result = store.save_checkpoint(claim.claim_id, 0, big, 1).await;
+            assert!(
+                result.is_err(),
+                "should reject checkpoint of {len} bytes (>= MAX_LOG_ENTRY_BYTES)"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 

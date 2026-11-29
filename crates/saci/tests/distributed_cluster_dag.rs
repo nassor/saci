@@ -2109,6 +2109,22 @@ async fn follower_forwarded_learner_promotion_cli_and_last_voter_guard() {
         })
         .await;
 
+        // Rejoining the removed id through a follower still forwards to the
+        // leader and refuses with 409 Conflict.
+        let (status, body) = retry_across_elections(&ctrls, "rejoin removed node 3", async || {
+            let (_, url) = follower().await;
+            let rejoin = ClusterJoinRequest {
+                node_id: 3,
+                addr: p3.to_string(),
+                voter: true,
+            };
+            post_json(&client, &format!("{url}/api/cluster/join"), &rejoin).await
+        })
+        .await
+        .expect("rejoin of removed node is answered");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("was removed"), "{body}");
+
         // 5. Remove the follower through the other node, then the last voter
         // is refused.
         let (removed, _) = follower().await;
