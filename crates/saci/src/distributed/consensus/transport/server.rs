@@ -467,9 +467,11 @@ async fn handle_envelope(
                 // starts the drain, so the outbox goes to the nodes that
                 // own the rows now; pinned, so this node's own lagging view
                 // cannot move it back.
+                let none = HashMap::new();
                 crate::distributed::consensus::driver::raft_impl::sync_membership_caches(
                     &wire,
                     shared_peers,
+                    membership.map_or(&none, |ctx| ctx.configured_peers.as_ref()),
                     exchange_router,
                     true,
                 );

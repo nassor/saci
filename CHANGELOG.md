@@ -192,6 +192,10 @@
   already open`.
 - `distributed-raft`: a proposal whose caller gave up waiting is dropped instead of committing
   once the cluster has a quorum again.
+- `distributed-raft`: a peer listed in `ArrowRaftDriverConfig::peers` (a cluster node's `peer`
+  table) keeps its configured address when the membership advertises another one, at
+  `initialize` and on every membership change, so Raft and exchange traffic keeps going through
+  the address this node was told to use (a proxy, a NAT or a split-horizon name).
 - `distributed-raft`: a proposal forwarded to a leader that stopped (the connection fails or
   closes unanswered) fails with a retryable `SaciError::Distributed`, so a runner retries its
   renewal or save until the new leader answers, within the claim's lease, and its ack for up to

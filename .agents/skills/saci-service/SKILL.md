@@ -311,7 +311,10 @@ replicates:
   `membership`, `sync_exchange_members` (a no-op once `evicted` is set),
   `pin_exchange_members`, `apply_membership_wire`, `key_partition` (through
   `voter_partition`: sorted voter ids, `None` for a learner, an absent node or once `evicted` is
-  set), `join_member`, `remove_member` and `membership_ctx`. Membership calls return
+  set), `join_member`, `remove_member` and `membership_ctx`. `shared_peers` starts from
+  `ArrowRaftDriverConfig::peers`, and `initialize` and `sync_membership_caches` keep a configured
+  peer's address over the one the membership advertises (the Toxiproxy chaos harness routes every
+  edge through a proxy that way); only an unlisted id takes the advertised address. Membership calls return
   `MembershipError` (`NotLeader`, `NoLeader`, `NotMember`, `LastVoter`, `Conflict`, `Timeout`,
   `InProgress`, `InvalidAddr`, `Raft`, `Transport`); openraft's `InProgress`/
   `UncommittedLeaderLog` map to `InProgress`, which `join_through_seeds` does not treat as an

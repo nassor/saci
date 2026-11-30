@@ -157,6 +157,9 @@ pub(crate) mod raft_impl {
         /// Dynamic `node_id -> addr` peer lookup table shared with `TcpNetworkFactory`,
         /// `RaftTcpServer`, and leader proposal/membership forwarders.
         shared_peers: Arc<RwLock<HashMap<u64, String>>>,
+        /// [`ArrowRaftDriverConfig::peers`]: how this node reaches each listed
+        /// peer. A membership change never replaces these addresses.
+        configured_peers: Arc<HashMap<u64, String>>,
         /// Direct peer-to-peer Arrow batch shuffle router for this node.
         exchange_router: Arc<ExchangeRouter>,
         /// Set when the leader tells this node it was removed from membership.
@@ -305,6 +308,7 @@ pub(crate) mod raft_impl {
             sync_membership_caches(
                 &wire,
                 Some(&self.shared_peers),
+                &self.configured_peers,
                 Some(&self.exchange_router),
                 false,
             );
@@ -316,6 +320,7 @@ pub(crate) mod raft_impl {
             sync_membership_caches(
                 wire,
                 Some(&self.shared_peers),
+                &self.configured_peers,
                 Some(&self.exchange_router),
                 false,
             );
@@ -330,6 +335,7 @@ pub(crate) mod raft_impl {
             sync_membership_caches(
                 wire,
                 Some(&self.shared_peers),
+                &self.configured_peers,
                 Some(&self.exchange_router),
                 true,
             );
@@ -353,6 +359,7 @@ pub(crate) mod raft_impl {
             MembershipCtx {
                 raft: self.raft.clone(),
                 shared_peers: Some(Arc::clone(&self.shared_peers)),
+                configured_peers: Arc::clone(&self.configured_peers),
                 exchange_router: Some(Arc::clone(&self.exchange_router)),
                 app_db: Arc::clone(&self.app_db),
                 change_timeout: self.membership_change_timeout,
@@ -401,7 +408,8 @@ pub(crate) mod raft_impl {
         /// Bootstrap the Raft cluster with the given initial membership.
         ///
         /// This is a no-op if the cluster is already initialised
-        /// (`NotAllowed` error is swallowed).
+        /// (`NotAllowed` error is swallowed). A member listed in
+        /// [`ArrowRaftDriverConfig::peers`] keeps its configured address.
         pub async fn initialize(
             &self,
             members: std::collections::BTreeMap<u64, BasicNode>,
@@ -413,8 +421,9 @@ pub(crate) mod raft_impl {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (id, node) in &members {
-                    guard.insert(*id, node.addr.clone());
-                    btree_members.insert(*id, node.addr.clone());
+                    let addr = self.configured_peers.get(id).unwrap_or(&node.addr).clone();
+                    guard.insert(*id, addr.clone());
+                    btree_members.insert(*id, addr);
                 }
             }
             if !btree_members.is_empty() {
@@ -557,6 +566,7 @@ pub(crate) mod raft_impl {
                 membership_change_timeout: config.membership_change_timeout,
                 removal_notice_window: config.removal_notice_window,
                 learner_catch_up_timeout: config.learner_catch_up_timeout,
+                configured_peers: Arc::new(config.peers.clone()),
                 membership_lock: Arc::new(tokio::sync::Mutex::new(())),
                 promoting: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             };
@@ -620,6 +630,7 @@ pub(crate) mod raft_impl {
     pub(crate) fn sync_membership_caches(
         wire: &ClusterMembershipWire,
         shared_peers: Option<&Arc<RwLock<HashMap<u64, String>>>>,
+        configured_peers: &HashMap<u64, String>,
         exchange_router: Option<&Arc<ExchangeRouter>>,
         pin: bool,
     ) {
@@ -640,7 +651,12 @@ pub(crate) mod raft_impl {
                 let before: Vec<String> = guard.values().cloned().collect();
                 guard.retain(|id, _| active_ids.contains(id));
                 for (id, addr) in wire.voters.iter().chain(wire.learners.iter()) {
-                    if !addr.is_empty() {
+                    // A configured address is how this node reaches that peer
+                    // (a proxy, a NAT or a split-horizon name); the address the
+                    // peer advertised in the membership is only the fallback.
+                    if let Some(configured) = configured_peers.get(id) {
+                        guard.insert(*id, configured.clone());
+                    } else if !addr.is_empty() {
                         guard.insert(*id, addr.clone());
                     }
                 }
@@ -708,6 +724,8 @@ pub(crate) mod raft_impl {
     pub(crate) struct MembershipCtx {
         pub raft: ArrowSaciRaft,
         pub shared_peers: Option<Arc<RwLock<HashMap<u64, String>>>>,
+        /// [`ArrowRaftDriverConfig::peers`]; see `sync_membership_caches`.
+        pub configured_peers: Arc<HashMap<u64, String>>,
         pub exchange_router: Option<Arc<ExchangeRouter>>,
         /// The replica the removed-node ids are read from.
         pub app_db: Arc<std::sync::Mutex<redb::Database>>,
@@ -1100,6 +1118,7 @@ pub(crate) mod raft_impl {
         sync_membership_caches(
             &wire,
             ctx.shared_peers.as_ref(),
+            &ctx.configured_peers,
             ctx.exchange_router.as_ref(),
             false,
         );
@@ -1288,6 +1307,7 @@ pub(crate) mod raft_impl {
             let MembershipCtx {
                 raft,
                 shared_peers,
+                configured_peers,
                 exchange_router,
                 change_timeout,
                 learner_catch_up_timeout,
@@ -1305,6 +1325,7 @@ pub(crate) mod raft_impl {
                 sync_membership_caches(
                     &wire,
                     shared_peers.as_ref(),
+                    &configured_peers,
                     exchange_router.as_ref(),
                     false,
                 );
@@ -1462,6 +1483,7 @@ pub(crate) mod raft_impl {
             let MembershipCtx {
                 raft,
                 shared_peers,
+                configured_peers,
                 exchange_router,
                 removal_notice_window,
                 ..
@@ -1497,6 +1519,7 @@ pub(crate) mod raft_impl {
             sync_membership_caches(
                 &wire,
                 shared_peers.as_ref(),
+                &configured_peers,
                 exchange_router.as_ref(),
                 false,
             );
@@ -1712,6 +1735,37 @@ pub(crate) mod raft_impl {
             // A learner is in the membership but not among the voters.
             assert_eq!(voter_partition(&voters, 9), None);
             assert_eq!(voter_partition(&[], 1), None);
+        }
+
+        /// A membership change keeps the configured address of a listed peer,
+        /// takes the advertised address of a peer the config does not list,
+        /// and drops a peer the membership no longer holds.
+        #[test]
+        fn configured_peer_addresses_outlive_membership_changes() {
+            let peers = Arc::new(RwLock::new(HashMap::from([
+                (2, "proxy-to-2:9000".to_string()),
+                (3, "proxy-to-3:9000".to_string()),
+            ])));
+            let configured = HashMap::from([(2, "proxy-to-2:9000".to_string())]);
+            let wire = ClusterMembershipWire {
+                voters: vec![
+                    (1, "10.0.0.1:9000".to_string()),
+                    (2, "10.0.0.2:9000".to_string()),
+                ],
+                learners: vec![(4, "10.0.0.4:9000".to_string())],
+                leader_id: Some(1),
+                term: 1,
+            };
+            sync_membership_caches(&wire, Some(&peers), &configured, None, false);
+            let peers = peers.read().unwrap().clone();
+            assert_eq!(
+                peers,
+                HashMap::from([
+                    (1, "10.0.0.1:9000".to_string()),
+                    (2, "proxy-to-2:9000".to_string()),
+                    (4, "10.0.0.4:9000".to_string()),
+                ])
+            );
         }
 
         #[tokio::test]
