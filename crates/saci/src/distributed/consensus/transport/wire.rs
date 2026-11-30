@@ -11,11 +11,12 @@ use tokio::net::TcpStream;
 
 #[cfg(feature = "distributed-raft")]
 use openraft::{
-    raft::{AppendEntriesRequest, SnapshotResponse, VoteRequest, VoteResponse},
-    type_config::alias::{SnapshotMetaOf, VoteOf},
+    raft::{
+        AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
+        VoteRequest, VoteResponse,
+    },
+    type_config::alias::{LogIdOf, SnapshotMetaOf, VoteOf},
 };
-#[cfg(feature = "distributed-raft")]
-use openraft_legacy::network_v1::AppendEntriesResponse;
 #[cfg(feature = "distributed-raft")]
 use serde::{Deserialize, Serialize};
 
@@ -132,12 +133,63 @@ pub(crate) struct SnapshotFinalMsg {
     pub meta: SnapshotMetaOf<SaciTypeConfig>,
 }
 
+/// A follower's [`AppendResult`] as it crosses the wire.
+///
+/// openraft gives `AppendResult` no serde encoding on purpose, so the transport owns this format.
+/// It carries every field, so the leader gets back exactly what the follower's
+/// [`openraft::Raft::append_entries`] returned, the conflict hint included.
+#[cfg(feature = "distributed-raft")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum AppendReply {
+    /// The follower accepted the entries up to this log id.
+    Accepted(Option<LogIdOf<SaciTypeConfig>>),
+    /// The follower's log does not hold the request's `prev_log_id`, `log_id`.
+    Conflict {
+        /// The `prev_log_id` of the rejected request.
+        log_id: LogIdOf<SaciTypeConfig>,
+        /// [`ConflictHint::log_ids`], when the follower sent a hint.
+        hint: Option<Vec<LogIdOf<SaciTypeConfig>>>,
+    },
+    /// The follower holds a higher vote than the leader's.
+    HigherVote(VoteOf<SaciTypeConfig>),
+}
+
+#[cfg(feature = "distributed-raft")]
+impl From<AppendResult<SaciTypeConfig>> for AppendReply {
+    fn from(result: AppendResult<SaciTypeConfig>) -> Self {
+        // Every variant and field is named, so a new one in openraft fails to
+        // compile here instead of being dropped from the wire.
+        match result {
+            Ok(accepted) => AppendReply::Accepted(accepted),
+            Err(AppendError::Conflict { log_id, hint }) => AppendReply::Conflict {
+                log_id,
+                hint: hint.map(|h| h.log_ids),
+            },
+            Err(AppendError::HigherVote(vote)) => AppendReply::HigherVote(vote),
+        }
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+impl From<AppendReply> for AppendResult<SaciTypeConfig> {
+    fn from(reply: AppendReply) -> Self {
+        match reply {
+            AppendReply::Accepted(accepted) => Ok(accepted),
+            AppendReply::Conflict { log_id, hint } => Err(AppendError::Conflict {
+                log_id,
+                hint: hint.map(ConflictHint::new),
+            }),
+            AppendReply::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
+        }
+    }
+}
+
 /// Response envelope returned from the server for each incoming RPC.
 #[cfg(feature = "distributed-raft")]
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RpcResponse {
     /// Response to an `AppendEntries` RPC.
-    AppendEntries(AppendEntriesResponse<SaciTypeConfig>),
+    AppendEntries(AppendReply),
     /// Response to a `Vote` RPC.
     Vote(VoteResponse<SaciTypeConfig>),
     /// Acknowledgement for an intermediate snapshot chunk.
@@ -224,6 +276,38 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::super::tests::{free_addr, spawn_echo_server};
+
+    /// Every `AppendResult` a follower can return reaches the leader unchanged,
+    /// the conflict hint included.
+    #[cfg(feature = "distributed-raft")]
+    #[test]
+    fn append_reply_round_trips_every_append_result() {
+        use openraft::vote::RaftLeaderId;
+        let log_id = |term: u64, index: u64| -> LogIdOf<SaciTypeConfig> {
+            openraft::LogId::new(
+                openraft::impls::leader_id_adv::LeaderId::new(term, 1u64),
+                index,
+            )
+        };
+        let results: Vec<AppendResult<SaciTypeConfig>> = vec![
+            Ok(None),
+            Ok(Some(log_id(2, 7))),
+            Err(AppendError::Conflict {
+                log_id: log_id(2, 5),
+                hint: None,
+            }),
+            Err(AppendError::Conflict {
+                log_id: log_id(2, 5),
+                hint: Some(ConflictHint::new(vec![log_id(1, 3), log_id(2, 4)])),
+            }),
+            Err(AppendError::HigherVote(openraft::Vote::new(3, 2))),
+        ];
+        for result in results {
+            let json = serde_json::to_vec(&AppendReply::from(result.clone())).unwrap();
+            let back: AppendReply = serde_json::from_slice(&json).unwrap();
+            assert_eq!(AppendResult::<SaciTypeConfig>::from(back), result);
+        }
+    }
 
     #[test]
     fn test_serde_command_round_trip_via_json() {

@@ -368,9 +368,10 @@ replicates:
   `membership changes are not configured on this server`. Errors cross the wire as
   `MembershipErrorWire { kind, message }`. Exchange frames use a separate connection pool and one
   attempt under `EXCHANGE_READ_TIMEOUT` (10 s) and `EXCHANGE_WRITE_TIMEOUT` (30 s; every other
-  RPC writes under `RPC_WRITE_TIMEOUT`). The wire carries openraft's `AppendEntriesResponse`, which names no
-  log ids, so the server converts its `AppendResult` into one and `TcpNetwork::append_entries`
-  rebuilds the `AppendResult` from the request's `prev_log_id` and `last_log_id()`
+  RPC writes under `RPC_WRITE_TIMEOUT`). An append answer crosses the wire as `AppendReply`
+  (`transport/wire.rs`), a serde mirror of openraft's `AppendResult` with every variant and field
+  named (accepted log id, conflict `log_id` and `ConflictHint::log_ids`, higher vote), because
+  openraft gives `AppendResult` no serde on purpose; no openraft v1 or deprecated type is used.
 - `exchange` (`src/distributed/exchange.rs`): `ExchangeRouter`, the peer-to-peer Arrow IPC
   shuffle that bypasses Raft. `enqueue_partitioned` partitions a batch over the ring, pushes the
   local slice to the local inbox and queues remote slices, chunked by `split_batch_for_frame` to
