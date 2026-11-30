@@ -98,6 +98,38 @@ pub(crate) fn node_role(
     }
 }
 
+/// Whether this node has proven its membership since it started: a leader
+/// has replicated to it ([`openraft::RaftMetrics::last_leader_contact`], not
+/// persisted, so `None` after a restart), or it leads and a quorum has acked
+/// it, or it leads as the only voter. The leader a restarted node reports
+/// comes from its persisted vote and proves nothing.
+pub(crate) fn contact_proven(
+    m: &openraft::RaftMetrics<crate::distributed::consensus::types::SaciTypeConfig>,
+) -> bool {
+    if m.last_leader_contact.is_some() {
+        return true;
+    }
+    if m.state != openraft::ServerState::Leader {
+        return false;
+    }
+    if m.last_quorum_acked.is_some() {
+        return true;
+    }
+    let mut voters = m.membership_config.membership().voter_ids();
+    voters.next() == Some(m.id) && voters.next().is_none()
+}
+
+/// The role the watcher publishes for the role `view` its own log shows: a
+/// [`NodeRole::Voter`] or [`NodeRole::Learner`] whose membership is not yet
+/// [`contact_proven`] is published as [`NodeRole::Pending`], so it reads no
+/// source and claims nothing.
+pub(crate) fn published_role(view: NodeRole, proven: bool) -> NodeRole {
+    match view {
+        NodeRole::Voter | NodeRole::Learner if !proven => NodeRole::Pending,
+        other => other,
+    }
+}
+
 /// Whether this node should re-shard now: it leads, `auto_rebalance` is on,
 /// and the replicated width of the last applied rebalance differs from the
 /// `voter_count`. The width lives in the state machine, so a leader elected
@@ -132,12 +164,16 @@ pub(crate) fn eviction_confirmed(
 /// removed, given how long it has gone without a leader and since its last
 /// probe. A voter probes once it has been leaderless for `cfg.after`, then
 /// every `cfg.interval`; a learner, which a removal leaves running with no
-/// sign of it, probes every `cfg.after` whatever it sees of a leader.
+/// sign of it, probes every `cfg.after` whatever it sees of a leader. A
+/// pending node that `had_marker` (its `bootstrap.lock` existed at start, so
+/// it was a member once) probes every `cfg.after` too: its own log may
+/// already exclude it.
 pub(crate) fn probe_due(
     role: NodeRole,
     leaderless_for: Option<Duration>,
     since_last_probe: Option<Duration>,
     cfg: &EvictionProbe,
+    had_marker: bool,
 ) -> bool {
     match role {
         NodeRole::Voter => {
@@ -145,6 +181,7 @@ pub(crate) fn probe_due(
                 && since_last_probe.is_none_or(|d| d >= cfg.interval)
         }
         NodeRole::Learner => since_last_probe.is_none_or(|d| d >= cfg.after),
+        NodeRole::Pending if had_marker => since_last_probe.is_none_or(|d| d >= cfg.after),
         NodeRole::Pending | NodeRole::Removed => false,
     }
 }
@@ -326,6 +363,9 @@ fn record_rebalance(
 /// Spawn the membership watcher and return it with the receiver of this
 /// node's [`NodeRole`].
 ///
+/// The published role stays [`NodeRole::Pending`] until the membership is
+/// [`contact_proven`] (see [`published_role`]); `had_marker` says this node's
+/// `bootstrap.lock` existed at start, which lets a pending node probe.
 /// The eviction probe and the auto-rebalance proposal run as tasks of their
 /// own, so neither holds up the membership read. A probe whose
 /// [`eviction_verdict`] says this node was removed pins the exchange ring to
@@ -334,6 +374,7 @@ fn record_rebalance(
 /// [`REMOVED_RING_REFRESH`] until `cancel`, asks the members of the pinned
 /// ring for their membership and pins the voters of a verdict that differ
 /// from it, so the outbox drains to the nodes that own the rows now.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_membership_watcher(
     handle: ArrowRaftDriverHandle,
     store: RedbSharedStore,
@@ -341,18 +382,23 @@ pub(crate) fn spawn_membership_watcher(
     auto_rebalance: bool,
     evicted: Arc<AtomicBool>,
     probe_cfg: EvictionProbe,
+    had_marker: bool,
     cancel: CancellationToken,
 ) -> (tokio::task::JoinHandle<()>, watch::Receiver<NodeRole>) {
     let initial = handle.membership();
+    let mut proven = contact_proven(&handle.metrics());
     let mut was_member = matches!(
         node_role(&initial, node_id, false, false),
         NodeRole::Voter | NodeRole::Learner
     );
-    let (role_tx, role_rx) = watch::channel(node_role(
-        &initial,
-        node_id,
-        was_member,
-        evicted.load(Ordering::SeqCst),
+    let (role_tx, role_rx) = watch::channel(published_role(
+        node_role(
+            &initial,
+            node_id,
+            was_member,
+            evicted.load(Ordering::SeqCst),
+        ),
+        proven,
     ));
     let store = Arc::new(store);
     let mut last_ring: Option<Vec<(u64, String)>> = None;
@@ -392,11 +438,13 @@ pub(crate) fn spawn_membership_watcher(
                 last_ring = Some(ring);
             }
 
+            proven |= contact_proven(&handle.metrics());
             let role = node_role(&wire, node_id, was_member, is_evicted);
             was_member |= matches!(role, NodeRole::Voter | NodeRole::Learner);
+            let published = published_role(role, proven);
             role_tx.send_if_modified(|current| {
-                let changed = *current != role;
-                *current = role;
+                let changed = *current != published;
+                *current = published;
                 changed
             });
             if role == NodeRole::Removed {
@@ -415,6 +463,7 @@ pub(crate) fn spawn_membership_watcher(
                     leaderless_since.map(|since| now.duration_since(since)),
                     last_probe_at.map(|at| now.duration_since(at)),
                     &probe_cfg,
+                    had_marker,
                 )
             {
                 last_probe_at = Some(now);
@@ -586,20 +635,96 @@ mod tests {
         let s = Duration::from_secs;
         // A voter probes once it has been leaderless for `after`, then every
         // `interval`.
-        assert!(!probe_due(NodeRole::Voter, None, None, &cfg));
-        assert!(!probe_due(NodeRole::Voter, Some(s(9)), None, &cfg));
-        assert!(probe_due(NodeRole::Voter, Some(s(10)), None, &cfg));
-        assert!(!probe_due(NodeRole::Voter, Some(s(30)), Some(s(4)), &cfg));
-        assert!(probe_due(NodeRole::Voter, Some(s(30)), Some(s(5)), &cfg));
-        assert!(!probe_due(NodeRole::Voter, None, Some(s(60)), &cfg));
+        assert!(!probe_due(NodeRole::Voter, None, None, &cfg, false));
+        assert!(!probe_due(NodeRole::Voter, Some(s(9)), None, &cfg, false));
+        assert!(probe_due(NodeRole::Voter, Some(s(10)), None, &cfg, false));
+        assert!(!probe_due(
+            NodeRole::Voter,
+            Some(s(30)),
+            Some(s(4)),
+            &cfg,
+            false
+        ));
+        assert!(probe_due(
+            NodeRole::Voter,
+            Some(s(30)),
+            Some(s(5)),
+            &cfg,
+            false
+        ));
+        assert!(!probe_due(NodeRole::Voter, None, Some(s(60)), &cfg, false));
         // A learner probes every `after`, leader or not.
-        assert!(probe_due(NodeRole::Learner, None, None, &cfg));
-        assert!(!probe_due(NodeRole::Learner, None, Some(s(9)), &cfg));
-        assert!(probe_due(NodeRole::Learner, None, Some(s(10)), &cfg));
-        assert!(probe_due(NodeRole::Learner, Some(s(1)), Some(s(10)), &cfg));
+        assert!(probe_due(NodeRole::Learner, None, None, &cfg, false));
+        assert!(!probe_due(NodeRole::Learner, None, Some(s(9)), &cfg, false));
+        assert!(probe_due(NodeRole::Learner, None, Some(s(10)), &cfg, false));
+        assert!(probe_due(
+            NodeRole::Learner,
+            Some(s(1)),
+            Some(s(10)),
+            &cfg,
+            false
+        ));
         for role in [NodeRole::Pending, NodeRole::Removed] {
-            assert!(!probe_due(role, Some(s(60)), None, &cfg), "{role:?}");
+            assert!(!probe_due(role, Some(s(60)), None, &cfg, false), "{role:?}");
         }
+        // A pending node that held a marker at start probes every `after`;
+        // without one it never probes.
+        assert!(probe_due(NodeRole::Pending, None, None, &cfg, true));
+        assert!(!probe_due(NodeRole::Pending, None, Some(s(9)), &cfg, true));
+        assert!(probe_due(
+            NodeRole::Pending,
+            Some(s(1)),
+            Some(s(10)),
+            &cfg,
+            true
+        ));
+        assert!(!probe_due(NodeRole::Removed, None, None, &cfg, true));
+    }
+
+    #[test]
+    fn published_role_table() {
+        use NodeRole::*;
+        for (view, proven, published) in [
+            (Voter, false, Pending),
+            (Learner, false, Pending),
+            (Pending, false, Pending),
+            (Removed, false, Removed),
+            (Voter, true, Voter),
+            (Learner, true, Learner),
+            (Pending, true, Pending),
+            (Removed, true, Removed),
+        ] {
+            assert_eq!(published_role(view, proven), published, "{view:?} {proven}");
+        }
+    }
+
+    #[test]
+    fn contact_proven_table() {
+        use openraft::{RaftMetrics, ServerState};
+        let now = || {
+            openraft::metrics::SerdeInstant::new(
+                <openraft::TokioInstant as openraft::Instant>::now(),
+            )
+        };
+        let m = RaftMetrics::new_initial(1);
+        assert!(!contact_proven(&m), "a fresh node has proven nothing");
+
+        let mut contact = RaftMetrics::new_initial(1);
+        contact.last_leader_contact = Some(now());
+        assert!(contact_proven(&contact));
+
+        let mut acked_follower = RaftMetrics::new_initial(1);
+        acked_follower.last_quorum_acked = Some(now());
+        assert!(
+            !contact_proven(&acked_follower),
+            "a quorum ack counts on a leader only"
+        );
+
+        let mut leader = RaftMetrics::new_initial(1);
+        leader.state = ServerState::Leader;
+        assert!(!contact_proven(&leader), "a leader without a quorum ack");
+        leader.last_quorum_acked = Some(now());
+        assert!(contact_proven(&leader));
     }
 
     #[test]
@@ -721,6 +846,7 @@ mod tests {
             false,
             handle.evicted(),
             EvictionProbe::default(),
+            false,
             cancel.clone(),
         );
         assert_eq!(*role.borrow(), NodeRole::Removed);

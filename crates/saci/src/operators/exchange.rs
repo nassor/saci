@@ -554,4 +554,145 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, (1..=6).collect::<Vec<i64>>());
     }
+
+    #[cfg(feature = "distributed")]
+    fn two_node_ds(
+        r: &Arc<crate::distributed::exchange::ExchangeRouter>,
+        rows: RecordBatch,
+    ) -> Dataset {
+        let mut ds = Dataset::new();
+        ds.insert_resource(DistributedExchangeResource {
+            router: Arc::clone(r),
+            workflow_id: "wf".to_string(),
+        });
+        ds.register_schema("Item", rows.schema()).unwrap();
+        ds.append_record_batch("Item", rows).unwrap();
+        ds
+    }
+
+    #[cfg(feature = "distributed")]
+    fn two_node_mesh() -> Arc<crate::distributed::exchange::ExchangeRouter> {
+        use std::collections::BTreeMap;
+        let mesh = crate::distributed::exchange::InMemoryExchangeMesh::new();
+        let members = BTreeMap::from([
+            (1, "127.0.0.1:9301".to_string()),
+            (2, "127.0.0.1:9302".to_string()),
+        ]);
+        let r1 = mesh.add_router(1, members.clone());
+        mesh.add_router(2, members).register_workflow("wf");
+        r1
+    }
+
+    /// A row too large for one peer frame fails the run instead of
+    /// queueing it.
+    #[cfg(feature = "distributed")]
+    #[tokio::test]
+    async fn exchange_operator_oversized_row_fails_the_run() {
+        let r1 = two_node_mesh();
+        let big = "x".repeat(13 << 20);
+        let sys = ExchangeSystem::in_place("Item", PartitionMode::Broadcast)
+            .unwrap()
+            .with_stage_id("ex_node");
+        let mut ds = two_node_ds(&r1, sample_batch(&[(big.as_str(), 1)]));
+        let err = sys.run(&mut ds).await.unwrap_err();
+        assert!(err.to_string().contains("peer frame limit"), "{err}");
+        assert_eq!(r1.outbox_entries("wf"), 0);
+    }
+
+    #[cfg(feature = "distributed")]
+    #[tokio::test]
+    async fn distributed_run_surfaces_partition_error() {
+        let r1 = two_node_mesh();
+        let sys = ExchangeSystem::in_place(
+            "Item",
+            PartitionMode::Hash {
+                keys: vec!["absent".to_string()],
+            },
+        )
+        .unwrap()
+        .with_stage_id("ex_node");
+        let mut ds = two_node_ds(&r1, sample_batch(&[("a", 1), ("b", 2)]));
+        let err = sys.run(&mut ds).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("partition key column 'absent' not found"),
+            "{err}"
+        );
+    }
+
+    /// A peer batch with an extra column, or a nullable column where this
+    /// node's is required, is dropped alone and logged.
+    #[cfg(all(feature = "distributed", feature = "tracing"))]
+    #[test]
+    fn distributed_exchange_drops_extra_column_and_nullable_into_required() {
+        use std::collections::BTreeMap;
+
+        use crate::distributed::exchange::{InMemoryExchangeMesh, LogCapture};
+
+        let mesh = InMemoryExchangeMesh::new();
+        let r1 = mesh.add_router(1, BTreeMap::from([(1, "127.0.0.1:9301".to_string())]));
+        let sys = ExchangeSystem::in_place(
+            "Item",
+            PartitionMode::Hash {
+                keys: vec!["k".to_string()],
+            },
+        )
+        .unwrap()
+        .with_stage_id("ex_node");
+
+        let extra = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("extra", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["extra"; 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let nullable = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, true),
+                Field::new("v", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![Some("nullable"), None])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let inbox = r1.inbox("wf", "ex_node", "Item");
+        inbox.try_push(extra).unwrap();
+        inbox.try_push(nullable).unwrap();
+
+        let (logs, _guard) = LogCapture::install();
+        let mut ds = two_node_ds(&r1, sample_batch(&[("local", 1)]));
+        sys.run_sync(&mut ds)
+            .expect("runs synchronously")
+            .expect("a mismatched peer batch does not fail the stage");
+
+        let out = ds.batch_named("Item").unwrap();
+        let keys: Vec<&str> = out
+            .column_by_name("k")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(keys, ["local"]);
+        let errors = logs.cluster_lines("ERROR");
+        for rows in ["rows=3", "rows=2"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|l| l.contains("dropped a peer batch") && l.contains(rows)),
+                "{rows}: {errors:?}"
+            );
+        }
+    }
 }

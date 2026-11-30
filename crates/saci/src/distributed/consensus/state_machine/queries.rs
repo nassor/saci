@@ -116,6 +116,70 @@ pub fn read_poisoned_batches(db: &Database) -> SaciResult<Vec<u64>> {
     Ok(read_meta::<Vec<u64>>(db, KEY_SM_POISONED_BATCHES)?.unwrap_or_default())
 }
 
+/// The newest accumulator checkpoint that `instance_id` saved: among the
+/// `ACCUMULATOR_STAGE_SENTINEL` checkpoints whose claim record names
+/// `instance_id`, the claim id with the greatest `(created_at, claim id)`, or
+/// `Ok(None)` when it saved none. Rebalanced shards have no claim record and
+/// never match.
+///
+/// # Errors
+///
+/// Returns an error when the replica cannot be read or a record cannot be
+/// decoded.
+pub fn find_accumulator_chain_head(
+    db: &Database,
+    instance_id: uuid::Uuid,
+) -> SaciResult<Option<uuid::Uuid>> {
+    use crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL;
+
+    let txn = db
+        .begin_read()
+        .map_err(|e| SaciError::generic(format!("redb read txn: {e}")))?;
+    let claims = match txn.open_table(CLAIMS) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(SaciError::generic(format!("open claims: {e}"))),
+    };
+    let checkpoints = match txn.open_table(CHECKPOINTS) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(SaciError::generic(format!("open checkpoints: {e}"))),
+    };
+    let sentinel_be = ACCUMULATOR_STAGE_SENTINEL.to_be_bytes();
+    let mut head: Option<(u64, [u8; 16])> = None;
+    for item in checkpoints
+        .iter()
+        .map_err(|e| SaciError::generic(format!("iter checkpoints: {e}")))?
+    {
+        let (k, v) = item.map_err(|e| SaciError::generic(format!("checkpoints item: {e}")))?;
+        let Ok(key): Result<[u8; 20], _> = k.value().try_into() else {
+            continue;
+        };
+        if key[16..20] != sentinel_be {
+            continue;
+        }
+        let mut claim = [0u8; 16];
+        claim.copy_from_slice(&key[..16]);
+        let Some(rec) = claims
+            .get(claim.as_slice())
+            .map_err(|e| SaciError::generic(format!("get claim: {e}")))?
+            .map(|g| dec::<ClaimRecord>(g.value()))
+            .transpose()?
+        else {
+            continue;
+        };
+        if rec.instance_id != *instance_id.as_bytes() {
+            continue;
+        }
+        let cp: CheckpointRecord = dec(v.value())?;
+        let candidate = (cp.created_at, claim);
+        if head.is_none_or(|h| candidate > h) {
+            head = Some(candidate);
+        }
+    }
+    Ok(head.map(|(_, claim)| uuid::Uuid::from_bytes(claim)))
+}
+
 /// The partition width of the last applied `RebalancePartitions`, or
 /// `Ok(None)` when no rebalance was applied.
 pub fn read_rebalanced_width(db: &Database) -> SaciResult<Option<u32>> {

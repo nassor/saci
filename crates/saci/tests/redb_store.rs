@@ -865,6 +865,9 @@ impl CheckpointStore for RebalancingStore {
             });
         Ok(())
     }
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        self.inner.accumulator_chain_head(instance_id).await
+    }
 }
 
 /// Window accumulator rows in an accumulator checkpoint payload.
@@ -1046,6 +1049,98 @@ async fn runner_chain_survives_run_reentry() {
         accumulator_rows(&shard.payload),
         2,
         "shard 0 holds both batches' rows"
+    );
+}
+
+/// A runner restarted with the same instance id resumes the accumulator chain
+/// the previous runner saved, instead of starting its windows empty.
+#[tokio::test]
+async fn runner_restart_resumes_its_accumulator_chain() {
+    use saci::distributed::KeyPartition;
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+
+    let dir = TempDir::new().expect("tempdir");
+    let wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    register_empty(&wrapped.inner, 1).await;
+    register_empty(&wrapped.inner, 2).await;
+    let instance_id = Uuid::from_u64_pair(7, 1);
+    let config = || RunnerConfig {
+        instance_id,
+        max_batches: Some(1),
+        checkpoint_strategy: CheckpointStrategy::None,
+        dynamic_partition: Some(std::sync::Arc::new(|| Some(KeyPartition::new(0, 1)))),
+        ..Default::default()
+    };
+
+    let (pipeline_a, _) = accumulating_pipeline();
+    let runner_a = DistributedRunner::new(wrapped.clone(), Box::new(pipeline_a), config());
+    let first = tokio::time::timeout(Duration::from_secs(10), runner_a.run(accumulator_world))
+        .await
+        .expect("first run finishes")
+        .expect("first run");
+    assert_eq!(first, 1);
+    drop(runner_a);
+
+    let (pipeline_b, entry_rows) = accumulating_pipeline();
+    let runner_b = DistributedRunner::new(wrapped.clone(), Box::new(pipeline_b), config());
+    let second = tokio::time::timeout(Duration::from_secs(10), runner_b.run(accumulator_world))
+        .await
+        .expect("second run finishes")
+        .expect("second run");
+    assert_eq!(second, 1);
+    assert_eq!(
+        entry_rows.lock().expect("entry rows").as_slice(),
+        &[1],
+        "the restarted runner starts from the accumulator its predecessor saved"
+    );
+}
+
+/// The value of `series` for source `source`, or 0 when the scrape has no
+/// sample.
+fn source_sample(series: &str, source: &str) -> f64 {
+    let text = prometheus::TextEncoder::new()
+        .encode_to_string(&METRICS.gather())
+        .expect("encode prometheus text");
+    let label = format!("source=\"{source}\"");
+    text.lines()
+        .find(|line| line.starts_with(&format!("{series}{{")) && line.contains(&label))
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Accumulator rows a claim restores are state, not input: the source row
+/// count covers only the rows the claim admitted.
+#[tokio::test]
+async fn runner_source_rows_exclude_restored_accumulator_rows() {
+    use saci::distributed::runner::{DistributedRunner, RunnerConfig};
+    use saci::distributed::strategy::CheckpointStrategy;
+
+    let before = source_sample("saci_source_rows_total", "acc-src");
+    let dir = TempDir::new().expect("tempdir");
+    let wrapped = RebalancingStore::new(store(&dir), Rebalance::Never);
+    register_empty(&wrapped.inner, 1).await;
+    register_empty(&wrapped.inner, 2).await;
+    let (pipeline, entry_rows) = accumulating_pipeline();
+    let config = RunnerConfig {
+        processor_id: "acc-src".into(),
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(wrapped.clone(), Box::new(pipeline), config);
+    let processed = tokio::time::timeout(Duration::from_secs(10), runner.run(accumulator_world))
+        .await
+        .expect("run finishes")
+        .expect("run");
+    assert_eq!(processed, 2);
+    assert_eq!(
+        entry_rows.lock().expect("entry rows").as_slice(),
+        &[0, 1],
+        "the second claim restored the first claim's accumulator row"
+    );
+    assert_eq!(
+        source_sample("saci_source_rows_total", "acc-src") - before,
+        0.0
     );
 }
 

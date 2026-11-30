@@ -30,7 +30,9 @@ description: Use when changing, operating, testing or documenting the saci-servi
   `WorkflowRunState`, `WorkflowStatus`, `ServiceLifecycleReport`, `BackfillRequest`,
   `BackfillReport`, `CursorSnapshot`, `WorkflowCursorsReport`, `CursorResetRequest`,
   `CursorResetReport`, and `ReloadReport`, plus the dead letter queue's
-  `DlqSummary`, `DlqGroup`, `DlqTrigger`, `DlqReplayReport` and `DlqReplayRequest`. serde only, so
+  `DlqSummary`, `DlqGroup`, `DlqTrigger`, `DlqReplayReport` and `DlqReplayRequest`, and the cluster
+  control plane's `ClusterMemberWire`, `ClusterMembersResponse`, `ClusterJoinRequest`,
+  `ClusterLeaveRequest`, `ClusterRebalanceRequest` and `ClusterMutationResponse`. serde only, so
   both the host and the browser can compile it: `saci-service-ui` includes the file by
   `#[path = "../../saci/src/inspector_wire.rs"]` instead of depending on `saci`, which cannot
   target wasm32-unknown-unknown with the host features on.
@@ -197,7 +199,15 @@ itself and applied into each node's own redb file.
   (state over the store's cap), logged once per batch as `runner state exceeds the checkpoint
   cap; the batch is retried, not poisoned`, and a stale accumulator refusal
   (`is_stale_accumulator_refusal`, text `accumulator checkpoint refused`), which also clears the
-  in-memory accumulator. At the limit the runner calls `poison_batch`, increments
+  in-memory accumulator. Renewals, saves and the ack go through `retry_leaderless`: a
+  `SaciError::Distributed` (the store maps a leaderless `NoBatchAvailable` to it, and
+  `forward_proposal` a leader it cannot connect to or that closes unanswered, through
+  `send_pooled_rpc`'s `RpcError::unreached`) is retried every `Lease::pause` (250 ms, less for
+  short leases) until the lease deadline, which each renewal moves; the ack first moves it to at
+  least `ACK_RETRY_WINDOW` (30 s) ahead, since the state machine accepts an ack until the sweep
+  reclaims the claim. A save still `Distributed` at the deadline releases without counting, and
+  a failed ack releases (`release_with_log`) and returns `Err`. `progress.releases` holds at most
+  `MAX_TRACKED_RELEASES` (1024) batches. At the limit the runner calls `poison_batch`, increments
   `saci_workflow_batches_poisoned_total` on success and logs `batch poisoned after consecutive
   releases` (or `poison_batch failed; the batch stays claimable`) at `error` on `saci::cluster`.
   An ack clears the count and the backoff.
@@ -284,7 +294,18 @@ replicates:
   in through `driver_config` (`src/service/cluster.rs`) from the `cluster` block.
   `ArrowRaftDriverConfig::membership_change_timeout` (default `MEMBERSHIP_CHANGE_TIMEOUT`, 25 s)
   bounds how long a membership caller waits, and `removal_notice_window` (default
-  `NOTICE_RETRY_WINDOW`, 120 s) how long the leader notifies a removed node. The handle exposes
+  `NOTICE_RETRY_WINDOW`, 120 s) how long the leader notifies a removed node, and
+  `learner_catch_up_timeout` (default `LEARNER_CATCH_UP_TIMEOUT`, 600 s) how long a voter join
+  waits (`Wait::replication` to `replication_lag_threshold`) for the non-blocking `add_learner`'s
+  learner before promoting it. `start` refuses a `membership_change_timeout` not below
+  `PROPOSAL_FORWARD_READ_TIMEOUT` (35 s). `apply_local_join`/`apply_local_leave` validate `addr`
+  (`distributed::peer_addr::validate_peer_addr`, re-exported by `service::config`) and run their
+  preconditions under `MembershipCtx::membership_lock` (held until `add_learner`/
+  `change_membership` returns); `promoting` makes a re-sent voter join wait instead of spawning;
+  a voter `leave` is a `Conflict` unless a majority of the remaining voters has a heartbeat ack
+  within `2 * election_timeout_max`. `await_membership_change` hands the task result through a
+  supervisor, so a dropped caller still logs the failure; `removed_members` reads on
+  `spawn_blocking`. The handle exposes
   `propose`, `app_db`, `metrics`, `initialize`, `spawn_tcp_server`,
   `spawn_tcp_server_with_listener`, `shutdown`, `exchange_router`, `shared_peers`, `evicted`,
   `membership`, `sync_exchange_members` (a no-op once `evicted` is set),
@@ -292,7 +313,9 @@ replicates:
   `voter_partition`: sorted voter ids, `None` for a learner, an absent node or once `evicted` is
   set), `join_member`, `remove_member` and `membership_ctx`. Membership calls return
   `MembershipError` (`NotLeader`, `NoLeader`, `NotMember`, `LastVoter`, `Conflict`, `Timeout`,
-  `Raft`, `Transport`). `join_member`/`remove_member` and the unforwarded `ClusterJoin`/
+  `InProgress`, `InvalidAddr`, `Raft`, `Transport`); openraft's `InProgress`/
+  `UncommittedLeaderLog` map to `InProgress`, which `join_through_seeds` does not treat as an
+  admission. `join_member`/`remove_member` and the unforwarded `ClusterJoin`/
   `ClusterLeave` server arms go through `join_through_leader`/`leave_through_leader`, which run
   `change_with_leader_retry(change_timeout, attempt)`: one `give_up_at` fixed up front and
   handed to every attempt, re-run after `LEADER_RETRY_INTERVAL` (100 ms) on `NoLeader` or
@@ -356,8 +379,10 @@ replicates:
   what a 16 MiB frame carries after base64) before queueing anything, so a batch routes all or
   nothing. `with_max_chunk_bytes` clamps to `1024..=MAX_EXCHANGE_IPC_BYTES`. `shuffle_batch` is
   the synchronous enqueue-then-drain-local form `ExchangeSystem` calls; `ExchangeSystem` aligns
-  each peer batch on its own to the local schema by column name (`evolve_batch`, strict, extra
-  columns dropped) and drops one that does not align, logging `exchange stage dropped a peer
+  each peer batch on its own to the local schema by column name (`evolve_batch`, strict): a peer
+  batch must carry exactly this node's column names and types, in any order, and no nullable
+  column where this node's is required; an extra or missing column drops the batch. It drops one
+  that does not align, logging `exchange stage dropped a peer
   batch whose schema differs from this node's` (`error`, `saci::cluster`, with `stage`,
   `component`, `rows`) and counting `pass_error`, then returns `Ok` with the aligned rows: the
   rows a stage drained were already acknowledged to their senders. Every node of a workflow
@@ -466,11 +491,14 @@ Key types:
   regardless). `validate_peer_addr` refuses leading or trailing whitespace before anything else,
   then a host starting with `[` without a closing `]` around an `Ipv6Addr` (`{addr:?} has an
   unclosed or invalid IPv6 bracket`) and an unbracketed host containing `:` (`{addr:?}: an IPv6
-  host must be bracketed, e.g. [::1]:9000`).
-  `ServiceConfig::validate` then refuses two peers sharing an addr, a `listen_addr` equal to
-  another peer's addr, a listed node whose `listen_addr` differs from its own `ip:port` peer
-  addr (a hostname peer addr is not compared), and a listed node with a hostname peer addr and
-  no `listen_addr`.
+  host must be bracketed, e.g. [::1]:9000`), a port that is not plain digits without a leading
+  zero, and a non-IP host with characters other than ASCII alphanumerics, `.` and `-`.
+  `ServiceConfig::validate` then refuses two peers sharing an addr (compared ignoring ASCII
+  case), a `listen_addr` equal to another peer's addr, a listed node whose `listen_addr` differs
+  from its own `ip:port` peer addr (a hostname peer addr is not compared), a listed node with a
+  hostname peer addr and no `listen_addr`, an enabled `http.bind` sharing the Raft address's
+  port (same IP or either unspecified), `heartbeat_interval_ms 0`, and `election_timeout_ms` at
+  or below `heartbeat_interval_ms` or above `u64::MAX / 2`.
 - `WorkflowSpec`: one or more declared workflows (both standalone and cluster mode allow multiple
   workflows). Declares `codec`, `source` (with optional `on_corrupt` and `schema_evolution`), `wasm`,
   `plugin`, `operator` (`OperatorSpec`), and `sink` nodes (each with a mandatory id and an optional
@@ -650,19 +678,28 @@ Key types:
   address fails at startup. A node whose `listen_addr` is not in `peers` joins through
   `join_through_seeds(seeds, deadline, cancel, join, admitted)` (`SeedJoin { Joined, Cancelled,
   Failed }`): each seed in turn, every attempt under the 30 s deadline and raced against cancel; a
+  `Conflict` answer ends the join at once with `Failed` (start error `dynamic node {id} could not
+  join through any seed: ...`); a
   seed that answers `Timeout` has admitted the node, after which the deadline no longer applies
   and `keep_asking` takes over: every `ADMITTED_RETRY_INTERVAL` (1 s) it first checks `admitted`
   (this node's own view: a leader is known and the node is a voter) and returns `Joined` on it,
   else re-sends the join to the seeds in rotation starting at the one that answered, until `Ok`
   or cancel; a `Conflict` answer ends it with `Failed`. On `Failed` or `Cancelled`
-  `abort_unjoined_start(handle, driver_task, raft_server, data_dir, node_id)` reads the
-  membership first: when it lists the node it writes `bootstrap.lock` and `node-id`, prints
+  `abort_unjoined_start(handle, driver_task, raft_server, data_dir, node_id)` stops the listener
+  and driver, then reads the membership: when it lists the node it writes `bootstrap.lock` and
+  `node-id`, prints
   `[saci cluster] the join was admitted; keeping the raft files` and deletes nothing; otherwise it
-  stops the driver and deletes `raft-log.redb` and `cluster-app.redb` when no `bootstrap.lock`
-  exists, so the next start passes `validate_data_dir`. `bootstrap.lock` and `node-id` are
+  deletes `raft-log.redb` and `cluster-app.redb` when no `bootstrap.lock`
+  exists, so the next start passes `validate_data_dir`. Every dynamic joiner also runs
+  `promote_joined_learner`, which re-sends a voter `join_member` while its role is `Learner`
+  (a learner admitted before a failed start) and returns on `Voter`, `Removed` or a `Conflict`
+  (logged `dynamic node {id} is a learner and cannot be promoted`). `mark_joined_when_led` takes
+  the role receiver and returns without writing once the node is `Removed`. `bootstrap.lock` and `node-id` are
   written on **every** node once it first reports a leader, which is what makes a follower's own
   restart pass `validate_data_dir`. `ClusterController` exposes `members`, `join`, `leave`,
-  `rebalance(Vec<Uuid>)`, `exchange_router` and `instance_id` (one `Uuid::now_v7` per process,
+  `rebalance(Vec<Uuid>)` (width from `rebalance_width`: the local voter count on the leader, the
+  leader's `request_membership` view on a follower, else `SaciError::Distributed`, HTTP 503),
+  `exchange_router` and `instance_id` (`Uuid::from_u64_pair(NODE_INSTANCE_TAG, node.id)`, stable across restarts,
   the registered-batch runner's `RunnerConfig::instance_id`, reported by
   `GET /api/cluster/members`). `service/cluster/membership.rs` holds `NodeRole { Pending,
   Learner, Voter, Removed }`, `node_role` (voter, else learner, else `Removed` once the node was
@@ -673,7 +710,12 @@ Key types:
   its leader at startup), `RebalanceGate`, `eviction_confirmed`, `EvictionProbe { after,
   interval }` (default `EVICTION_PROBE_AFTER` 10 s, `EVICTION_PROBE_INTERVAL` 5 s, both private),
   `probe_due`, `eviction_verdict`, and
-  `spawn_membership_watcher(.., probe: EvictionProbe)`, spawned unconditionally and held in an
+  `contact_proven(&RaftMetrics)` (`last_leader_contact` set, or leader with
+  `last_quorum_acked`, or leader as the only voter), `published_role(view, proven)` (an unproven
+  `Voter`/`Learner` publishes `Pending`, so a restarted node runs nothing until the leader
+  replicates to it; `proven` latches in the watcher),
+  `spawn_membership_watcher(.., probe: EvictionProbe, had_marker)` (`had_marker` =
+  `bootstrap.lock` existed at start), spawned unconditionally and held in an
   `AbortOnDropHandle`: every 500 ms it resyncs the exchange ring
   when voters or addresses change (skipped once `evicted` is set, so the ring a notice installed
   stays), publishes the role on a `watch`, and, under `auto_rebalance` on the leader, runs the
@@ -682,7 +724,9 @@ Key types:
   (`SaciError::Configuration`, logged `auto-rebalance refused; not retrying until the voter
   count changes` at `error`) and backs other failures off 1 s doubling to
   60 s (`auto-rebalance failed; retrying with backoff` at `warn`, first failure only), both on
-  `saci::cluster`. `probe_due(role, leaderless_for, since_last_probe, cfg)`: a `Voter` probes
+  `saci::cluster`. `probe_due(role, leaderless_for, since_last_probe, cfg, had_marker)` (given the role of the
+  node's own view, not the published one): a `Pending` node with `had_marker` probes every
+  `cfg.after`; a `Voter` probes
   once leaderless for `cfg.after`, then every `cfg.interval`; a `Learner` every `cfg.after`
   whatever it sees of a leader. The probe sends `MembershipQuery` to every other voter at once
   (`join_all`) and `eviction_verdict(replies, asked, node_id)` answers `Some` only when more than
@@ -713,15 +757,24 @@ Key types:
   skips links into and runs no processor that `feeds_exchange` (computed in `from_built` in
   reverse topological order: an outbound `partition_by` edge, an `operator:exchange`/
   `repartition`/`shuffle` connector, a `native` runtime, or a processor downstream that feeds it)
-  and no `entry_point` processor (one no edge targets); every other processor and every sink
+  and no `entry_point` processor (one no edge targets), except a `local_exchange` operator (an
+  `operator:exchange`/`repartition`/`shuffle` node whose every edge has no `partition_by` and
+  targets a sink or a non-feeder) while `has_pending_for_processor` holds rows for it, since only
+  it drains that inbox; every other processor and every sink
   link still moves, and a drain pass ignores the limit. An entry-point processor runs on every
   non-drain pass, rows or not, and returns `ProcessorRun::Idle` when it delivered nothing, so an
-  idle generator does not spin the loop. A non-drain pass flushes through `kick_flush`, which
-  spawns `flush_outbox` into `flush_task` (an `AbortOnDropHandle`) when none is running, so a
-  frozen peer never blocks the pass; a drain pass awaits `flush` under the drain deadline, and
-  `run` awaits the held task under `timeout_at(deadline)` before the drain loop. The runner
+  idle generator does not spin the loop. Every pass, drain passes included, flushes through
+  `kick_flush`, which spawns `flush_outbox` into `flush_task` (an `AbortOnDropHandle`) when none
+  is running, so a frozen peer never blocks a pass or uses up the drain budget; the drain loop's
+  no-progress sleep waits for the background send, and `finish` aborts what is left. `kick_flush` and
+  `finish` first reap a finished `flush_task` with `now_or_never` and log a `JoinError` as
+  `exchange flush task failed` (`error`, `saci::cluster`). `interrupt` and the drain deadline
+  are checked only before a processor run starts; a started `run_batch` is never dropped (a
+  native stage holds the dataset in `spawn_blocking`). The cluster DAG records no processor
+  series itself (the runtime does, as in standalone). A peer slice for a sink whose component
+  differs from the edge's is refused through `fan-out append error (continuing)`. The runner
   counts and continues past source, processor and append errors (`fan-out append error
-  (continuing)` at `warn` on the module target); a batch it cannot partition (`exchange
+  (continuing)` at `warn` on `saci::cluster`); a batch it cannot partition (`exchange
   partition error (dropping the batch)`, `warn`, `saci::cluster`, with `rows`) and an edge with
   `partition_by` that collected more than one component (`partitioned link carries more than
   one component (dropping the batch)`, `warn`, `saci::cluster`, with `components`; validation
@@ -734,7 +787,10 @@ Key types:
   router, drains for up to `DRAIN_BUDGET` (10 s) without replaying dead letters, finishes sinks,
   and finishes sources only when everything drained (else it logs `undelivered rows at shutdown;
   sources not finished` at `error` on `saci::cluster` with `outbox_rows`, `inbox_rows` and
-  `in_memory_rows`, so the input is read again on the next start). On `NodeRole::Removed`
+  `in_memory_rows`, so the input is read again on the next start; when everything drained but
+  `flush_and_finish_all` reports a sink that failed `finish`, it logs `sink finish failed at
+  shutdown; sources not finished`, `error`, `saci::cluster`, and drops the sources unfinished).
+  On `NodeRole::Removed`
   the node logs `node {id} was removed from cluster membership; draining and stopping` (`warn`,
   `saci::cluster`), writes `removed.lock`, drains, and `serve` exits clean. `validate_data_dir`
   refuses that directory with `data_dir {dir:?} belongs to a node that was removed from the
@@ -742,13 +798,21 @@ Key types:
   node.id`. Cluster HTTP routes
   (`src/service/http/cluster.rs`): `GET /api/cluster/members` is always mounted in cluster
   mode (503 before the controller is set) and carries `poisoned_batches` (from
-  `RedbSharedStore::poisoned_batches` on the local replica, empty on a read error), which
+  `ClusterController::poisoned_batches`, a `spawn_blocking` read of the local replica, empty
+  on a read error; every handler awaits it before building the answer) and no
+  `partition_ordinal` once `ClusterController::is_evicted`, which
   `print_members` prints as `  poisoned batches: 3, 7`; `POST /api/cluster/{join,leave,rebalance}` only when
-  `ServiceState::cluster_control` (from `http.control`); `MembershipError` maps to 404
-  `NotMember`, 400 `LastVoter`, 409 `Conflict`, 503 `NoLeader`, 504 `Timeout`, 502 otherwise;
-  a bad join `addr` or a non-UUID instance id is 400, axum answers 400 for invalid JSON, 415
-  without `content-type: application/json` and 422 for JSON missing the fields, and an empty
-  `rebalance` body is `{}`; `rebalance` answers 409 for
+  `ServiceState::cluster_control` (from `http.control`; both it and `ServiceState::cluster`, a
+  `ClusterSlot` that `run_cluster_workflows` fills, exist in every build); `MembershipError` maps to 404
+  `NotMember`, 400 `LastVoter`, 409 `Conflict`, 503 `NoLeader`, 504 `Timeout` and `InProgress`, 400 `InvalidAddr`, 502 otherwise;
+  a bad join `addr` or a non-UUID instance id is 400; a join for a node id and address the
+  membership does not list first probes `request_membership(addr)` for 5 s and answers 400
+  `nothing answers the SACI peer protocol` on failure; the three request structs are
+  `deny_unknown_fields`; for join/leave axum answers 400 for invalid JSON, 415 without
+  `content-type: application/json` and 422 for JSON missing or adding fields; `rebalance`
+  reads raw bytes: empty is `{}`, a body without a JSON `content-type` is 415, a bad or
+  unknown-field body 400, and it answers 504 when the rebalance takes over 25 s
+  (`answer_rebalance`), 409 for
   `SaciError::Configuration` (refused), 503 for `SaciError::Distributed` (no leader, or
   leadership moved during a forward), 500
   otherwise; the router's 35 s timeout answers 408, which the CLI reports like its own client
@@ -1169,7 +1233,8 @@ bind a handle (`WorkflowMetrics`, `SourceMetrics`, `ProcessorMetrics`, `SinkMetr
 `&'static Instruments` and one `[KeyValue; 1]`, so a write builds no attribute. With `metrics` off
 each handle is a zero-sized type with the same `#[inline]` empty methods, the dual-impl shape of
 `crates/saci/src/connector/postgresql/metrics.rs`. A handle is bound once per node: the standalone
-and stream runners bind one per node beside `ids`, `DistributedRunner::new` binds its workflow and
+and stream runners bind one per node beside `ids`, `ClusterDagWorkflow::from_built` binds its
+workflow handle and, through the same `Nodes::from_built`, one per node, `DistributedRunner::new` binds its workflow and
 source handles, `Healer` in `src/service/heal.rs` binds the healed node's, `DeadLetterQueue` binds
 its workflow's and one per sink a letter names, and `WasmPipelineRuntime::with_identity(workflow_id,
 processor_id)` and `NativePluginRuntime::with_identity` bind the processor handle (set by

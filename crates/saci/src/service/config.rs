@@ -25,10 +25,12 @@
 //! [`WorkflowSpec`].
 //!
 //! Cluster mode instead sets `mode "cluster"` and a `cluster { }` block: one
-//! `peer` node (`id`, `addr`) per cluster member, `bootstrap` on the first
-//! node, and the timing keys. It takes no `run` node and no `store` block:
-//! cluster state is the raft-replicated `cluster-app.redb` under
-//! `node.data_dir`. A cluster-mode workflow is either a DAG with at least one
+//! `peer` node (`id`, `addr`) per initial member, `bootstrap` on the first
+//! node, the Raft timing keys, `listen_addr` for a node that joins later and
+//! is not in the `peer` list (that list is then its seed list), and
+//! `auto_rebalance`. See [`ClusterConfig`]. It takes no `run` node and no
+//! `store` block: cluster state is the raft-replicated `cluster-app.redb`
+//! under `node.data_dir`. A cluster-mode workflow is either a DAG with at least one
 //! source, which every voter reads independently, or a registered-batch
 //! workflow: exactly one `wasm` or `plugin` node and no source, sink, link or
 //! operator, which the distributed runner drives from `PartitionSource`
@@ -506,7 +508,10 @@ impl ServiceConfig {
             }
 
             for (i, a) in config.peers.iter().enumerate() {
-                if let Some(b) = config.peers[i + 1..].iter().find(|b| b.addr == a.addr) {
+                if let Some(b) = config.peers[i + 1..]
+                    .iter()
+                    .find(|b| b.addr.eq_ignore_ascii_case(&a.addr))
+                {
                     return Err(SaciError::configuration(format!(
                         "cluster peers id={} and id={} share addr {:?}",
                         a.id, b.id, a.addr
@@ -560,6 +565,46 @@ impl ServiceConfig {
                         "node id {node_id} is not listed in cluster.peers and cluster.listen_addr is not set"
                     )));
                 }
+            }
+
+            let raft_addr = config
+                .listen_addr
+                .as_deref()
+                .or_else(|| own_peer.map(|p| p.addr.as_str()));
+            if self.http.enabled
+                && let Some(raft_addr) = raft_addr
+                && let Ok(raft) = raft_addr.parse::<SocketAddr>()
+                && let Ok(http) = self.http.bind.parse::<SocketAddr>()
+                && http.port() == raft.port()
+                && (http.ip() == raft.ip()
+                    || http.ip().is_unspecified()
+                    || raft.ip().is_unspecified())
+            {
+                return Err(SaciError::configuration(format!(
+                    "http.bind {:?} and this node's cluster address {raft_addr:?} share port {}; \
+                     the HTTP control plane and the Raft peer port need different ports",
+                    self.http.bind,
+                    http.port()
+                )));
+            }
+
+            if config.heartbeat_interval_ms == 0 {
+                return Err(SaciError::configuration(
+                    "cluster.heartbeat_interval_ms must be at least 1",
+                ));
+            }
+            if config.election_timeout_ms <= config.heartbeat_interval_ms {
+                return Err(SaciError::configuration(format!(
+                    "cluster.election_timeout_ms ({}) must be greater than heartbeat_interval_ms \
+                     ({}); openraft refuses an election timeout at or below the heartbeat",
+                    config.election_timeout_ms, config.heartbeat_interval_ms
+                )));
+            }
+            if config.election_timeout_ms > u64::MAX / 2 {
+                return Err(SaciError::configuration(format!(
+                    "cluster.election_timeout_ms ({}) is too large; the election ceiling is twice it",
+                    config.election_timeout_ms
+                )));
             }
 
             let min_lease = config.election_timeout_ms.saturating_mul(3);
@@ -970,6 +1015,16 @@ node id=1 data_dir="/tmp/saci"
             err.contains("workflow"),
             "error should name the missing field: {err}"
         );
+    }
+
+    #[test]
+    fn cluster_block_without_peer_names_the_missing_field() {
+        let raw = format!(
+            "mode \"cluster\"\nnode id=1 data_dir=\"/tmp/saci-test\"\ncluster {{\n    \
+             bootstrap #true\n}}\n{TRIVIAL_WORKFLOW}"
+        );
+        let err = parse(&raw).expect_err("a cluster block without peer must not parse");
+        assert!(err.contains("missing field `peer`"), "got: {err}");
     }
 
     #[test]
@@ -1390,6 +1445,34 @@ workflow "w" {
         assert!(
             message.contains("--features service-cluster"),
             "the refusal must name the flag that would run it: {message}"
+        );
+    }
+
+    /// A cluster config that also needs other absent hosts (here a windowed
+    /// `wasm` node) names `service-cluster` first: no other flag would let
+    /// this binary run it.
+    #[cfg(not(feature = "service-cluster"))]
+    #[test]
+    fn cluster_window_config_names_service_cluster_first() {
+        let raw = workflow_kdl(
+            r#"
+wasm "aggregate" path="aggregate.wasm" {
+    window kind="tumbling" size_ms=30000 time_field="timestamp_ms"
+}
+"#,
+        )
+        .replace(
+            "mode \"standalone\"",
+            "mode \"cluster\"\ncluster {\n    bootstrap #true\n    peer id=1 addr=\"127.0.0.1:9000\"\n}",
+        );
+        let cfg = parse(&raw).expect("a cluster config parses in every build");
+        let message = crate::service::validation::validate_build_capabilities(&cfg)
+            .expect_err("a binary with no Raft stack must refuse mode cluster")
+            .message()
+            .to_string();
+        assert!(
+            message.contains("--features service-cluster"),
+            "the cluster refusal comes first: {message}"
         );
     }
 
@@ -2052,6 +2135,47 @@ cluster {
             err.contains("cluster peers id=1 and id=2 share addr \"127.0.0.1:9000\""),
             "{err}"
         );
+    }
+
+    #[test]
+    fn duplicate_peer_addr_differing_in_case_is_refused() {
+        let err = cluster_refusal(
+            1,
+            "bootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"\npeer id=2 addr=\"Node-2:9000\"\npeer id=3 addr=\"node-2:9000\"",
+        );
+        assert!(
+            err.contains("cluster peers id=2 and id=3 share addr \"Node-2:9000\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn raft_timing_cross_checks_are_refused() {
+        let peer = "bootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"";
+        let err = cluster_refusal(
+            1,
+            &format!(
+                "{peer}\nelection_timeout_ms 300\nheartbeat_interval_ms 300\nlease_ttl_ms 30000"
+            ),
+        );
+        assert!(
+            err.contains("must be greater than heartbeat_interval_ms (300)"),
+            "{err}"
+        );
+        let err = cluster_refusal(1, &format!("{peer}\nheartbeat_interval_ms 0"));
+        assert!(err.contains("must be at least 1"), "{err}");
+    }
+
+    #[test]
+    fn http_bind_sharing_the_raft_port_is_refused() {
+        let err = cluster_doc("http bind=\"0.0.0.0:9000\"", DAG_WORKFLOW)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("share port 9000"), "{err}");
+        cluster_doc("http bind=\"127.0.0.1:9001\"", DAG_WORKFLOW)
+            .validate()
+            .expect("a distinct HTTP port is accepted");
     }
 
     #[test]

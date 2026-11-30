@@ -222,53 +222,7 @@ pub struct PeerSpec {
     pub addr: String,
 }
 
-/// Check that `addr` is one a peer can dial: `host:port` with no leading or
-/// trailing whitespace, a non-empty host, a port from 1 to 65535, an IPv6
-/// host written in closed brackets around a valid address (`[::1]:9000`), and
-/// a host that is not an unspecified IP (`0.0.0.0`, `::`), which binds every
-/// interface but reaches none.
-///
-/// # Errors
-///
-/// A message naming the part of `addr` that is wrong.
-pub(crate) fn validate_peer_addr(addr: &str) -> Result<(), String> {
-    if addr != addr.trim() {
-        return Err(format!("{addr:?} has leading or trailing whitespace"));
-    }
-    let Some((host, port)) = addr.rsplit_once(':') else {
-        return Err(format!("{addr:?} has no port; expected host:port"));
-    };
-    let host = match host.strip_prefix('[') {
-        Some(inner) => match inner.strip_suffix(']') {
-            Some(ip) if ip.parse::<std::net::Ipv6Addr>().is_ok() => ip,
-            _ => return Err(format!("{addr:?} has an unclosed or invalid IPv6 bracket")),
-        },
-        None if host.contains(':') => {
-            return Err(format!(
-                "{addr:?}: an IPv6 host must be bracketed, e.g. [::1]:9000"
-            ));
-        }
-        None => host,
-    };
-    if host.is_empty() {
-        return Err(format!("{addr:?} has an empty host; expected host:port"));
-    }
-    match port.parse::<u16>() {
-        Ok(0) | Err(_) => {
-            return Err(format!("{addr:?} has port {port:?}; expected 1 to 65535"));
-        }
-        Ok(_) => {}
-    }
-    if host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_unspecified())
-    {
-        return Err(format!(
-            "{addr:?} is an unspecified address, which peers cannot dial"
-        ));
-    }
-    Ok(())
-}
+pub(crate) use crate::distributed::peer_addr::validate_peer_addr;
 
 fn default_election_timeout() -> u64 {
     1_500
@@ -310,7 +264,11 @@ fn is_default_lease_ttl(value: &u64) -> bool {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
-    /// All peers in the cluster, including this node. One `peer` node each.
+    /// The cluster's peers, one `peer` node (`id`, `addr`) each. On a listed
+    /// node the list is the initial voter set and must include this node; on
+    /// a dynamic joiner (`node.id` not listed) it is the seed list the node
+    /// asks to admit it. `addr` is the peer (Raft and exchange) address, not
+    /// the HTTP port. Ids and addresses must be unique.
     #[serde(rename = "peer", deserialize_with = "one_or_many")]
     pub peers: Vec<PeerSpec>,
     /// Bootstrap a fresh cluster when `data_dir` is empty.
@@ -335,7 +293,9 @@ pub struct ClusterConfig {
         skip_serializing_if = "is_default_lease_ttl"
     )]
     pub lease_ttl_ms: u64,
-    /// Raft election timeout in milliseconds.
+    /// Raft election timeout in milliseconds: the lower bound of the
+    /// randomised timeout, whose upper bound is twice it. Must be greater than
+    /// `heartbeat_interval_ms`.
     #[serde(
         default = "default_election_timeout",
         skip_serializing_if = "is_default_election_timeout"
@@ -355,12 +315,15 @@ pub struct ClusterConfig {
         skip_serializing_if = "is_default_snapshot_log_interval"
     )]
     pub snapshot_log_interval: u64,
-    /// Optional Raft listen socket address for nodes joining an existing
-    /// cluster dynamically when not listed in the initial `peer` table.
+    /// The `ip:port` this node binds and advertises as its peer address. Set
+    /// it on a dynamic joiner, which is not in the `peer` list, or when this
+    /// node's own `peer` addr is not an `ip:port`. When the node is also
+    /// listed, both addresses must be the same socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
-    /// Automatically rebalance partition claims and window accumulator shards
-    /// when Raft membership changes (defaults to `true`).
+    /// On the leader, re-shard window accumulators to the voter count after
+    /// each membership change (defaults to `true`). With it off, run
+    /// `cluster rebalance` by hand.
     #[serde(
         default = "default_auto_rebalance",
         deserialize_with = "de_bool_flexible",
@@ -633,39 +596,5 @@ cluster {{
             .to_kdl()
             .expect("writes");
         assert!(!auto(&off_written), "#false survives a round trip");
-    }
-
-    #[test]
-    fn validate_peer_addr_refusals() {
-        for addr in [
-            ":9000",
-            "[]:9000",
-            "h:0",
-            "h:70000",
-            "0.0.0.0:9000",
-            "[::]:9000",
-            " h:1",
-            "h:1 ",
-            "[::1:9000",
-            "::1:9000",
-            "[node]:9000",
-        ] {
-            assert!(validate_peer_addr(addr).is_err(), "{addr:?} is refused");
-        }
-        assert_eq!(
-            validate_peer_addr(" h:1").unwrap_err(),
-            "\" h:1\" has leading or trailing whitespace"
-        );
-        assert_eq!(
-            validate_peer_addr("[::1:9000").unwrap_err(),
-            "\"[::1:9000\" has an unclosed or invalid IPv6 bracket"
-        );
-        assert_eq!(
-            validate_peer_addr("::1:9000").unwrap_err(),
-            "\"::1:9000\": an IPv6 host must be bracketed, e.g. [::1]:9000"
-        );
-        for addr in ["[::1]:9000", "node-1:9000"] {
-            assert_eq!(validate_peer_addr(addr), Ok(()), "{addr:?} is accepted");
-        }
     }
 }

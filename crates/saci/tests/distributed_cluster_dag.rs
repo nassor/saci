@@ -350,7 +350,7 @@ impl Connector for TestConnector {
 
 // ── Cluster scaffolding ───────────────────────────────────────────────────────
 
-type Slot = Arc<OnceLock<Arc<ClusterController>>>;
+type Slot = saci::service::ClusterSlot;
 
 /// One node's `cluster` block.
 struct NodeSpec<'a> {
@@ -440,17 +440,42 @@ workflow "w" {
 }
 "#;
 
-/// `N` distinct loopback addresses: every listener is bound before any is
-/// dropped, so the OS cannot hand one port out twice.
+/// First port and size of the range [`reserve_ports`] draws from. The range
+/// sits below every common ephemeral range (Linux starts at 32768, macOS at
+/// 49152), so no port the OS assigns to a `:0` bind or to an outgoing
+/// connection can take a reserved port before its node binds it.
+const RESERVED_PORT_BASE: u64 = 20_000;
+const RESERVED_PORT_SPAN: u64 = 12_000;
+
+/// `N` distinct loopback addresses below the ephemeral range. Candidates start
+/// at an offset derived from the process id, so test processes running at
+/// once draw from different places, and continue across calls, so a later
+/// call never hands out a port an earlier one reserved for a node that has not
+/// bound it yet. A candidate is kept only when it binds, and every listener is
+/// held until all `N` are found.
 fn reserve_ports<const N: usize>() -> [SocketAddr; N] {
-    let listeners: [std::net::TcpListener; N] = std::array::from_fn(|_| {
-        std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port")
-    });
-    let addrs = listeners
-        .each_ref()
-        .map(|l| l.local_addr().expect("local_addr"));
-    let distinct: BTreeSet<SocketAddr> = addrs.iter().copied().collect();
-    assert_eq!(distinct.len(), N, "one port handed out twice: {addrs:?}");
+    static NEXT_CANDIDATE: AtomicU64 = AtomicU64::new(0);
+    let offset = u64::from(std::process::id()) * 7919;
+    let mut listeners = Vec::with_capacity(N);
+    for _ in 0..RESERVED_PORT_SPAN {
+        if listeners.len() == N {
+            break;
+        }
+        let k = NEXT_CANDIDATE.fetch_add(1, Ordering::Relaxed);
+        let port = RESERVED_PORT_BASE + (offset + k) % RESERVED_PORT_SPAN;
+        let port = u16::try_from(port).expect("reserved range fits a port");
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            listeners.push(listener);
+        }
+    }
+    assert_eq!(
+        listeners.len(),
+        N,
+        "only {} of {N} ports in {RESERVED_PORT_BASE}..{} bind",
+        listeners.len(),
+        RESERVED_PORT_BASE + RESERVED_PORT_SPAN
+    );
+    let addrs = std::array::from_fn(|i| listeners[i].local_addr().expect("local_addr"));
     drop(listeners);
     addrs
 }
@@ -458,8 +483,13 @@ fn reserve_ports<const N: usize>() -> [SocketAddr; N] {
 #[test]
 fn reserve_ports_returns_distinct_ports() {
     let addrs = reserve_ports::<16>();
-    let distinct: BTreeSet<SocketAddr> = addrs.iter().copied().collect();
-    assert_eq!(distinct.len(), addrs.len(), "{addrs:?}");
+    let later = reserve_ports::<4>();
+    let distinct: BTreeSet<SocketAddr> = addrs.iter().chain(&later).copied().collect();
+    assert_eq!(distinct.len(), 20, "{addrs:?} {later:?}");
+    for addr in addrs.iter().chain(&later) {
+        assert!(addr.port() < 32768, "{addr} is in the ephemeral range");
+        std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("{addr} does not bind: {e}"));
+    }
 }
 
 fn peers(ids_and_addrs: &[SocketAddr]) -> Vec<(u64, SocketAddr)> {
@@ -638,7 +668,7 @@ async fn serve_http(node_id: u64, slot: &Slot) -> (String, tokio::task::JoinHand
         .await
         .expect("bind http");
     let addr = listener.local_addr().expect("http addr");
-    let router = build_router(test_service_state(node_id, Arc::clone(slot)));
+    let router = build_router(test_service_state(node_id, slot.clone()));
     let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (format!("http://{addr}"), handle)
 }
@@ -705,6 +735,7 @@ async fn try_start_driver_on(
             snapshot_log_interval: opts.snapshot_log_interval,
             membership_change_timeout: opts.membership_change_timeout,
             removal_notice_window: opts.removal_notice_window,
+            ..ArrowRaftDriverConfig::default()
         },
         dir.join("raft-log.redb"),
         dir.join("app.redb"),
@@ -828,7 +859,7 @@ workflow "orders_dag" {
         config mode="hash" keys="customer_id"
     }
     sink "out" connector="test-sink" component="Order"
-    link from="src" to="filt" partition_by="customer_id"
+    link from="src" to="filt"
     link from="filt" to="shuf"
     link from="shuf" to="out"
 }
@@ -871,7 +902,7 @@ workflow "aux_bridge" {
     let built2 = build(input2.clone(), &out2, &cfg2);
     assert_eq!(built1.len(), 2);
     assert_eq!(built1[0].nodes.len(), 4);
-    assert!(built1[0].nodes[0].downstream[0].partition_by.is_some());
+    assert!(built1[0].nodes[0].downstream[0].partition_by.is_none());
 
     let cancel = CancellationToken::new();
     let slot1 = Slot::default();
@@ -886,9 +917,14 @@ workflow "aux_bridge" {
         let ctrl2 = controller(&slot2, 2).await;
         assert_eq!(voter_ids(&ctrl1), vec![1, 2]);
 
-        // A node whose input held a key its peer owns sent rows over the wire.
+        // A node whose input held a key its peer owns sent rows over the wire:
+        // only the exchange operator moves rows between the nodes.
         let peer_owned =
             |rows: &[(&str, i64)], own: u32| rows.iter().any(|r| owner_of(r.0, 2) != own);
+        assert!(
+            peer_owned(&input1, 0) || peer_owned(&input2, 1),
+            "no row needs the exchange operator"
+        );
         if peer_owned(&input1, 0) {
             assert!(ctrl1.exchange_router().stats().rows_sent > 0);
         }
@@ -901,11 +937,11 @@ workflow "aux_bridge" {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(built1, &cfg1, cancel.clone(), Some(Arc::clone(&slot1)))
+            run_cluster_workflows(built1, &cfg1, cancel.clone(), Some(slot1.clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(built2, &cfg2, cancel.clone(), Some(Arc::clone(&slot2)))
+            run_cluster_workflows(built2, &cfg2, cancel.clone(), Some(slot2.clone()))
         ),
         scenario,
     );
@@ -1048,6 +1084,12 @@ async fn tcp_exchange_shuffles_gt_1mib_batch_bypassing_raft() {
     );
     assert_eq!(local_keys.len() + remote_keys.len(), 16);
 
+    // The remote slice alone must span several 4 MiB exchange chunks, or the
+    // frame assertions below prove nothing.
+    assert!(
+        remote_rows * 1024 > 4 * 1024 * 1024,
+        "remote slice of {remote_rows} rows fits one chunk"
+    );
     let stats = r2.stats();
     assert!(
         stats.batches_received > 1,
@@ -1145,7 +1187,9 @@ async fn cluster_dag_shuffle_peer_restart_preserves_rows() {
     let out1 = Collected::default();
     let out2 = Collected::default();
     let source = VecSource::paced(one_row_batches(0..ROWS), Duration::from_millis(10));
+    let popped = Arc::clone(&source.popped);
     let node1_workflow = partitioned_workflow(source, &out1);
+    let restart = tokio::sync::Notify::new();
 
     let cancel1 = CancellationToken::new();
     let first_run = CancellationToken::new();
@@ -1163,6 +1207,7 @@ async fn cluster_dag_shuffle_peer_restart_preserves_rows() {
             ),
         )
         .await;
+        restart.notified().await;
         fail_fast(
             "node 2 (restart)",
             run_cluster_workflows(
@@ -1188,6 +1233,16 @@ async fn cluster_dag_shuffle_peer_restart_preserves_rows() {
             || ctrl1.exchange_router().stats().outbox_entries > 0,
         )
         .await;
+        // Node 1's source pauses while rows wait for the stopped peer.
+        let held_at = popped.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let read = popped.load(Ordering::SeqCst);
+        assert!(
+            read <= held_at + 1,
+            "node 1 read {} batches while its peer was down",
+            read - held_at
+        );
+        restart.notify_one();
         let all: Vec<i64> = (0..ROWS).collect();
         wait_until(
             "every row after node 2 restarted",
@@ -1212,7 +1267,7 @@ async fn cluster_dag_shuffle_peer_restart_preserves_rows() {
                 vec![node1_workflow],
                 &cfg1,
                 cancel1.clone(),
-                Some(Arc::clone(&slot1))
+                Some(slot1.clone())
             )
         ),
         node2,
@@ -1220,7 +1275,23 @@ async fn cluster_dag_shuffle_peer_restart_preserves_rows() {
     );
 
     let on_node1 = int_column(&out1, "amount");
+    let on_node2 = int_column(&out2, "amount");
+    for (ordinal, seen) in [&on_node1, &on_node2].into_iter().enumerate() {
+        for id in seen {
+            assert_eq!(
+                owner_of(&format!("c{id}"), 2),
+                ordinal as u32,
+                "row {id} reached a node that does not own it"
+            );
+        }
+    }
     for id in 0..ROWS {
+        let copies = on_node1
+            .iter()
+            .chain(&on_node2)
+            .filter(|v| **v == id)
+            .count();
+        assert!(copies <= 2, "row {id} arrived {copies} times");
         if owner_of(&format!("c{id}"), 2) == 0 {
             assert_eq!(
                 on_node1.iter().filter(|v| **v == id).count(),
@@ -1308,7 +1379,7 @@ async fn join_during_streaming_dag_conserves_rows() {
                 vec![partitioned_workflow(source, &outs[0])],
                 &cfg1,
                 cancel.clone(),
-                Some(Arc::clone(&slot1))
+                Some(slot1.clone())
             )
         ),
         fail_fast(
@@ -1638,6 +1709,91 @@ async fn seed_departed_claim(
     (claim, old_instance)
 }
 
+/// A dynamic joiner the leader committed as a learner before its start
+/// failed keeps its files, and its next start asks for the promotion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admitted_learner_joiner_is_promoted_on_restart() {
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let [a1] = reserve_ports::<1>();
+    let ring = peers(&[a1]);
+    let cfg1 = NodeSpec::listed(1, dir1.path(), &ring).config();
+    let slot1 = Slot::default();
+    let cancel = CancellationToken::new();
+
+    let node1 = fail_fast(
+        "node 1",
+        run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot1.clone())),
+    );
+    let scenario = async {
+        let ctrl1 = controller(&slot1, 1).await;
+        agreed_leader(&[&ctrl1]).await;
+
+        // Node 2 is committed as a learner, then stops as a failed start would.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raft");
+        let addr2 = listener.local_addr().expect("raft addr");
+        let d2 = try_start_driver_on(
+            2,
+            dir2.path(),
+            listener,
+            HashMap::from([(1, a1.to_string()), (2, addr2.to_string())]),
+            DriverOpts::default(),
+        )
+        .await
+        .expect("start node 2's driver");
+        ctrl1
+            .join(2, addr2.to_string(), false)
+            .await
+            .expect("learner join");
+        wait_until("node 2 as a learner on both nodes", SETTLE, || {
+            d2.handle
+                .membership()
+                .learners
+                .iter()
+                .any(|(id, _)| *id == 2)
+                && ctrl1.members().learners.iter().any(|(id, _)| *id == 2)
+        })
+        .await;
+        d2.stop().await;
+        // The test driver names its state machine file differently.
+        std::fs::rename(
+            dir2.path().join("app.redb"),
+            dir2.path().join("cluster-app.redb"),
+        )
+        .unwrap();
+        std::fs::write(dir2.path().join("bootstrap.lock"), "joined").unwrap();
+        std::fs::write(dir2.path().join("node-id"), "2").unwrap();
+
+        let cfg2 = NodeSpec::joiner(2, dir2.path(), addr2, &ring).config();
+        let node2 = async {
+            let deadline = Instant::now() + SETTLE;
+            loop {
+                match run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), None).await {
+                    Ok(stats) => break stats,
+                    Err(e)
+                        if e.to_string().contains("ArrowRaftDriver::start failed")
+                            && Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(e) => panic!("node 2 runner failed: {e}"),
+                }
+            }
+        };
+        let promoted = async {
+            wait_until("node 2 promoted to a voter", SETTLE, || {
+                voter_ids(&ctrl1).contains(&2)
+            })
+            .await;
+            cancel.cancel();
+        };
+        tokio::join!(node2, promoted);
+    };
+    tokio::join!(node1, scenario);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dynamic_join_leave_and_rebalance_over_http_and_raft() {
     let dir1 = TempDir::new().unwrap();
@@ -1661,7 +1817,7 @@ async fn dynamic_join_leave_and_rebalance_over_http_and_raft() {
             () = node2_start.notified() => {
                 fail_fast(
                     "node 2",
-                    run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(Arc::clone(&slot2))),
+                    run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(slot2.clone())),
                 )
                 .await
             }
@@ -1791,12 +1947,7 @@ async fn dynamic_join_leave_and_rebalance_over_http_and_raft() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slot1))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot1.clone()))
         ),
         node2,
         scenario,
@@ -1855,19 +2006,229 @@ async fn auto_rebalance_reshards_without_a_manual_call() {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // Node 2 leaves: the leader folds both shards back into shard 0.
+        ctrl1.leave(2).await.expect("leave of node 2");
+        let deadline = Instant::now() + SETTLE;
+        while store.rebalanced_width().await.unwrap() != Some(1) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for rebalanced width 1 after the leave"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let s0 = load_accumulator_state(store.as_ref(), partition_accumulator_claim_id(0))
+            .await
+            .unwrap()
+            .expect("shard 0 after the leave");
+        assert_eq!(accumulator_summary(&s0), vec![(0, 3, 15.0), (1, 4, 20.0)]);
+        let s1 = load_accumulator_state(store.as_ref(), partition_accumulator_claim_id(1))
+            .await
+            .unwrap();
+        assert!(s1.is_none(), "shard 1 outlived the leave");
         cancel.cancel();
     };
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slot1))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot1.clone()))
         ),
         node2,
+        scenario,
+    );
+}
+
+/// Folds each `Order` row into one `WindowAccumulator` row after `delay`:
+/// `key_hash = amount % 8`, `count = 1`, `sum_f64 = amount`. Counts the rows
+/// it folded into `rows`.
+struct FoldOrders {
+    rows: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl saci::System for FoldOrders {
+    fn meta(&self) -> saci::SystemMeta {
+        saci::SystemMeta::new("fold_orders")
+            .reads_all_named("Order")
+            .writes_all::<WindowAccumulator>()
+    }
+
+    async fn run(&self, data: &mut Dataset) -> SaciResult<()> {
+        tokio::time::sleep(self.delay).await;
+        let amounts: Vec<i64> = match data.batch_named("Order") {
+            Ok(batch) => batch
+                .column_by_name("amount")
+                .expect("amount column")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("int64")
+                .values()
+                .to_vec(),
+            Err(_) => Vec::new(),
+        };
+        let folded: Vec<WindowAccumulator> = amounts
+            .iter()
+            .map(|&amount| WindowAccumulator {
+                version: Some(CURRENT_ACCUMULATOR_VERSION),
+                source_component: "Order".to_string(),
+                window_id: 1,
+                key_hash: amount.rem_euclid(8),
+                count: 1,
+                sum_f64: Some(amount as f64),
+                min_f64: Some(amount as f64),
+                max_f64: Some(amount as f64),
+                session_start_ts: None,
+                session_end_ts: None,
+                finalized_at_watermark: None,
+            })
+            .collect();
+        data.append::<WindowAccumulator>(&folded)?;
+        self.rows.fetch_add(amounts.len(), Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A registered-batch workflow folding every row into its accumulator chain.
+fn folding_batch_workflow(rows: &Arc<AtomicUsize>) -> BuiltWorkflow {
+    let mut pipeline = Pipeline::new("fold").system(FoldOrders {
+        rows: Arc::clone(rows),
+        delay: Duration::from_millis(100),
+    });
+    pipeline
+        .data_mut()
+        .register_schema("Order", order_schema())
+        .unwrap();
+    pipeline.data_mut().register::<WindowAccumulator>().unwrap();
+    BuiltWorkflow::builder("batch")
+        .processor("proc", pipeline)
+        .build()
+        .unwrap()
+}
+
+/// A voter joining while registered batches run, and the re-shard its join
+/// and a manual rebalance trigger, keep every folded row in exactly one
+/// accumulator shard: per key, the shards' count and sum equal the ids that
+/// hash to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_under_load_rebalance_preserves_accumulator_totals() {
+    const IDS: i64 = 60;
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let [a1, a2, p3] = reserve_ports::<3>();
+    let ring = peers(&[a1, a2]);
+    let cfg1 = NodeSpec::listed(1, dirs[0].path(), &ring).config();
+    let cfg2 = NodeSpec::listed(2, dirs[1].path(), &ring).config();
+    let cfg3 = NodeSpec::joiner(3, dirs[2].path(), p3, &ring).config();
+    let slots = [Slot::default(), Slot::default()];
+    let folded = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let node3_start = tokio::sync::Notify::new();
+
+    let node3 = async {
+        tokio::select! {
+            () = node3_start.notified() => {
+                fail_fast(
+                    "node 3",
+                    run_cluster_workflows(
+                        vec![folding_batch_workflow(&folded)],
+                        &cfg3,
+                        cancel.clone(),
+                        None,
+                    ),
+                )
+                .await
+            }
+            () = cancel.cancelled() => ClusterStats::default(),
+        }
+    };
+
+    let scenario = async {
+        let ctrl1 = controller(&slots[0], 1).await;
+        let ctrl2 = controller(&slots[1], 2).await;
+        let leader = agreed_leader(&[&ctrl1, &ctrl2]).await;
+        let leader_ctrl = if leader == 1 { &ctrl1 } else { &ctrl2 };
+        for id in 0..IDS {
+            let batch = make_orders(&[(&format!("c{id}"), id)]);
+            leader_ctrl
+                .store()
+                .register_master_batch(id as u64, "Order".to_string(), 1, ipc_of(&batch), 1)
+                .await
+                .unwrap();
+            if id == 20 {
+                node3_start.notify_one();
+            }
+        }
+        wait_until("node 3 as a voter and every row folded", SETTLE * 2, || {
+            voter_ids(&ctrl1) == vec![1, 2, 3] && folded.load(Ordering::SeqCst) >= IDS as usize
+        })
+        .await;
+
+        // A save a rebalance fenced is retried from the shard, so totals are
+        // read once a rebalance has folded every chain head into the shards.
+        let store = Arc::clone(ctrl1.store());
+        let deadline = Instant::now() + SETTLE * 2;
+        let per_key = loop {
+            match ctrl1.rebalance(vec![]).await {
+                Ok(_) => {
+                    let mut per_key: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+                    for ordinal in 0..3 {
+                        let shard = load_accumulator_state(
+                            store.as_ref(),
+                            partition_accumulator_claim_id(ordinal),
+                        )
+                        .await
+                        .unwrap();
+                        for (key, count, sum) in
+                            shard.as_ref().map_or_else(Vec::new, accumulator_summary)
+                        {
+                            let entry = per_key.entry(key).or_default();
+                            entry.0 += count;
+                            entry.1 += sum;
+                        }
+                    }
+                    if per_key.values().map(|(count, _)| count).sum::<i64>() >= IDS {
+                        break per_key;
+                    }
+                }
+                Err(e) => eprintln!("rebalance not applied yet: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the shards to hold all {IDS} rows"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+
+        let expected: BTreeMap<i64, (i64, f64)> = (0..8)
+            .map(|k| {
+                let ids: Vec<i64> = (0..IDS).filter(|id| id % 8 == k).collect();
+                (k, (ids.len() as i64, ids.iter().sum::<i64>() as f64))
+            })
+            .collect();
+        assert_eq!(per_key, expected, "per-key accumulator totals");
+        assert_eq!(store.rebalanced_width().await.unwrap(), Some(3));
+        cancel.cancel();
+    };
+
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(
+                vec![folding_batch_workflow(&folded)],
+                &cfg1,
+                cancel.clone(),
+                Some(slots[0].clone())
+            )
+        ),
+        fail_fast(
+            "node 2",
+            run_cluster_workflows(
+                vec![folding_batch_workflow(&folded)],
+                &cfg2,
+                cancel.clone(),
+                Some(slots[1].clone())
+            )
+        ),
+        node3,
         scenario,
     );
 }
@@ -1898,7 +2259,13 @@ async fn follower_claim_hydrates_rows() {
         let batch = make_orders(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]);
         leader_ctrl
             .store()
-            .register_master_batch(7, "Order".to_string(), 1, ipc_of(&batch), 2)
+            .register_master_batch(
+                7,
+                "Order".to_string(),
+                1,
+                ipc_of(&batch),
+                batch.num_rows() as u32,
+            )
             .await
             .unwrap();
 
@@ -1928,21 +2295,11 @@ async fn follower_claim_hydrates_rows() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slots[0]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slots[0].clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg2,
-                cancel.clone(),
-                Some(Arc::clone(&slots[1]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(slots[1].clone()))
         ),
         scenario,
     );
@@ -2173,21 +2530,11 @@ async fn follower_forwarded_learner_promotion_cli_and_last_voter_guard() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slot1))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot1.clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg2,
-                cancel.clone(),
-                Some(Arc::clone(&slot2))
-            )
+            run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(slot2.clone()))
         ),
         scenario,
     );
@@ -2213,12 +2560,7 @@ async fn dynamic_join_via_follower_seed() {
         let cfg3 = NodeSpec::joiner(3, dirs[2].path(), p3, &[seed]).config();
         fail_fast(
             "node 3",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg3,
-                cancel.clone(),
-                Some(Arc::clone(&slots[2])),
-            ),
+            run_cluster_workflows(vec![idle()], &cfg3, cancel.clone(), Some(slots[2].clone())),
         )
         .await
     };
@@ -2252,25 +2594,52 @@ async fn dynamic_join_via_follower_seed() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slots[0]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slots[0].clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg2,
-                cancel.clone(),
-                Some(Arc::clone(&slots[1]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(slots[1].clone()))
         ),
         node3,
         scenario,
     );
+}
+
+/// A join at an address that does not speak the SACI peer protocol, a
+/// closed port or the node's own HTTP port, is refused with 400 before the
+/// leader commits a learner that can never catch up.
+#[tokio::test]
+async fn join_at_an_address_nobody_answers_is_refused() {
+    with_single_node(async |ctrl, slot, _| {
+        let (base, http) = serve_http(1, slot).await;
+        let closed = reserve_ports::<1>()[0].to_string();
+        let http_addr = base.trim_start_matches("http://").to_string();
+        for addr in [closed, http_addr] {
+            let response = reqwest::Client::new()
+                .post(format!("{base}/api/cluster/join"))
+                .json(&ClusterJoinRequest {
+                    node_id: 2,
+                    addr: addr.clone(),
+                    voter: true,
+                })
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{addr}: {body}");
+            assert!(
+                body.contains("nothing answers the SACI peer protocol"),
+                "{addr}: {body}"
+            );
+        }
+        assert!(
+            ctrl.members().learners.is_empty(),
+            "no learner was committed"
+        );
+        http.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2306,7 +2675,7 @@ async fn join_with_conflicting_address_is_refused() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(vec![idle()], &cfg, cancel.clone(), Some(Arc::clone(&slot)))
+            run_cluster_workflows(vec![idle()], &cfg, cancel.clone(), Some(slot.clone()))
         ),
         scenario,
     );
@@ -2334,7 +2703,7 @@ async fn removed_node_drains_and_run_returns_ok() {
                 vec![idle()],
                 &cfgs[2],
                 node3_cancel.clone(),
-                Some(Arc::clone(&slots[2])),
+                Some(slots[2].clone()),
             ),
         )
         .await;
@@ -2384,7 +2753,7 @@ async fn removed_node_drains_and_run_returns_ok() {
                 vec![idle()],
                 &cfgs[0],
                 survivors.clone(),
-                Some(Arc::clone(&slots[0]))
+                Some(slots[0].clone())
             )
         ),
         fail_fast(
@@ -2393,7 +2762,7 @@ async fn removed_node_drains_and_run_returns_ok() {
                 vec![idle()],
                 &cfgs[1],
                 survivors.clone(),
-                Some(Arc::clone(&slots[1]))
+                Some(slots[1].clone())
             )
         ),
         node3,
@@ -2434,7 +2803,7 @@ async fn removed_node_delivers_queued_rows() {
                 vec![partitioned_workflow(source, &outs[2])],
                 &cfgs[2],
                 node3_cancel.clone(),
-                Some(Arc::clone(&slots[2])),
+                Some(slots[2].clone()),
             ),
         )
         .await;
@@ -2486,7 +2855,7 @@ async fn removed_node_delivers_queued_rows() {
                 vec![partitioned_workflow(VecSource::new(vec![]), &outs[0])],
                 &cfgs[0],
                 survivors.clone(),
-                Some(Arc::clone(&slots[0]))
+                Some(slots[0].clone())
             )
         ),
         fail_fast(
@@ -2495,7 +2864,7 @@ async fn removed_node_delivers_queued_rows() {
                 vec![partitioned_workflow(VecSource::new(vec![]), &outs[1])],
                 &cfgs[1],
                 survivors.clone(),
-                Some(Arc::clone(&slots[1]))
+                Some(slots[1].clone())
             )
         ),
         node3,
@@ -2571,21 +2940,11 @@ async fn learner_reads_no_source() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slots[0]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slots[0].clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(
-                vec![idle()],
-                &cfg2,
-                cancel.clone(),
-                Some(Arc::clone(&slots[1]))
-            )
+            run_cluster_workflows(vec![idle()], &cfg2, cancel.clone(), Some(slots[1].clone()))
         ),
         fail_fast(
             "node 3",
@@ -2593,7 +2952,7 @@ async fn learner_reads_no_source() {
                 vec![node3_workflow],
                 &cfg3,
                 cancel.clone(),
-                Some(Arc::clone(&slots[2]))
+                Some(slots[2].clone())
             )
         ),
         scenario,
@@ -2656,7 +3015,9 @@ impl saci::System for SlowCount {
     }
 }
 
-/// A learner runs no registered batch: the two voters process every row.
+/// A learner runs no registered batch: while both voters are busy with one
+/// batch each and two more wait, the learner starts none, and the voters
+/// finish all four.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn learner_runs_no_registered_batch() {
     let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
@@ -2667,7 +3028,15 @@ async fn learner_runs_no_registered_batch() {
     // Node 3 lists itself, so it starts without joining and waits to be added.
     let cfg3 = NodeSpec::listed(3, dirs[2].path(), &peers(&all)).config();
     let slots = [Slot::default(), Slot::default(), Slot::default()];
-    let rows: [Arc<AtomicUsize>; 3] = Default::default();
+    let started: [Arc<AtomicUsize>; 3] = Default::default();
+    let finished: [Arc<AtomicUsize>; 3] = Default::default();
+    let slow = |i: usize| {
+        batch_workflow(SlowCount {
+            started: Arc::clone(&started[i]),
+            finished: Arc::clone(&finished[i]),
+            delay: Duration::from_secs(3),
+        })
+    };
     let cancel = CancellationToken::new();
 
     let scenario = async {
@@ -2693,23 +3062,31 @@ async fn learner_runs_no_registered_batch() {
         .await;
 
         let leader_ctrl = if leader == 1 { &ctrl1 } else { &ctrl2 };
-        let batch = make_orders(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]);
-        leader_ctrl
-            .store()
-            .register_master_batch(7, "Order".to_string(), 1, ipc_of(&batch), 4)
-            .await
-            .unwrap();
-        wait_until("the voters to process all 4 rows", SETTLE, || {
-            rows[0].load(Ordering::SeqCst) + rows[1].load(Ordering::SeqCst) >= 4
+        for id in 1..=4 {
+            let batch = make_orders(&[(&format!("c{id}"), id)]);
+            leader_ctrl
+                .store()
+                .register_master_batch(id as u64, "Order".to_string(), 1, ipc_of(&batch), 1)
+                .await
+                .unwrap();
+        }
+        wait_until("each voter to start a batch", SETTLE, || {
+            started[0].load(Ordering::SeqCst) >= 1 && started[1].load(Ordering::SeqCst) >= 1
         })
         .await;
-        // Several idle polls of the learner's runner, had it been running.
+        // Two batches wait while both voters are busy: an idle learner's
+        // runner would claim one now, had it been running.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(
-            rows[2].load(Ordering::SeqCst),
+            started[2].load(Ordering::SeqCst),
             0,
-            "the learner ran a registered batch"
+            "the learner started a registered batch"
         );
+        wait_until("the voters to finish all 4 batches", SETTLE, || {
+            finished[0].load(Ordering::SeqCst) + finished[1].load(Ordering::SeqCst) == 4
+        })
+        .await;
+        assert_eq!(started[2].load(Ordering::SeqCst), 0);
         http.abort();
         cancel.cancel();
     };
@@ -2717,30 +3094,15 @@ async fn learner_runs_no_registered_batch() {
     let (stats1, stats2, stats3, ()) = tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![counting_batch_workflow(&rows[0])],
-                &cfg1,
-                cancel.clone(),
-                Some(Arc::clone(&slots[0]))
-            )
+            run_cluster_workflows(vec![slow(0)], &cfg1, cancel.clone(), Some(slots[0].clone()))
         ),
         fail_fast(
             "node 2",
-            run_cluster_workflows(
-                vec![counting_batch_workflow(&rows[1])],
-                &cfg2,
-                cancel.clone(),
-                Some(Arc::clone(&slots[1]))
-            )
+            run_cluster_workflows(vec![slow(1)], &cfg2, cancel.clone(), Some(slots[1].clone()))
         ),
         fail_fast(
             "node 3",
-            run_cluster_workflows(
-                vec![counting_batch_workflow(&rows[2])],
-                &cfg3,
-                cancel.clone(),
-                Some(Arc::clone(&slots[2]))
-            )
+            run_cluster_workflows(vec![slow(2)], &cfg3, cancel.clone(), Some(slots[2].clone()))
         ),
         scenario,
     );
@@ -2811,7 +3173,7 @@ async fn exchange_ring_converges_on_bystander_nodes() {
                 vec![idle()],
                 &cfgs[0],
                 cancel.clone(),
-                Some(Arc::clone(&slots[0]))
+                Some(slots[0].clone())
             )
         ),
         fail_fast(
@@ -2820,7 +3182,7 @@ async fn exchange_ring_converges_on_bystander_nodes() {
                 vec![idle()],
                 &cfgs[1],
                 cancel.clone(),
-                Some(Arc::clone(&slots[1]))
+                Some(slots[1].clone())
             )
         ),
         fail_fast(
@@ -2829,7 +3191,7 @@ async fn exchange_ring_converges_on_bystander_nodes() {
                 vec![idle()],
                 &cfgs[2],
                 cancel.clone(),
-                Some(Arc::clone(&slots[2]))
+                Some(slots[2].clone())
             )
         ),
         scenario,
@@ -2855,7 +3217,7 @@ async fn leave_of_leader_elects_new_leader_and_shrinks_partition_count() {
             let label = format!("node {}", i + 1);
             fail_fast(
                 &label,
-                run_cluster_workflows(vec![idle()], cfg, cancel.clone(), Some(Arc::clone(slot))),
+                run_cluster_workflows(vec![idle()], cfg, cancel.clone(), Some(slot.clone())),
             )
             .await;
             *returned.lock().unwrap() = true;
@@ -3083,7 +3445,7 @@ async fn rejoin_of_removed_node_id_is_refused() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(Arc::clone(&slot)))
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot.clone()))
         ),
         scenario,
     );
@@ -3131,7 +3493,7 @@ async fn concurrent_joins_both_succeed() {
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(Arc::clone(&slot)))
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot.clone()))
         ),
         scenario,
     );
@@ -3229,7 +3591,7 @@ async fn node_down_at_leave_is_evicted_after_restart() {
                 vec![idle()],
                 &cfgs[0],
                 survivors.clone(),
-                Some(Arc::clone(&slots[0]))
+                Some(slots[0].clone())
             )
         ),
         fail_fast(
@@ -3238,7 +3600,130 @@ async fn node_down_at_leave_is_evicted_after_restart() {
                 vec![idle()],
                 &cfgs[1],
                 survivors.clone(),
-                Some(Arc::clone(&slots[1]))
+                Some(slots[1].clone())
+            )
+        ),
+        node3,
+        scenario,
+    );
+}
+
+/// A voter removed while it was down restarts seeing itself as a voter in
+/// its own log, yet reads no source before the eviction probe stops it: its
+/// membership is unproven until a leader replicates to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_removed_voter_reads_no_source_before_eviction() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let ring = peers(&reserve_ports::<3>());
+    let cfgs: Vec<ServiceConfig> = (0..3)
+        .map(|i| NodeSpec::listed(i as u64 + 1, dirs[i].path(), &ring).config())
+        .collect();
+    let slots = [Slot::default(), Slot::default()];
+    let survivors = CancellationToken::new();
+    let first_run = CancellationToken::new();
+    let second_run = CancellationToken::new();
+    let first_returned = Mutex::new(false);
+    let second_returned = Mutex::new(false);
+    let restart = tokio::sync::Notify::new();
+    let out3 = Collected::default();
+    let src3 = VecSource::new(one_row_batches(0..20));
+
+    // Node 3 publishes no controller: a controller holds the driver, and with
+    // it the redb files the restart opens again.
+    let node3 = async {
+        fail_fast(
+            "node 3 (first run)",
+            run_cluster_workflows(vec![idle()], &cfgs[2], first_run.clone(), None),
+        )
+        .await;
+        *first_returned.lock().unwrap() = true;
+        tokio::select! {
+            () = restart.notified() => {}
+            () = second_run.cancelled() => return,
+        }
+        wait_for_port(ring[2].1).await;
+        fail_fast(
+            "node 3 (restart)",
+            run_cluster_workflows(
+                vec![partitioned_workflow(src3.resume(), &out3)],
+                &cfgs[2],
+                second_run.clone(),
+                None,
+            ),
+        )
+        .await;
+        *second_returned.lock().unwrap() = true;
+    };
+    let scenario = async {
+        let ctrls = [
+            controller(&slots[0], 1).await,
+            controller(&slots[1], 2).await,
+        ];
+        agreed_leader(&[&ctrls[0], &ctrls[1]]).await;
+        wait_until("node 3 to record its membership", SETTLE, || {
+            dirs[2].path().join("bootstrap.lock").exists()
+        })
+        .await;
+        first_run.cancel();
+        wait_until("node 3's first run to return", SETTLE, || {
+            *first_returned.lock().unwrap()
+        })
+        .await;
+
+        let mut leader = 0;
+        wait_until("a leader among nodes 1 and 2", SETTLE, || {
+            let seen: BTreeSet<Option<u64>> = ctrls.iter().map(|c| c.members().leader_id).collect();
+            match seen.first() {
+                Some(Some(id)) if seen.len() == 1 && *id != 3 => {
+                    leader = *id;
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        let views = [&*ctrls[0], &*ctrls[1]];
+        retry_across_elections(&views, "the leave of node 3", async || {
+            ctrls[leader as usize - 1].leave(3).await
+        })
+        .await
+        .expect("leave of node 3 while it is down");
+
+        restart.notify_one();
+        wait_until(
+            "node 3's restarted run to return by itself",
+            Duration::from_secs(20),
+            || *second_returned.lock().unwrap(),
+        )
+        .await;
+        assert!(dirs[2].path().join("removed.lock").exists());
+        assert_eq!(row_count(&out3), 0, "the removed voter wrote rows");
+        assert_eq!(
+            src3.popped.load(Ordering::SeqCst),
+            0,
+            "the removed voter read its source"
+        );
+        survivors.cancel();
+        second_run.cancel();
+    };
+
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(
+                vec![idle()],
+                &cfgs[0],
+                survivors.clone(),
+                Some(slots[0].clone())
+            )
+        ),
+        fail_fast(
+            "node 2",
+            run_cluster_workflows(
+                vec![idle()],
+                &cfgs[1],
+                survivors.clone(),
+                Some(slots[1].clone())
             )
         ),
         node3,
@@ -3270,7 +3755,7 @@ async fn with_single_node(
     tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(vec![idle()], &cfg, cancel.clone(), Some(Arc::clone(&slot)))
+            run_cluster_workflows(vec![idle()], &cfg, cancel.clone(), Some(slot.clone()))
         ),
         run,
     );
@@ -3472,8 +3957,9 @@ async fn removed_learner_down_at_leave_is_evicted_after_restart() {
     }
 }
 
-/// The leader stops and a join is sent through a follower at once: the join
-/// waits out the election and commits under the new leader.
+/// The leader stops and, once its runner returned, a join is sent through a
+/// follower: the join waits out the election and commits under a new leader
+/// in a later term.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_through_follower_during_election_succeeds() {
     let dirs: [TempDir; 4] = std::array::from_fn(|_| TempDir::new().unwrap());
@@ -3483,19 +3969,21 @@ async fn join_through_follower_during_election_succeeds() {
         .collect();
     let slots: [Slot; 3] = Default::default();
     let cancels: [CancellationToken; 3] = Default::default();
+    let returned: [std::sync::atomic::AtomicBool; 3] = Default::default();
     let ring_peers: HashMap<u64, String> = ring
         .iter()
         .map(|(id, addr)| (*id, addr.to_string()))
         .collect();
     let (d4, p4, _tasks4) = start_driver(4, dirs[3].path(), ring_peers).await;
     let node = |i: usize| {
-        let (cfg, slot, cancel) = (&cfgs[i], &slots[i], &cancels[i]);
+        let (cfg, slot, cancel, returned) = (&cfgs[i], &slots[i], &cancels[i], &returned[i]);
         async move {
             fail_fast(
                 &format!("node {}", i + 1),
-                run_cluster_workflows(vec![idle()], cfg, cancel.clone(), Some(Arc::clone(slot))),
+                run_cluster_workflows(vec![idle()], cfg, cancel.clone(), Some(slot.clone())),
             )
             .await;
+            returned.store(true, Ordering::SeqCst);
         }
     };
 
@@ -3510,15 +3998,34 @@ async fn join_through_follower_during_election_succeeds() {
             .iter()
             .find(|c| c.node_id() != leader)
             .expect("a follower");
+        let term_before = max_term(&[&ctrls[0], &ctrls[1], &ctrls[2]]);
         cancels[leader as usize - 1].cancel();
+        wait_until("the old leader's runner to return", SETTLE, || {
+            returned[leader as usize - 1].load(Ordering::SeqCst)
+        })
+        .await;
         follower
             .join(4, p4.to_string(), true)
             .await
-            .expect("the join through a follower while the leader stops");
+            .expect("the join through a follower while the leader is gone");
         wait_until("node 4 among the follower's voters", SETTLE, || {
             voter_ids(follower) == vec![1, 2, 3, 4]
         })
         .await;
+        let survivors: Vec<&ClusterController> = ctrls
+            .iter()
+            .filter(|c| c.node_id() != leader)
+            .map(|c| c.as_ref())
+            .collect();
+        assert!(
+            max_term(&survivors) > term_before,
+            "no election after the leader stopped (term {term_before})"
+        );
+        let new_leader = follower.members().leader_id;
+        assert!(
+            new_leader.is_some_and(|id| id != leader),
+            "leader still {new_leader:?}, was {leader}"
+        );
         d4.shutdown().await;
         for cancel in &cancels {
             cancel.cancel();
@@ -3575,7 +4082,7 @@ async fn removed_node_delivers_queued_rows_across_a_join() {
                     vec![partitioned_workflow(input, out)],
                     cfg,
                     cancel.clone(),
-                    slot.map(Arc::clone),
+                    slot.cloned(),
                 ),
             )
             .await;
@@ -3736,15 +4243,55 @@ async fn two_node_cluster_losing_one_node_refuses_changes() {
     }
 }
 
-/// A follower that was down while a node joined and left, a rebalance ran and
-/// the leader purged the log behind a snapshot catches up from that snapshot,
-/// which carries the removed node id and the rebalance width.
+/// With one of three voters down, removing the other follower would leave a
+/// configuration whose majority needs the stopped node, so the leave is
+/// refused; removing the stopped node instead succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_short_of_a_reachable_majority_is_refused() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let (mut nodes, _) = start_cluster(&dirs, DriverOpts::default()).await;
+    let leader = agreed_driver_leader(&nodes).await;
+    let mut followers = nodes.keys().copied().filter(|id| *id != leader);
+    let stopped = followers.next().expect("a follower");
+    let other = followers.next().expect("a second follower");
+    nodes.remove(&stopped).expect("the follower").stop().await;
+    // Past twice the election ceiling the stopped node's last heartbeat
+    // acknowledgement is stale.
+    tokio::time::sleep(Duration::from_millis(6 * ELECTION_MS)).await;
+
+    let handle = &nodes[&leader].handle;
+    match handle.remove_member(other).await {
+        Err(MembershipError::Conflict(m)) => {
+            assert!(m.contains("short of a majority"), "{m}");
+        }
+        other => panic!("expected the leave to be refused, got {other:?}"),
+    }
+    assert_eq!(handle_voter_ids(handle), vec![1, 2, 3]);
+
+    let after = handle
+        .remove_member(stopped)
+        .await
+        .expect("removing the stopped node");
+    assert!(
+        after.voters.iter().all(|(id, _)| *id != stopped),
+        "{after:?}"
+    );
+
+    for node in nodes.into_values() {
+        node.stop().await;
+    }
+}
+
+/// A follower that was down while a node joined and left, a batch was
+/// poisoned, a rebalance ran and the leader purged the log behind a snapshot
+/// catches up from that snapshot, which carries the removed node id, the
+/// poisoned batch and the rebalance width; so does a node joining afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lagging_follower_snapshot_carries_removed_ids_and_width() {
     // openraft keeps 1000 log entries behind a snapshot, so more entries than
     // that purge the ones the stopped follower lacks.
     const BATCHES: u64 = 1100;
-    let dirs: [TempDir; 4] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let dirs: [TempDir; 5] = std::array::from_fn(|_| TempDir::new().unwrap());
     let opts = DriverOpts {
         snapshot_log_interval: 10,
         ..DriverOpts::default()
@@ -3788,6 +4335,7 @@ async fn lagging_follower_snapshot_carries_removed_ids_and_width() {
             .await
             .expect("register a batch");
     }
+    store.poison_batch(0).await.expect("poison batch 0");
     wait_until(
         "the live nodes to purge the entries the stopped follower lacks",
         SETTLE,
@@ -3832,11 +4380,41 @@ async fn lagging_follower_snapshot_carries_removed_ids_and_width() {
         Err(MembershipError::Conflict(m)) => assert!(m.contains("was removed"), "{m}"),
         other => panic!("expected the removed id to be refused, got {other:?}"),
     }
-    let replica = RedbSharedStore::multi_node(
-        Arc::clone(restarted.handle.app_db()),
-        restarted.handle.clone(),
-    );
-    assert_eq!(replica.rebalanced_width().await.unwrap(), Some(3));
+    // A node joining after the purge receives the same state as a snapshot.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raft");
+    let n5_addr = listener.local_addr().expect("raft addr");
+    peers.insert(5, n5_addr.to_string());
+    let n5 = try_start_driver_on(5, dirs[4].path(), listener, peers.clone(), opts)
+        .await
+        .expect("start node 5");
+    lead.join_member(5, n5_addr.to_string(), true)
+        .await
+        .expect("join of node 5");
+    let target = nodes[&leader]
+        .handle
+        .metrics()
+        .last_applied
+        .map(|l| l.index);
+    wait_until("node 5 to catch up", SETTLE, || {
+        n5.handle.metrics().last_applied.map(|l| l.index) >= target
+    })
+    .await;
+    for (label, handle) in [
+        ("restarted follower", &restarted.handle),
+        ("node 5", &n5.handle),
+    ] {
+        let replica = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clone());
+        assert_eq!(replica.poisoned_batches().unwrap(), vec![0], "{label}");
+        assert_eq!(
+            replica.rebalanced_width().await.unwrap(),
+            Some(3),
+            "{label}"
+        );
+    }
+
+    n5.stop().await;
 
     restarted.stop().await;
     for node in nodes.into_values() {
@@ -3890,7 +4468,7 @@ async fn rolling_restart_keeps_membership_and_rows() {
                     VecSource::new(vec![])
                 };
                 let slot = Slot::default();
-                *slot_of.lock().unwrap() = Some(Arc::clone(&slot));
+                *slot_of.lock().unwrap() = Some(slot.clone());
                 fail_fast(
                     &format!("node {} (run {})", i + 1, run + 1),
                     run_cluster_workflows(
@@ -3965,6 +4543,21 @@ async fn rolling_restart_keeps_membership_and_rows() {
     };
 
     tokio::join!(node(0), node(1), node(2), scenario);
+
+    let mut copies: BTreeMap<i64, usize> = BTreeMap::new();
+    for (ordinal, out) in outs.iter().enumerate() {
+        for id in int_column(out, "amount") {
+            assert_eq!(
+                owner_of(&format!("c{id}"), 3),
+                ordinal as u32,
+                "row {id} reached a node that does not own it"
+            );
+            *copies.entry(id).or_default() += 1;
+        }
+    }
+    for (id, n) in copies {
+        assert!(n <= 2, "row {id} arrived {n} times");
+    }
 }
 
 /// A registered batch no runner can decode is poisoned after its releases,
@@ -4046,7 +4639,7 @@ async fn poisoned_batch_is_listed_and_skipped_by_every_node() {
                 vec![counting_batch_workflow(&rows[0])],
                 &cfgs[0],
                 cancel.clone(),
-                Some(Arc::clone(&slots[0]))
+                Some(slots[0].clone())
             )
         ),
         fail_fast(
@@ -4055,7 +4648,7 @@ async fn poisoned_batch_is_listed_and_skipped_by_every_node() {
                 vec![counting_batch_workflow(&rows[1])],
                 &cfgs[1],
                 cancel.clone(),
-                Some(Arc::clone(&slots[1]))
+                Some(slots[1].clone())
             )
         ),
         scenario,
@@ -4099,12 +4692,7 @@ async fn stopping_node_finishes_its_registered_batch() {
     let (stats, ()) = tokio::join!(
         fail_fast(
             "node 1",
-            run_cluster_workflows(
-                vec![workflow],
-                &cfg,
-                cancel.clone(),
-                Some(Arc::clone(&slot))
-            )
+            run_cluster_workflows(vec![workflow], &cfg, cancel.clone(), Some(slot.clone()))
         ),
         scenario,
     );
@@ -4133,4 +4721,569 @@ async fn stopping_node_finishes_its_registered_batch() {
             .any(|(_, c)| c.batch_id == 7 && c.status == ClaimStatus::Completed),
         "batch 7 was not acknowledged: {claims:?}"
     );
+}
+
+/// A node dropped while it holds a registered batch leaves the claim to its
+/// lease; the survivors' expired-lease sweep returns it even though their
+/// runners re-enter `run` on every idle poll, so every batch finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crashed_nodes_registered_batch_is_reclaimed_after_its_lease() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let ring = peers(&reserve_ports::<3>());
+    let cfgs: [ServiceConfig; 3] =
+        std::array::from_fn(|i| NodeSpec::listed(i as u64 + 1, dirs[i].path(), &ring).config());
+    let slots = [Slot::default(), Slot::default()];
+    let started: [Arc<AtomicUsize>; 3] = Default::default();
+    let finished: [Arc<AtomicUsize>; 3] = Default::default();
+    let workflow = |i: usize, delay: Duration| {
+        batch_workflow(SlowCount {
+            started: Arc::clone(&started[i]),
+            finished: Arc::clone(&finished[i]),
+            delay,
+        })
+    };
+    let cancel = CancellationToken::new();
+    let crash = CancellationToken::new();
+
+    let node3 = async {
+        tokio::select! {
+            r = run_cluster_workflows(
+                vec![workflow(2, Duration::from_secs(60))],
+                &cfgs[2],
+                cancel.clone(),
+                None,
+            ) => panic!("node 3 returned before its crash: {r:?}"),
+            () = crash.cancelled() => {}
+        }
+    };
+    let scenario = async {
+        let ctrl1 = controller(&slots[0], 1).await;
+        let ctrl2 = controller(&slots[1], 2).await;
+        let leader = agreed_leader(&[&ctrl1, &ctrl2]).await;
+        let leader_ctrl = if leader == 2 { &ctrl2 } else { &ctrl1 };
+        for batch_id in 1..=3u64 {
+            let batch = make_orders(&[("a", batch_id as i64)]);
+            leader_ctrl
+                .store()
+                .register_master_batch(batch_id, "Order".to_string(), 1, ipc_of(&batch), 1)
+                .await
+                .expect("register a batch");
+        }
+        wait_until("node 3 to start a batch", SETTLE, || {
+            started[2].load(Ordering::SeqCst) == 1
+        })
+        .await;
+        crash.cancel();
+        wait_until(
+            "the survivors to finish every batch",
+            Duration::from_secs(45),
+            || finished[0].load(Ordering::SeqCst) + finished[1].load(Ordering::SeqCst) == 3,
+        )
+        .await;
+        assert_eq!(finished[2].load(Ordering::SeqCst), 0);
+        for ctrl in [&ctrl1, &ctrl2] {
+            assert_eq!(
+                ctrl.store().poisoned_batches().expect("poisoned batches"),
+                Vec::<u64>::new()
+            );
+        }
+        cancel.cancel();
+    };
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(
+                vec![workflow(0, Duration::from_secs(2))],
+                &cfgs[0],
+                cancel.clone(),
+                Some(slots[0].clone()),
+            )
+        ),
+        fail_fast(
+            "node 2",
+            run_cluster_workflows(
+                vec![workflow(1, Duration::from_secs(2))],
+                &cfgs[1],
+                cancel.clone(),
+                Some(slots[1].clone()),
+            )
+        ),
+        node3,
+        scenario,
+    );
+}
+
+/// Asserts every row in `outs[i]` hashes to ordinal `i` of a ring of
+/// `outs.len()` voters.
+fn assert_rows_on_their_owner(outs: &[Collected]) {
+    let width = outs.len() as u32;
+    for (i, out) in outs.iter().enumerate() {
+        for customer in string_column(out, "customer_id") {
+            assert_eq!(
+                owner_of(&customer, width),
+                i as u32,
+                "node {} holds {customer}, owned by another node",
+                i + 1
+            );
+        }
+    }
+}
+
+/// Node 1 is dropped mid-shuffle and restarted on its data dir with a fresh
+/// source over the same input: every row reaches its owner, none more than
+/// twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_crash_mid_shuffle_rereads_without_loss() {
+    const ROWS: i64 = 200;
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let ring = peers(&reserve_ports::<3>());
+    let cfgs: [ServiceConfig; 3] =
+        std::array::from_fn(|i| NodeSpec::listed(i as u64 + 1, dirs[i].path(), &ring).config());
+    let outs: [Collected; 3] = Default::default();
+    let stop = CancellationToken::new();
+    let crash = CancellationToken::new();
+    let union = || {
+        let mut seen: Vec<i64> = outs.iter().flat_map(|o| int_column(o, "amount")).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen
+    };
+
+    let node1 = async {
+        tokio::select! {
+            r = run_cluster_workflows(
+                vec![partitioned_workflow(
+                    VecSource::paced(one_row_batches(0..ROWS), Duration::from_millis(10)),
+                    &outs[0],
+                )],
+                &cfgs[0],
+                stop.clone(),
+                None,
+            ) => panic!("node 1 returned before its crash: {r:?}"),
+            () = crash.cancelled() => {}
+        }
+        wait_for_port(ring[0].1).await;
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            let source = VecSource::paced(one_row_batches(0..ROWS), Duration::from_millis(10));
+            match run_cluster_workflows(
+                vec![partitioned_workflow(source, &outs[0])],
+                &cfgs[0],
+                stop.clone(),
+                None,
+            )
+            .await
+            {
+                Ok(_) => break,
+                Err(e)
+                    if e.to_string().contains("ArrowRaftDriver::start failed")
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("node 1 (restart) runner failed: {e}"),
+            }
+        }
+    };
+    let scenario = async {
+        wait_until("60 rows delivered before the crash", SETTLE, || {
+            union().len() >= 60
+        })
+        .await;
+        crash.cancel();
+        let all: Vec<i64> = (0..ROWS).collect();
+        wait_until(
+            "every row after node 1 restarted",
+            Duration::from_secs(40),
+            || union() == all,
+        )
+        .await;
+        stop.cancel();
+    };
+    tokio::join!(
+        node1,
+        fail_fast(
+            "node 2",
+            run_cluster_workflows(
+                vec![partitioned_workflow(VecSource::new(vec![]), &outs[1])],
+                &cfgs[1],
+                stop.clone(),
+                None,
+            )
+        ),
+        fail_fast(
+            "node 3",
+            run_cluster_workflows(
+                vec![partitioned_workflow(VecSource::new(vec![]), &outs[2])],
+                &cfgs[2],
+                stop.clone(),
+                None,
+            )
+        ),
+        scenario,
+    );
+
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for out in &outs {
+        for id in int_column(out, "amount") {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    assert_eq!(counts.len(), ROWS as usize);
+    assert!(
+        counts.values().all(|n| (1..=2).contains(n)),
+        "a row arrived more than twice: {counts:?}"
+    );
+    assert_rows_on_their_owner(&outs);
+}
+
+/// The leader stops while the cluster works through 30 registered batches:
+/// the survivors elect a new leader and finish every batch, and the replica
+/// holds every batch's claim as completed and nothing poisoned. The lease
+/// outlasts the election, so a claim in flight when the leader stops retries
+/// its writes until the new leader answers rather than waiting out the lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_stop_mid_registered_batches_completes_every_batch() {
+    use saci::distributed::consensus::state_machine::dump_state;
+    use saci::distributed::consensus::types::ClaimStatus;
+
+    const BATCHES: u64 = 30;
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let ring = peers(&reserve_ports::<3>());
+    let cfgs: [ServiceConfig; 3] = std::array::from_fn(|i| {
+        let mut cfg = NodeSpec::listed(i as u64 + 1, dirs[i].path(), &ring).config();
+        if let saci::service::ServiceMode::Cluster { config } = &mut cfg.mode {
+            config.lease_ttl_ms = 15_000;
+        }
+        cfg
+    });
+    let slots: [Slot; 3] = Default::default();
+    let cancels: [CancellationToken; 3] = Default::default();
+    let started: [Arc<AtomicUsize>; 3] = Default::default();
+    let finished: [Arc<AtomicUsize>; 3] = Default::default();
+    let total_finished = || {
+        finished
+            .iter()
+            .map(|f| f.load(Ordering::SeqCst))
+            .sum::<usize>()
+    };
+    let node = |i: usize| {
+        fail_fast(
+            ["node 1", "node 2", "node 3"][i],
+            run_cluster_workflows(
+                vec![batch_workflow(SlowCount {
+                    started: Arc::clone(&started[i]),
+                    finished: Arc::clone(&finished[i]),
+                    delay: Duration::from_millis(300),
+                })],
+                &cfgs[i],
+                cancels[i].clone(),
+                Some(slots[i].clone()),
+            ),
+        )
+    };
+
+    let stopped_leader = Mutex::new(None);
+    let scenario = async {
+        let mut ctrls = Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            ctrls.push(controller(slot, i as u64 + 1).await);
+        }
+        let refs: Vec<&ClusterController> = ctrls.iter().map(Arc::as_ref).collect();
+        let leader = agreed_leader(&refs).await;
+        let leader_ctrl = &ctrls[leader as usize - 1];
+        for batch_id in 0..BATCHES {
+            let batch = make_orders(&[("a", batch_id as i64)]);
+            leader_ctrl
+                .store()
+                .register_master_batch(batch_id, "Order".to_string(), 1, ipc_of(&batch), 1)
+                .await
+                .expect("register a batch");
+        }
+        wait_until("6 batches finished", SETTLE, || total_finished() >= 6).await;
+        cancels[leader as usize - 1].cancel();
+        let rest: Vec<&ClusterController> = (1..=3u64)
+            .filter(|id| *id != leader)
+            .map(|id| ctrls[id as usize - 1].as_ref())
+            .collect();
+        wait_until("a new leader among the survivors", SETTLE, || {
+            let seen: BTreeSet<Option<u64>> = rest.iter().map(|c| c.members().leader_id).collect();
+            seen.len() == 1 && seen.first().is_some_and(|l| l.is_some_and(|l| l != leader))
+        })
+        .await;
+        wait_until("every batch finished", Duration::from_secs(60), || {
+            total_finished() >= BATCHES as usize
+        })
+        .await;
+        // `finished` counts the processor, which runs before the ack: let the
+        // last acks commit before the survivors, the quorum, stop together.
+        wait_until("no batch mid-run", SETTLE, || {
+            started
+                .iter()
+                .zip(&finished)
+                .all(|(s, f)| s.load(Ordering::SeqCst) == f.load(Ordering::SeqCst))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for c in &rest {
+            assert_eq!(
+                c.store().poisoned_batches().expect("poisoned batches"),
+                Vec::<u64>::new()
+            );
+        }
+        *stopped_leader.lock().unwrap() = Some(leader);
+        drop(ctrls);
+        for c in &cancels {
+            c.cancel();
+        }
+    };
+    tokio::join!(node(0), node(1), node(2), scenario);
+    drop(slots);
+
+    let leader = stopped_leader.lock().unwrap().expect("leader recorded");
+    for id in (1..=3u64).filter(|id| *id != leader) {
+        let path = dirs[id as usize - 1].path().join("cluster-app.redb");
+        let deadline = Instant::now() + SETTLE;
+        let db = loop {
+            match redb::Database::open(&path) {
+                Ok(db) => break db,
+                Err(e) => assert!(Instant::now() < deadline, "open {path:?}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let (batches, claims, _, _, _) = dump_state(&db).expect("read the replica");
+        let ids: BTreeSet<u64> = batches.iter().map(|b| b.batch_id).collect();
+        assert_eq!(ids, (0..BATCHES).collect::<BTreeSet<u64>>(), "node {id}");
+        let open: Vec<_> = claims
+            .iter()
+            .filter(|(_, c)| c.status != ClaimStatus::Completed)
+            .collect();
+        assert!(open.is_empty(), "node {id}: claims not completed: {open:?}");
+        let completed: BTreeSet<u64> = claims.iter().map(|(_, c)| c.batch_id).collect();
+        assert_eq!(completed, ids, "node {id}: a batch has no completed claim");
+    }
+}
+
+/// Every node reads its own 100 rows and routes them across a three-node
+/// ring: each row lands on its owner exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_node_all_to_all_shuffle_delivers_each_row_exactly_once() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let ring = peers(&reserve_ports::<3>());
+    let cfgs: [ServiceConfig; 3] =
+        std::array::from_fn(|i| NodeSpec::listed(i as u64 + 1, dirs[i].path(), &ring).config());
+    let outs: [Collected; 3] = Default::default();
+    let stop = CancellationToken::new();
+    let node = |i: usize| {
+        let start = i as i64 * 100;
+        fail_fast(
+            ["node 1", "node 2", "node 3"][i],
+            run_cluster_workflows(
+                vec![partitioned_workflow(
+                    VecSource::paced(
+                        one_row_batches(start..start + 100),
+                        Duration::from_millis(5),
+                    ),
+                    &outs[i],
+                )],
+                &cfgs[i],
+                stop.clone(),
+                None,
+            ),
+        )
+    };
+    let scenario = async {
+        wait_until("300 rows delivered", Duration::from_secs(40), || {
+            outs.iter().map(row_count).sum::<usize>() >= 300
+        })
+        .await;
+        stop.cancel();
+    };
+    tokio::join!(node(0), node(1), node(2), scenario);
+
+    let mut all: Vec<i64> = outs.iter().flat_map(|o| int_column(o, "amount")).collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..300).collect::<Vec<i64>>());
+    assert_rows_on_their_owner(&outs);
+}
+
+/// Node 2 first runs the graph under another workflow id: node 1 queues the
+/// rows node 2 owns and its source pauses. Once node 2 runs the right id,
+/// every row arrives exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_running_another_workflow_id_pauses_the_sender_until_it_matches() {
+    const ROWS: i64 = 100;
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let ring = peers(&reserve_ports::<2>());
+    let cfg1 = NodeSpec::listed(1, dir1.path(), &ring).config();
+    let cfg2 = NodeSpec::listed(2, dir2.path(), &ring).config();
+    let out1 = Collected::default();
+    let out2 = Collected::default();
+    let source = VecSource::paced(one_row_batches(0..ROWS), Duration::from_millis(10));
+    let popped = Arc::clone(&source.popped);
+    let slot1 = Slot::default();
+    let stop = CancellationToken::new();
+    let first_run = CancellationToken::new();
+
+    let node2 = async {
+        let mut renamed = BuiltWorkflow::builder("stream_renamed")
+            .source("src", "Order", VecSource::new(vec![]))
+            .sink("out", "Order", CollectingSink::new(Arc::clone(&out2)))
+            .link("src", "out")
+            .build()
+            .unwrap();
+        renamed.nodes[0].downstream[0].partition_by = Some(hash_by_customer());
+        fail_fast(
+            "node 2 (renamed)",
+            run_cluster_workflows(vec![renamed], &cfg2, first_run.clone(), None),
+        )
+        .await;
+        wait_for_port(ring[1].1).await;
+        fail_fast(
+            "node 2 (matching)",
+            run_cluster_workflows(
+                vec![partitioned_workflow(VecSource::new(vec![]), &out2)],
+                &cfg2,
+                stop.clone(),
+                None,
+            ),
+        )
+        .await;
+    };
+    let scenario = async {
+        let ctrl1 = controller(&slot1, 1).await;
+        wait_until("node 1 to queue rows for node 2", SETTLE, || {
+            ctrl1.exchange_router().stats().outbox_entries > 0
+        })
+        .await;
+        let before = popped.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = popped.load(Ordering::SeqCst);
+        assert!(
+            after <= before + 1,
+            "node 1's source kept reading: {before} -> {after}"
+        );
+        assert_eq!(row_count(&out2), 0, "node 2 took rows under another id");
+        drop(ctrl1);
+        first_run.cancel();
+        wait_until("every row", Duration::from_secs(40), || {
+            row_count(&out1) + row_count(&out2) >= ROWS as usize
+        })
+        .await;
+        stop.cancel();
+    };
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(
+                vec![partitioned_workflow(source, &out1)],
+                &cfg1,
+                stop.clone(),
+                Some(slot1.clone()),
+            )
+        ),
+        node2,
+        scenario,
+    );
+
+    let mut all = int_column(&out1, "amount");
+    all.extend(int_column(&out2, "amount"));
+    all.sort_unstable();
+    assert_eq!(all, (0..ROWS).collect::<Vec<i64>>());
+    assert_rows_on_their_owner(&[out1, out2]);
+}
+
+/// Junk on node 2's peer port (an oversized length prefix, a frame that is
+/// not a request, a frame cut short and held open) is dropped without
+/// disturbing Raft or the exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn garbage_on_the_peer_port_does_not_disturb_raft_or_exchange() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ROWS: i64 = 100;
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let ring = peers(&reserve_ports::<2>());
+    let cfg1 = NodeSpec::listed(1, dir1.path(), &ring).config();
+    let cfg2 = NodeSpec::listed(2, dir2.path(), &ring).config();
+    let out1 = Collected::default();
+    let out2 = Collected::default();
+    let slot1 = Slot::default();
+    let slot2 = Slot::default();
+    let stop = CancellationToken::new();
+    let source = VecSource::paced(one_row_batches(0..ROWS), Duration::from_millis(10));
+
+    let scenario = async {
+        let ctrl1 = controller(&slot1, 1).await;
+        let ctrl2 = controller(&slot2, 2).await;
+        agreed_leader(&[&ctrl1, &ctrl2]).await;
+        let term = max_term(&[&ctrl1, &ctrl2]);
+        let peer = ring[1].1;
+        let connect = || async move {
+            tokio::net::TcpStream::connect(peer)
+                .await
+                .expect("connect to node 2's peer port")
+        };
+        let mut oversized = connect().await;
+        oversized
+            .write_all(&(16 * 1024 * 1024u32 + 1).to_be_bytes())
+            .await
+            .unwrap();
+        let mut junk = connect().await;
+        junk.write_all(&5u32.to_be_bytes()).await.unwrap();
+        junk.write_all(b"hello").await.unwrap();
+        let mut held = connect().await;
+        held.write_all(&1000u32.to_be_bytes()).await.unwrap();
+        held.write_all(&[0u8; 10]).await.unwrap();
+        for (name, conn) in [("oversized", &mut oversized), ("junk", &mut junk)] {
+            let mut buf = [0u8; 64];
+            let closed = async {
+                loop {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), closed)
+                .await
+                .unwrap_or_else(|_| panic!("node 2 kept the {name} connection open"));
+        }
+        wait_until("every row", Duration::from_secs(40), || {
+            row_count(&out1) + row_count(&out2) >= ROWS as usize
+        })
+        .await;
+        assert_eq!(voter_ids(&ctrl1), vec![1, 2]);
+        assert_eq!(voter_ids(&ctrl2), vec![1, 2]);
+        assert_eq!(max_term(&[&ctrl1, &ctrl2]), term, "an election ran");
+        drop(held);
+        stop.cancel();
+    };
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(
+                vec![partitioned_workflow(source, &out1)],
+                &cfg1,
+                stop.clone(),
+                Some(slot1.clone()),
+            )
+        ),
+        fail_fast(
+            "node 2",
+            run_cluster_workflows(
+                vec![partitioned_workflow(VecSource::new(vec![]), &out2)],
+                &cfg2,
+                stop.clone(),
+                Some(slot2.clone()),
+            )
+        ),
+        scenario,
+    );
+
+    let mut all = int_column(&out1, "amount");
+    all.extend(int_column(&out2, "amount"));
+    all.sort_unstable();
+    assert_eq!(all, (0..ROWS).collect::<Vec<i64>>());
 }

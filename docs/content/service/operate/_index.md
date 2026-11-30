@@ -161,7 +161,7 @@ system, so copy the one nearest your own and edit its `config` blocks.
 | `redb_connector.kdl` | embedded `redb` key/value source and sink transport: [redb](@/service/connectors/redb.md) | yes |
 | `dlq.kdl` | dead letter queue capture and replay: [Dead letter queue](@/service/operate/dead-letter-queue.md) | yes |
 | `governance.kdl` | corrupt-record DLQ isolation, data quality quarantine, schema evolution, and OpenLineage: [Declarative operators](@/service/processors/operators.md) | yes |
-| `cluster.kdl` | a three-node cluster template: [Running a cluster](@/service/operate/cluster.md) | no: `--features service-cluster` |
+| `cluster.kdl` | a three-node cluster template: [Running a cluster](@/service/operate/cluster.md) | no: `--features server,service-cluster` |
 | `extension_example.kdl` | the template for your own connectors: [Embedding saci-service](@/library/service/_index.md) | no: the `mongo` and `clickhouse-enriched` connectors are not built in, so the stock binary cannot run it at any feature level; a custom server registers them with `saci::service::cli::main_with` |
 
 Validate one, then serve it:

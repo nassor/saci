@@ -46,7 +46,8 @@ use super::{
     CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, EXCHANGE_READ_TIMEOUT,
     EXCHANGE_WRITE_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES, POOL_CAPACITY, POOL_MAX_IDLE,
     PROPOSAL_FORWARD_READ_TIMEOUT, RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse,
-    SNAPSHOT_CHUNK_BYTES, SnapshotChunkMsg, SnapshotFinalMsg, TransportError,
+    SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAX_TRANSFER_BYTES, SnapshotChunkMsg, SnapshotFinalMsg,
+    TransportError,
 };
 #[cfg(feature = "distributed-raft")]
 use crate::distributed::consensus::driver::MembershipError;
@@ -301,9 +302,20 @@ impl TcpNetwork {
         Ok(resp)
     }
 
+    /// Refuse a snapshot body larger than the receiver's transfer cap.
+    fn snapshot_fits_transfer(total: usize) -> Result<(), TransportError> {
+        if total > SNAPSHOT_MAX_TRANSFER_BYTES {
+            return Err(TransportError::EncodeError(format!(
+                "snapshot of {total} bytes exceeds the {SNAPSHOT_MAX_TRANSFER_BYTES} byte transfer cap"
+            )));
+        }
+        Ok(())
+    }
+
     /// Send snapshot chunks and await the final `SnapshotDone` response.
     async fn send_snapshot_chunks(
         pool: &PeerPool,
+        target: u64,
         vote: VoteOf<SaciTypeConfig>,
         snapshot: SnapshotOf<SaciTypeConfig, Cursor<Vec<u8>>>,
         transfer_id: u64,
@@ -312,6 +324,19 @@ impl TcpNetwork {
         let body: Vec<u8> = snapshot.snapshot.into_inner();
         let total = body.len();
         let mut offset = 0usize;
+
+        if let Err(e) = Self::snapshot_fits_transfer(total) {
+            #[cfg(feature = "tracing")]
+            tracing::error!(
+                target: crate::distributed::CLUSTER_LOG_TARGET,
+                node = target,
+                bytes = total,
+                "snapshot exceeds the peer transfer cap; the node cannot catch up"
+            );
+            #[cfg(not(feature = "tracing"))]
+            let _ = target;
+            return Err(e.into_streaming_error());
+        }
 
         // A single stream is held for the whole transfer so the server can correlate
         // chunks by transfer_id.
@@ -465,7 +490,8 @@ impl RaftNetworkV2<SaciTypeConfig> for TcpNetwork {
     ) -> Result<SnapshotResponse<SaciTypeConfig>, StreamingError<SaciTypeConfig>> {
         let transfer_id = TRANSFER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-        let send_fut = Self::send_snapshot_chunks(&self.pool, vote, snapshot, transfer_id);
+        let send_fut =
+            Self::send_snapshot_chunks(&self.pool, self.target, vote, snapshot, transfer_id);
 
         tokio::select! {
             result = send_fut => result,
@@ -526,6 +552,47 @@ async fn get_exchange_pool(addr: &str) -> Arc<PeerPool> {
     pool_for(&EXCHANGE_POOLS, addr).await
 }
 
+/// Why [`send_pooled_rpc`] failed: `unreached` when the peer cannot have
+/// handled the request (the connection or the frame write failed) or closed
+/// the connection without answering, the shape a stopped peer leaves.
+#[cfg(feature = "distributed-raft")]
+#[derive(Debug)]
+struct RpcError {
+    unreached: bool,
+    message: String,
+}
+
+#[cfg(feature = "distributed-raft")]
+impl RpcError {
+    fn unreached(message: String) -> Self {
+        Self {
+            unreached: true,
+            message,
+        }
+    }
+
+    fn failed(message: String) -> Self {
+        Self {
+            unreached: false,
+            message,
+        }
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+impl From<RpcError> for SaciError {
+    fn from(e: RpcError) -> Self {
+        SaciError::generic(e.message)
+    }
+}
+
 /// Send one request frame over a connection from `pool` and read the response.
 ///
 /// Uses [`CONNECT_TIMEOUT`] for the TCP connect, `write_timeout` for the
@@ -533,7 +600,7 @@ async fn get_exchange_pool(addr: &str) -> Arc<PeerPool> {
 ///
 /// # Errors
 ///
-/// Returns a [`SaciError`] if the connection fails, the write or read times
+/// Returns an [`RpcError`] if the connection fails, the write or read times
 /// out, or the response does not decode.
 #[cfg(feature = "distributed-raft")]
 async fn send_pooled_rpc(
@@ -543,25 +610,25 @@ async fn send_pooled_rpc(
     read_timeout: Duration,
     write_timeout: Duration,
     label: &str,
-) -> SaciResult<RpcResponse> {
+) -> Result<RpcResponse, RpcError> {
     let mut stream = pool
         .acquire()
         .await
-        .map_err(|e| SaciError::generic(format!("{label}: connect to {addr}: {e:?}")))?;
+        .map_err(|e| RpcError::unreached(format!("{label}: connect to {addr}: {e:?}")))?;
 
     let bytes = serde_json::to_vec(envelope)
-        .map_err(|e| SaciError::generic(format!("{label}: serialize envelope: {e}")))?;
+        .map_err(|e| RpcError::failed(format!("{label}: serialize envelope: {e}")))?;
 
     let write_res = tokio::time::timeout(write_timeout, write_frame(&mut stream, &bytes)).await;
     match write_res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             pool.record_failure().await;
-            return Err(SaciError::generic(format!("{label}: write frame: {e}")));
+            return Err(RpcError::unreached(format!("{label}: write frame: {e}")));
         }
         Err(_) => {
             pool.record_failure().await;
-            return Err(SaciError::generic(format!(
+            return Err(RpcError::unreached(format!(
                 "{label}: write timeout to {addr}"
             )));
         }
@@ -572,17 +639,17 @@ async fn send_pooled_rpc(
         Ok(Ok(Some(raw))) => raw,
         Ok(Ok(None)) => {
             pool.record_failure().await;
-            return Err(SaciError::generic(format!(
+            return Err(RpcError::unreached(format!(
                 "{label}: connection reset by {addr}"
             )));
         }
         Ok(Err(e)) => {
             pool.record_failure().await;
-            return Err(SaciError::generic(format!("{label}: read frame: {e}")));
+            return Err(RpcError::failed(format!("{label}: read frame: {e}")));
         }
         Err(_) => {
             pool.record_failure().await;
-            return Err(SaciError::generic(format!(
+            return Err(RpcError::failed(format!(
                 "{label}: read timeout from {addr}"
             )));
         }
@@ -596,7 +663,7 @@ async fn send_pooled_rpc(
         }
         Err(e) => {
             pool.record_failure().await;
-            Err(SaciError::generic(format!("{label}: response decode: {e}")))
+            Err(RpcError::failed(format!("{label}: response decode: {e}")))
         }
     }
 }
@@ -610,15 +677,16 @@ async fn send_pooled_rpc(
 ///
 /// Returns a [`SaciError`] if the connection fails, the write/read times out,
 /// or the leader returns an error response. A node that answers it is no
-/// longer the leader returns [`SaciError::Distributed`], a retryable error,
-/// because leadership moved while the proposal was in flight.
+/// longer the leader, and a leader that cannot be reached or closes the
+/// connection unanswered (it stopped, so an election follows), return
+/// [`SaciError::Distributed`], a retryable error.
 #[cfg(feature = "distributed-raft")]
 pub(crate) async fn forward_proposal(
     addr: &str,
     cmd: ConsensusCommand,
 ) -> SaciResult<ConsensusResponse> {
     let envelope = RpcEnvelope::ProposalForward { command: cmd };
-    match send_pooled_rpc(
+    let answer = send_pooled_rpc(
         get_forward_pool(addr).await,
         addr,
         &envelope,
@@ -626,8 +694,15 @@ pub(crate) async fn forward_proposal(
         RPC_WRITE_TIMEOUT,
         "forward_proposal",
     )
-    .await?
-    {
+    .await
+    .map_err(|e| {
+        if e.unreached {
+            SaciError::distributed(format!("{e}; the leader is unreachable"))
+        } else {
+            SaciError::from(e)
+        }
+    })?;
+    match answer {
         RpcResponse::ProposalResult {
             ok: Some(result), ..
         } => Ok(result),
@@ -907,6 +982,15 @@ impl RaftNetworkFactory<SaciTypeConfig> for TcpNetworkFactory {
 #[cfg(all(test, feature = "distributed-raft"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_over_the_transfer_cap_is_refused_before_connecting() {
+        assert!(TcpNetwork::snapshot_fits_transfer(SNAPSHOT_MAX_TRANSFER_BYTES).is_ok());
+        match TcpNetwork::snapshot_fits_transfer(SNAPSHOT_MAX_TRANSFER_BYTES + 1) {
+            Err(TransportError::EncodeError(m)) => assert!(m.contains("transfer cap"), "{m}"),
+            other => panic!("expected EncodeError, got {other:?}"),
+        }
+    }
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
@@ -1104,7 +1188,7 @@ mod tests {
 
         let pool = PeerPool::new(listen_addr.to_string());
         let transfer_id = TRANSFER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let result = TcpNetwork::send_snapshot_chunks(&pool, vote, snapshot, transfer_id).await;
+        let result = TcpNetwork::send_snapshot_chunks(&pool, 2, vote, snapshot, transfer_id).await;
 
         assert!(
             result.is_ok(),
@@ -1219,21 +1303,39 @@ mod tests {
         }
     }
 
-    /// `forward_proposal` returns a connect error when the address is unreachable.
+    /// A leader nothing answers for (it stopped) is a retryable distributed
+    /// error, so a runner retries its ack until the election settles.
     #[tokio::test]
     async fn test_forward_proposal_connect_failure() {
-        use uuid::Uuid;
-
         // Port 1 is never listening.
-        let cmd = ConsensusCommand::AckClaim {
-            claim_id: Uuid::now_v7(),
-            instance_id: Uuid::now_v7(),
-        };
-        let result = forward_proposal("127.0.0.1:1", cmd).await;
-        assert!(
-            result.is_err(),
-            "expected connection failure, got: {result:?}"
-        );
+        let result = forward_proposal("127.0.0.1:1", ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("unreachable"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader that closes the connection without answering is unreachable
+    /// too.
+    #[tokio::test]
+    async fn forward_proposal_closed_unanswered_is_distributed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame(&mut stream).await;
+                drop(stream);
+            }
+        });
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("connection reset"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
     }
 
     // ── Circuit breaker state machine tests ───────────────────────────────────
@@ -1367,5 +1469,48 @@ mod tests {
         forget_peer_pools(addr).await;
         assert!(!FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr));
         assert!(!EXCHANGE_POOLS.lock().await.contains_key(addr));
+    }
+
+    /// A response that does not decode counts against the peer's circuit and
+    /// its stream is dropped, never returned to the pool.
+    #[tokio::test]
+    async fn undecodable_response_counts_against_the_circuit_and_is_not_pooled() {
+        let addr = free_addr();
+        tokio::spawn(async move {
+            let listener = TcpListener::bind(addr).await.unwrap();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    while let Ok(Some(_)) = read_frame(&mut stream).await {
+                        if write_frame(&mut stream, b"not json").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let pool = Arc::new(PeerPool::new(addr.to_string()));
+        for i in 0..CIRCUIT_OPEN_THRESHOLD {
+            let err = send_pooled_rpc(
+                Arc::clone(&pool),
+                &addr.to_string(),
+                &RpcEnvelope::MembershipQuery,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                "probe",
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("response decode"), "{err}");
+            assert!(
+                pool.idle.lock().await.is_empty(),
+                "attempt {i} pooled its stream"
+            );
+        }
+        assert!(
+            pool.circuit.lock().await.is_open(),
+            "{CIRCUIT_OPEN_THRESHOLD} undecodable answers must open the circuit"
+        );
     }
 }

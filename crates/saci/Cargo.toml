@@ -192,7 +192,9 @@ service-cluster = ["service", "distributed-raft"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
-arrow-array   = { workspace = true }
+# `chrono-tz` lets a cast read a named time zone such as "UTC": hash keys
+# are cast to `Utf8`, so without it a `Timestamp(_, "UTC")` key fails.
+arrow-array   = { workspace = true, features = ["chrono-tz"] }
 arrow-schema  = { workspace = true }
 arrow-buffer  = { workspace = true }
 arrow-select  = { workspace = true }

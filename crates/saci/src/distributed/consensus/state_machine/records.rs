@@ -121,6 +121,11 @@ pub struct ClaimRecord {
     /// the state it loaded no longer exists in that shape.
     #[serde(default)]
     pub accumulator_fenced: bool,
+    /// Set when a later save of the same chain superseded this claim's
+    /// accumulator checkpoint: a replayed save for this claim is refused, so
+    /// it cannot write back a checkpoint the chain already retired.
+    #[serde(default)]
+    pub accumulator_superseded: bool,
 }
 
 /// Stored checkpoint record.

@@ -737,6 +737,10 @@ pub fn validate_schema_fingerprint(runtime: u32, persisted: Option<u32>) -> Saci
 /// host is absent, the host it needs, and the `--features` flag that carries
 /// it.
 pub fn validate_build_capabilities(config: &ServiceConfig) -> SaciResult<()> {
+    if !cfg!(feature = "service-cluster") && matches!(config.mode, ServiceMode::Cluster { .. }) {
+        return Err(missing_cluster_host_error());
+    }
+
     for workflow in &config.workflows {
         if !cfg!(feature = "wasm-host")
             && let Some(spec) = workflow.wasm.first()
@@ -767,10 +771,6 @@ pub fn validate_build_capabilities(config: &ServiceConfig) -> SaciResult<()> {
                 ));
             }
         }
-    }
-
-    if !cfg!(feature = "service-cluster") && matches!(config.mode, ServiceMode::Cluster { .. }) {
-        return Err(missing_cluster_host_error());
     }
 
     if !cfg!(feature = "crypto") {

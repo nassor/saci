@@ -38,6 +38,7 @@ use crate::SaciResult;
 use crate::distributed::checkpoint::{Checkpoint, CheckpointStore};
 use crate::distributed::consensus::state_machine::{
     MasterBatchRecord, apply as sm_apply,
+    find_accumulator_chain_head as sm_find_accumulator_chain_head,
     find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id, find_first_pending_batch,
     read_checkpoint as sm_read_checkpoint, read_master_batch as sm_read_master_batch,
     read_poisoned_batches as sm_read_poisoned_batches,
@@ -167,6 +168,13 @@ impl SingleNodeStore {
             .await
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
+
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || sm_find_accumulator_chain_head(&db, instance_id))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
 }
 
 /// Internal storage for the multi-node (Raft) variant.
@@ -258,6 +266,18 @@ impl MultiNodeStore {
                 .lock()
                 .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
             sm_read_rebalanced_width(&db)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            sm_find_accumulator_chain_head(&db, instance_id)
         })
         .await
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
@@ -650,6 +670,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => {
                 Err(SaciError::generic(format!("renew_claim failed: {message}")))
             }
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "renew_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "renew_claim unexpected response: {other:?}"
             ))),
@@ -668,6 +691,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => {
                 Err(SaciError::generic(format!("ack_claim failed: {message}")))
             }
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "ack_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "ack_claim unexpected response: {other:?}"
             ))),
@@ -686,6 +712,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "release_claim failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "release_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "release_claim unexpected response: {other:?}"
             ))),
@@ -706,6 +735,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "poison_batch failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "poison_batch: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "poison_batch unexpected response: {other:?}"
             ))),
@@ -760,6 +792,9 @@ impl CheckpointStore for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "save_checkpoint failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "save_checkpoint: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "save_checkpoint unexpected response: {other:?}"
             ))),
@@ -795,6 +830,9 @@ impl CheckpointStore for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "save_accumulator_checkpoint failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "save_accumulator_checkpoint: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "save_accumulator_checkpoint unexpected response: {other:?}"
             ))),
@@ -823,6 +861,16 @@ impl CheckpointStore for RedbSharedStore {
             Self::SingleNode(s) => s.persisted_schema_id().await,
             #[cfg(feature = "distributed-raft")]
             Self::MultiNode(m) => m.persisted_schema_id().await,
+        }
+    }
+
+    /// Newest accumulator checkpoint `instance_id` saved, read from this
+    /// node's replica.
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        match self {
+            Self::SingleNode(s) => s.accumulator_chain_head(instance_id).await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.accumulator_chain_head(instance_id).await,
         }
     }
 }

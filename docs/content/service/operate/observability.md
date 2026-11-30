@@ -384,7 +384,7 @@ Each entry names the series, then its type and its labels, then what moves it.
 :   one workflow pass, which under an admission credit is one credit-sized admission per source rather than one drain to EOF
 
 `saci_workflow_pass_errors_total` <small>counter, labels `workflow`</small>
-:   a processor run that failed, plus in cluster mode a lease renewal or a post-run persist failure, a batch dropped because it could not be partitioned, and a peer batch an `exchange` stage dropped for its schema. Source and sink failures stay on `/status`, so a processor alert is not diluted by them
+:   a processor run that failed, plus in cluster mode a lease renewal or a post-run persist failure, a batch dropped because it could not be partitioned, and a peer batch an `exchange` stage dropped for its schema. In standalone mode source and sink failures stay on `/status`; in cluster mode a failed source poll is counted here, and it and a peer slice that could not be appended are logged on `saci::cluster`
 
 `saci_stage_duration_seconds` <small>histogram, no labels</small>
 :   the lifetime of one stage inside a native pipeline

@@ -55,8 +55,9 @@ pub struct Checkpoint {
 pub struct ConsumedShard {
     /// Partition ordinal of the shard.
     pub ordinal: u32,
-    /// `created_at` of the shard checkpoint the runner loaded.
-    pub created_at: u64,
+    /// `created_at` of the shard checkpoint the runner loaded, or `None` when
+    /// no shard existed for `ordinal` when the runner looked.
+    pub created_at: Option<u64>,
 }
 
 /// Persistent storage for Arrow-IPC pipeline checkpoints.
@@ -135,6 +136,18 @@ pub trait CheckpointStore: Send + Sync {
     /// Used at startup to refuse a redeployed pipeline whose schema
     /// fingerprint does not match the state it would resume against.
     async fn persisted_schema_id(&self) -> SaciResult<Option<u32>> {
+        Ok(None)
+    }
+
+    /// Claim id of the newest accumulator checkpoint saved by a runner with
+    /// `instance_id`, so a restarted runner resumes its chain. The default
+    /// answers `Ok(None)`: the runner then starts from its rebalanced shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let _ = instance_id;
         Ok(None)
     }
 }

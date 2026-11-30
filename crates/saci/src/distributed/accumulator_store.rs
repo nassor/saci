@@ -78,7 +78,8 @@ pub async fn load_accumulator_state(
 /// checkpoint's `created_at`, which the next save passes back as a
 /// [`ConsumedShard`] so the store removes exactly the shard that was read.
 ///
-/// Returns `Ok(None)` when no shard exists for the ordinal or it holds no rows.
+/// Returns `Ok(None)` when no shard exists for the ordinal; a shard that
+/// holds no rows answers `Some((None, created_at))`.
 ///
 /// # Errors
 ///
@@ -87,7 +88,7 @@ pub async fn load_accumulator_state(
 pub async fn load_accumulator_shard(
     store: &(impl CheckpointStore + ?Sized),
     ordinal: u32,
-) -> SaciResult<Option<(RecordBatch, u64)>> {
+) -> SaciResult<Option<(Option<RecordBatch>, u64)>> {
     let checkpoint = store
         .load_checkpoint(
             partition_accumulator_claim_id(ordinal),
@@ -97,7 +98,7 @@ pub async fn load_accumulator_shard(
     let Some(cp) = checkpoint else {
         return Ok(None);
     };
-    Ok(decode_accumulator_ipc(&cp.payload)?.map(|batch| (batch, cp.created_at)))
+    Ok(Some((decode_accumulator_ipc(&cp.payload)?, cp.created_at)))
 }
 
 /// Persist the window accumulator component from `data` to `store` under

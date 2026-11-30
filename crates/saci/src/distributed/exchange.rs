@@ -324,9 +324,11 @@ pub trait ExchangePeerSender: Send + Sync {
 
 /// Default TCP sender routing exchange frames through the pooled consensus/peer
 /// TCP transport (`RpcEnvelope::ExchangeBatch`).
+#[cfg(feature = "distributed-raft")]
 #[derive(Debug, Default)]
 pub struct TcpExchangeSender;
 
+#[cfg(feature = "distributed-raft")]
 #[async_trait]
 impl ExchangePeerSender for TcpExchangeSender {
     async fn send_exchange(
@@ -335,17 +337,7 @@ impl ExchangePeerSender for TcpExchangeSender {
         target_addr: &str,
         env: ExchangeEnvelope,
     ) -> SaciResult<u32> {
-        #[cfg(feature = "distributed-raft")]
-        {
-            crate::distributed::consensus::transport::send_exchange_batch(target_addr, env).await
-        }
-        #[cfg(not(feature = "distributed-raft"))]
-        {
-            let _ = (target_addr, env);
-            Err(SaciError::configuration(
-                "TCP exchange transport requires the `distributed-raft` feature",
-            ))
-        }
+        crate::distributed::consensus::transport::send_exchange_batch(target_addr, env).await
     }
 }
 
@@ -691,6 +683,7 @@ impl std::fmt::Debug for ExchangeRouter {
 
 impl ExchangeRouter {
     /// Create a router backed by [`TcpExchangeSender`].
+    #[cfg(feature = "distributed-raft")]
     #[must_use]
     pub fn new(node_id: u64, members: BTreeMap<u64, String>) -> Self {
         Self::with_sender(node_id, members, Arc::new(TcpExchangeSender))
@@ -1032,7 +1025,17 @@ impl ExchangeRouter {
 
         {
             // Re-checked under the lock that records the sequence, so two
-            // copies of one envelope arriving at once queue rows once.
+            // copies of one envelope arriving at once queue rows once. The
+            // `workflows` guard is held through the push, so a
+            // `close_workflow` that returned fences this ingest. Lock order:
+            // `workflows`, then `last_seq`.
+            let workflows = self.workflows.read().unwrap_or_else(|e| e.into_inner());
+            if !workflows.get(&sender_key.2).is_some_and(|e| e.open) {
+                return Err(SaciError::generic(format!(
+                    "exchange workflow '{}' is not running on this node",
+                    sender_key.2
+                )));
+            }
             let mut last_seq = self.last_seq.lock().unwrap_or_else(|e| e.into_inner());
             if last_seq
                 .get(&sender_key)
@@ -1049,6 +1052,8 @@ impl ExchangeRouter {
             let (sender, epoch, workflow) = &sender_key;
             last_seq.retain(|(src, e, wf), _| !(src == sender && wf == workflow && e != epoch));
             last_seq.insert(sender_key, env.sequence);
+            drop(last_seq);
+            drop(workflows);
         }
 
         if batch_count > 0 {
@@ -1843,7 +1848,7 @@ mod tests {
         let ring = members(&[1, 2]);
         let r1 = mesh.add_router(1, ring.clone());
         let r2 = mesh.add_router(2, ring);
-        let outsider = ExchangeRouter::new(9, members(&[9]));
+        let outsider = InMemoryExchangeMesh::new().add_router(9, members(&[9]));
         let ipc = encode_batch_ipc(&make_large_batch(2, 4)).unwrap();
         let refusal = |env: ExchangeEnvelope| r2.ingest_envelope(env).unwrap_err().to_string();
 
@@ -2156,7 +2161,7 @@ mod tests {
         let ids = ["p1".to_string(), "p2".to_string()];
         let batch = make_large_batch(2, 4);
         let pending_for_p1 = |stage: &str| {
-            let router = ExchangeRouter::new(1, members(&[1]));
+            let router = InMemoryExchangeMesh::new().add_router(1, members(&[1]));
             router
                 .inbox("wf", stage, "T")
                 .try_push(batch.clone())
@@ -2362,6 +2367,7 @@ mod tests {
     }
 
     /// Eight distinct keys, so a two-node ring sends part of it to the peer.
+    #[cfg(feature = "tracing")]
     fn keyed_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Utf8, false),
@@ -2380,11 +2386,13 @@ mod tests {
 
     /// Fails every odd-numbered send, delivering the even ones through
     /// `inner`: a peer that flaps between reachable and not.
+    #[cfg(feature = "tracing")]
     struct AlternatingSender {
         inner: Arc<dyn ExchangePeerSender>,
         attempts: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(feature = "tracing")]
     #[async_trait]
     impl ExchangePeerSender for AlternatingSender {
         async fn send_exchange(
@@ -2485,7 +2493,7 @@ mod tests {
     /// `pin_members` replaces it.
     #[test]
     fn pinned_ring_ignores_set_members() {
-        let router = ExchangeRouter::new(1, members(&[1, 2, 3]));
+        let router = InMemoryExchangeMesh::new().add_router(1, members(&[1, 2, 3]));
         router.pin_members(members(&[2, 3]));
         router.set_members(members(&[1, 2, 3, 4]));
         let ids = |r: &ExchangeRouter| -> Vec<u64> {
@@ -2496,6 +2504,19 @@ mod tests {
         assert_eq!(ids(&router), [2, 3, 4]);
         router.set_members(members(&[1]));
         assert_eq!(ids(&router), [2, 3, 4]);
+    }
+
+    #[test]
+    fn single_member_ring_refuses_missing_hash_key() {
+        let router = InMemoryExchangeMesh::new().add_router(1, members(&[1]));
+        let mode = PartitionMode::Hash {
+            keys: vec!["nope".into()],
+        };
+        assert!(
+            router
+                .enqueue_partitioned("wf", "ex", "Order", &make_large_batch(4, 4), &mode)
+                .is_err()
+        );
     }
 
     /// A corrupt Arrow IPC stream whose buffer spans trigger an assertion panic
@@ -2575,5 +2596,84 @@ mod tests {
             })
             .collect();
         assert_eq!(received_in_order, (0..16).collect::<Vec<_>>());
+    }
+
+    /// An ingest racing `close_workflow` either lands before the close
+    /// returns or is refused: no row arrives after it.
+    #[test]
+    fn close_workflow_fences_an_ingest_in_flight() {
+        let ipc = encode_batch_ipc(&make_large_batch(4, 4)).unwrap();
+        for _ in 0..500 {
+            let mesh = InMemoryExchangeMesh::new();
+            let ring = members(&[1, 2]);
+            let r1 = mesh.add_router(1, ring.clone());
+            let r2 = mesh.add_router(2, ring);
+            r2.register_workflow("wf");
+            let env = envelope(&r1, "wf", "ex", 1, ipc.clone());
+            std::thread::scope(|s| {
+                let ingest = s.spawn(|| r2.ingest_envelope(env));
+                r2.close_workflow("wf");
+                let after = r2.pending_rows("wf");
+                let _ = ingest.join().unwrap();
+                assert_eq!(r2.pending_rows("wf"), after);
+            });
+        }
+    }
+
+    /// A restarted sender starts its sequence again at 1 under a new epoch:
+    /// the receiver accepts it, forgets the old epoch's entry and still
+    /// drops a retry of the new envelope.
+    #[test]
+    fn restarted_sender_epoch_resets_dedup() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r1 = mesh.add_router(1, ring.clone());
+        let r2 = mesh.add_router(2, ring);
+        r2.register_workflow("wf");
+        let ipc = encode_batch_ipc(&make_large_batch(5, 4)).unwrap();
+
+        assert_eq!(
+            r2.ingest_envelope(envelope(&r1, "wf", "ex", 100, ipc.clone()))
+                .unwrap(),
+            5
+        );
+        let mut restarted = envelope(&r1, "wf", "ex", 1, ipc);
+        restarted.sender_epoch = r1.epoch.wrapping_add(1);
+        assert_eq!(r2.ingest_envelope(restarted.clone()).unwrap(), 5);
+        assert_eq!(r2.ingest_envelope(restarted).unwrap(), 0);
+
+        assert_eq!(r2.last_seq.lock().unwrap().len(), 1);
+        assert_eq!(r2.stats().duplicates_dropped, 1);
+        assert_eq!(r2.inbox("wf", "ex", "Order").pending_rows(), 10);
+    }
+
+    /// A gather ordinal past the ring lands on the last voter.
+    #[tokio::test]
+    async fn gather_past_ring_reaches_last_voter() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2, 3]);
+        let routers: Vec<_> = [1, 2, 3]
+            .iter()
+            .map(|id| mesh.add_router(*id, ring.clone()))
+            .collect();
+        for r in &routers {
+            r.register_workflow("wf");
+        }
+        routers[0]
+            .enqueue_partitioned(
+                "wf",
+                "ex",
+                "Order",
+                &make_large_batch(6, 4),
+                &PartitionMode::Gather { target_ordinal: 9 },
+            )
+            .unwrap();
+        assert_eq!(routers[0].flush_outbox("wf").await, 0);
+        assert_eq!(routers[0].inbox("wf", "ex", "Order").pending_rows(), 0);
+        assert_eq!(routers[1].inbox("wf", "ex", "Order").pending_rows(), 0);
+        assert_eq!(
+            vals(&routers[2].inbox("wf", "ex", "Order").drain()),
+            (0..6).collect::<Vec<_>>()
+        );
     }
 }

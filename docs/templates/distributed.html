@@ -416,7 +416,8 @@ cargo run -p saci --example distributed_windowed --features distributed,windows<
 <h2 id="state">Where state lives</h2>
 
 <p>
-    A cluster node's <code>data_dir</code> holds four files and nothing else.
+    A cluster node's <code>data_dir</code> holds four files, plus <code>removed.lock</code> on a removed node and a
+    <code>dlq/</code> directory when a workflow's <code>dlq</code> store is <code>redb</code>.
     <code>raft-log.redb</code> is this node's raft log. <code>cluster-app.redb</code> is the
     replicated application state. Every node applies the same committed entries in the same
     order, so every node ends with the same copy. <code>bootstrap.lock</code> and
@@ -657,11 +658,46 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     hand-rolling it is only for embedding the runner in your own process.
 </p>
 
+<h2 id="exchange">Moving rows between nodes</h2>
+
+<p>
+    Registered batches travel through raft. Rows a cluster DAG moves between nodes, behind a
+    <code>partition_by</code> link or an <code>exchange</code> operator, do not: they go peer
+    to peer over the same TCP port, through <code>ExchangeRouter</code>.
+</p>
+
+<p>
+    The router partitions each batch across the voter ring: the voters sorted by node id, so
+    partition ordinal <code>i</code> belongs to the <code>i</code>-th voter. A slice this node
+    owns goes straight into a local inbox. A slice another node owns is encoded as Arrow IPC,
+    split into chunks of up to 4&nbsp;MiB and queued in that peer's outbox, one queue per
+    target. Each queue is sent in order in the background, and an entry leaves it only once
+    the peer acknowledged it; a failed send keeps it at the head and backs that peer off from
+    50&nbsp;ms to 5&nbsp;s.
+</p>
+
+<p>
+    Every envelope carries a sequence number that rises per sender, and the sender's epoch,
+    a value drawn once per process. A receiver keeps the highest sequence it accepted for each
+    sender, epoch and workflow and drops a retry of an envelope it already took, so a lost
+    acknowledgement does not duplicate rows. A restarted sender has a new epoch, so its
+    sequence starts again at 1 without being mistaken for a replay.
+</p>
+
+<p>
+    Every envelope also carries the sender's ring hash, computed over the sorted voter ids. A
+    receiver whose own ring differs refuses the envelope, so a slice partitioned under an old
+    membership never lands on a node that partitions under the new one. When the ring changes
+    the sender re-partitions its queued entries under the new ring before it sends them; rows
+    whose acknowledgement was lost across that change can arrive twice. Rows a receiver
+    acknowledged live in its memory until processed, and are lost if it crashes.
+</p>
+
 <h2 id="caps">Payload caps</h2>
 
 <p>
-    Three constants bound what one proposal, one snapshot chunk and one peer frame may
-    carry.
+    These constants bound what one proposal, one snapshot and one peer frame may carry, and
+    how much the exchange holds.
 </p>
 
 <table class="rule-table">
@@ -684,7 +720,40 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
             <td><code>MAX_FRAME_BYTES</code></td>
             <td>16&nbsp;MiB</td>
             <td>One length-prefixed TCP frame on the peer transport, which carries raft
-                messages, forwarded proposals and snapshot chunks. Same file.</td>
+                messages, forwarded proposals, snapshot chunks, exchange envelopes and
+                membership requests. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_MAX_TRANSFER_BYTES</code></td>
+            <td>256&nbsp;MiB</td>
+            <td>One whole snapshot transfer. A node whose replicated state is larger cannot
+                install a snapshot, so it cannot join or catch up past the purged log. Same
+                file.</td>
+        </tr>
+        <tr>
+            <td><code>MAX_EXCHANGE_IPC_BYTES</code></td>
+            <td>12&nbsp;MiB less 64&nbsp;KiB</td>
+            <td>The Arrow IPC payload of one exchange envelope, what a 16&nbsp;MiB frame carries
+                after base64. A single row that encodes larger cannot be sent, and the batch
+                holding it fails before any of it is queued. In
+                <code>src/distributed/exchange.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>DEFAULT_EXCHANGE_CHUNK_BYTES</code></td>
+            <td>4&nbsp;MiB</td>
+            <td>The size the router splits an outgoing slice into. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>DEFAULT_INBOX_BYTES</code></td>
+            <td>256&nbsp;MiB</td>
+            <td>One inbox. A peer whose envelope would take it past this gets an error and
+                retries from its outbox, which is how backpressure reaches the sender. Same
+                file.</td>
+        </tr>
+        <tr>
+            <td><code>MAX_INBOXES</code></td>
+            <td>4096</td>
+            <td>The inboxes one router creates for envelopes from peers. Same file.</td>
         </tr>
     </tbody>
 </table>

@@ -165,8 +165,12 @@ max-threads = 1
 filter = 'binary_id(=saci::distributed_cluster_dag)'
 test-group = "cluster-loopback"
 threads-required = 4
+# A test still running after 300 s is killed, so a shutdown hang fails
+# the run instead of running to the CI job limit.
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'binary_id(=saci::distributed_cluster_dag)'
 test-group = "cluster-loopback"
 threads-required = 4
+slow-timeout = { period = "60s", terminate-after = 5 }

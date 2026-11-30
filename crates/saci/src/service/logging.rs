@@ -380,6 +380,24 @@ mod tests {
         );
     }
 
+    /// The cluster target's warnings pass at the default level and under
+    /// `RUST_LOG=off`; its chatter below warn does not.
+    #[test]
+    fn the_cluster_target_passes_at_error_and_under_rust_log_off() {
+        for filter in [
+            env_filter_for("error", None),
+            env_filter_for("error", Some("off")),
+        ] {
+            let logs = records_under(filter, || {
+                tracing::info!(target: CLUSTER_TARGET, "cluster chatter");
+                tracing::warn!(target: CLUSTER_TARGET, "cluster warned");
+                tracing::error!(target: CLUSTER_TARGET, "cluster failed");
+            });
+            let messages: Vec<&str> = logs.iter().map(|r| r.message.as_str()).collect();
+            assert_eq!(messages, vec!["cluster warned", "cluster failed"]);
+        }
+    }
+
     /// `RUST_LOG` replaces the level directives but neither always-on one.
     #[test]
     fn rust_log_cannot_silence_the_flow_or_windowing_lines() {

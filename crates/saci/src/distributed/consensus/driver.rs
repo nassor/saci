@@ -72,6 +72,9 @@ pub(crate) mod raft_impl {
         /// from the eviction probe of the membership watcher. Defaults to
         /// 120 s.
         pub removal_notice_window: Duration,
+        /// Longest a voter join waits for the new learner to catch up before
+        /// it gives up; the node stays a learner. Defaults to 10 minutes.
+        pub learner_catch_up_timeout: Duration,
     }
 
     impl Default for ArrowRaftDriverConfig {
@@ -86,6 +89,7 @@ pub(crate) mod raft_impl {
                 snapshot_log_interval: 10_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
                 removal_notice_window: NOTICE_RETRY_WINDOW,
+                learner_catch_up_timeout: LEARNER_CATCH_UP_TIMEOUT,
             }
         }
     }
@@ -111,10 +115,11 @@ pub(crate) mod raft_impl {
         /// `u64`: it pins at `u64::MAX` instead of wrapping to a threshold
         /// below the interval. Openraft's `Config::validate` checks no
         /// relation between the two fields, so an incoherent pair would start
-        /// silently. The join path calls the blocking `add_learner`, which
-        /// waits for the new learner to come within this threshold before the
-        /// driver promotes it, so the derivation also bounds how far behind a
-        /// node may be when it becomes a voter.
+        /// silently. A voter join waits, for at most
+        /// [`Self::learner_catch_up_timeout`], for the new learner to come
+        /// within this threshold before the driver promotes it, so the
+        /// derivation also bounds how far behind a node may be when it becomes
+        /// a voter.
         ///
         /// `max_in_snapshot_log_to_keep` and `purge_batch_size` stay at
         /// openraft's defaults: they bound how much of an already-snapshotted
@@ -160,6 +165,12 @@ pub(crate) mod raft_impl {
         membership_change_timeout: Duration,
         /// [`ArrowRaftDriverConfig::removal_notice_window`].
         removal_notice_window: Duration,
+        /// [`ArrowRaftDriverConfig::learner_catch_up_timeout`].
+        learner_catch_up_timeout: Duration,
+        /// Serialises membership changes on this node; see [`MembershipCtx`].
+        membership_lock: Arc<tokio::sync::Mutex<()>>,
+        /// Ids whose voter promotion is running; see [`MembershipCtx`].
+        promoting: Arc<std::sync::Mutex<BTreeSet<u64>>>,
     }
 
     impl ArrowRaftDriverHandle {
@@ -345,6 +356,9 @@ pub(crate) mod raft_impl {
                 app_db: Arc::clone(&self.app_db),
                 change_timeout: self.membership_change_timeout,
                 removal_notice_window: self.removal_notice_window,
+                learner_catch_up_timeout: self.learner_catch_up_timeout,
+                membership_lock: Arc::clone(&self.membership_lock),
+                promoting: Arc::clone(&self.promoting),
             }
         }
 
@@ -436,6 +450,16 @@ pub(crate) mod raft_impl {
         )> {
             let log_db_path = log_db_path.into();
             let app_db_path = app_db_path.into();
+
+            let forward_read =
+                crate::distributed::consensus::transport::PROPOSAL_FORWARD_READ_TIMEOUT;
+            if config.membership_change_timeout >= forward_read {
+                return Err(SaciError::configuration(format!(
+                    "membership_change_timeout {:?} must be below the {forward_read:?} \
+                     forwarded-request read timeout",
+                    config.membership_change_timeout
+                )));
+            }
 
             let raft_config = Arc::new(
                 config
@@ -531,6 +555,9 @@ pub(crate) mod raft_impl {
                 evicted: Arc::new(AtomicBool::new(false)),
                 membership_change_timeout: config.membership_change_timeout,
                 removal_notice_window: config.removal_notice_window,
+                learner_catch_up_timeout: config.learner_catch_up_timeout,
+                membership_lock: Arc::new(tokio::sync::Mutex::new(())),
+                promoting: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             };
 
             let raft_clone = raft.clone();
@@ -662,6 +689,9 @@ pub(crate) mod raft_impl {
     /// Default of [`ArrowRaftDriverConfig::membership_change_timeout`].
     pub(crate) const MEMBERSHIP_CHANGE_TIMEOUT: Duration = Duration::from_secs(25);
 
+    /// Default of [`ArrowRaftDriverConfig::learner_catch_up_timeout`].
+    const LEARNER_CATCH_UP_TIMEOUT: Duration = Duration::from_secs(600);
+
     /// First pause between attempts to tell a removed node of its removal.
     const NOTICE_RETRY_START: Duration = Duration::from_millis(250);
     /// Longest pause between those attempts.
@@ -684,6 +714,15 @@ pub(crate) mod raft_impl {
         pub change_timeout: Duration,
         /// [`ArrowRaftDriverConfig::removal_notice_window`].
         pub removal_notice_window: Duration,
+        /// [`ArrowRaftDriverConfig::learner_catch_up_timeout`].
+        pub learner_catch_up_timeout: Duration,
+        /// Held from a change's preconditions until its `add_learner` or
+        /// `change_membership` returns, so two changes never check against
+        /// the same membership.
+        pub membership_lock: Arc<tokio::sync::Mutex<()>>,
+        /// Ids whose voter promotion is running, so a re-sent voter join
+        /// waits for it instead of starting another.
+        pub promoting: Arc<std::sync::Mutex<BTreeSet<u64>>>,
     }
 
     /// Why a membership change was refused or did not complete.
@@ -705,6 +744,11 @@ pub(crate) mod raft_impl {
         Conflict(String),
         /// The change did not commit in time.
         Timeout(String),
+        /// Another membership change is still committing; retry once it is
+        /// done.
+        InProgress(String),
+        /// The address given for the node is not one a peer can dial.
+        InvalidAddr(String),
         /// Raft refused the change.
         Raft(String),
         /// The leader could not be reached or answered with something else.
@@ -721,6 +765,8 @@ pub(crate) mod raft_impl {
                 Self::LastVoter => "last_voter",
                 Self::Conflict(_) => "conflict",
                 Self::Timeout(_) => "timeout",
+                Self::InProgress(_) => "in_progress",
+                Self::InvalidAddr(_) => "invalid_addr",
                 Self::Raft(_) => "raft",
                 Self::Transport(_) => "transport",
             }
@@ -742,6 +788,8 @@ pub(crate) mod raft_impl {
                 "last_voter" => Self::LastVoter,
                 "conflict" => Self::Conflict(wire.message),
                 "timeout" => Self::Timeout(wire.message),
+                "in_progress" => Self::InProgress(wire.message),
+                "invalid_addr" => Self::InvalidAddr(wire.message),
                 "raft" => Self::Raft(wire.message),
                 _ => Self::Transport(wire.message),
             }
@@ -762,6 +810,8 @@ pub(crate) mod raft_impl {
                 }
                 Self::Conflict(msg)
                 | Self::Timeout(msg)
+                | Self::InProgress(msg)
+                | Self::InvalidAddr(msg)
                 | Self::Raft(msg)
                 | Self::Transport(msg) => f.write_str(msg),
             }
@@ -812,7 +862,7 @@ pub(crate) mod raft_impl {
     /// Map a `client_write`-family error from `op` to a [`MembershipError`].
     ///
     /// Another membership change still committing when the caller's deadline
-    /// came is a [`MembershipError::Timeout`]: the change was not applied,
+    /// came is a [`MembershipError::InProgress`]: the change was not applied,
     /// and a retry succeeds once the other one is done.
     fn membership_write_error(
         raft: &ArrowSaciRaft,
@@ -831,7 +881,7 @@ pub(crate) mod raft_impl {
             RaftError::APIError(ClientWriteError::ChangeMembershipError(
                 ChangeMembershipError::InProgress(_)
                 | ChangeMembershipError::UncommittedLeaderLog(_),
-            )) => MembershipError::Timeout(format!(
+            )) => MembershipError::InProgress(format!(
                 "{op}: another membership change is still committing; retry once \
                  'cluster members' shows it done"
             )),
@@ -916,55 +966,93 @@ pub(crate) mod raft_impl {
     /// [`MembershipError::Timeout`] naming `change_timeout`, and goes on in
     /// the background; if it then fails, the failure is logged on
     /// [`CLUSTER_LOG_TARGET`](crate::distributed::CLUSTER_LOG_TARGET), since
-    /// no caller is left to see it.
+    /// no caller is left to see it. A caller that is dropped instead of
+    /// timing out leaves the same log line.
     async fn await_membership_change(
         change_timeout: Duration,
         give_up_at: tokio::time::Instant,
         node_id: u64,
         op: &'static str,
-        mut change: tokio::task::JoinHandle<Result<ClusterMembershipWire, MembershipError>>,
+        change: tokio::task::JoinHandle<Result<ClusterMembershipWire, MembershipError>>,
     ) -> Result<ClusterMembershipWire, MembershipError> {
-        match tokio::time::timeout_at(give_up_at, &mut change).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => Err(MembershipError::Raft(format!(
-                "membership task failed: {e}"
-            ))),
-            Err(_) => {
-                tokio::spawn(async move {
-                    let failure = match change.await {
-                        Ok(Ok(_)) => return,
-                        Ok(Err(e)) => e.to_string(),
-                        Err(e) => format!("membership task failed: {e}"),
-                    };
-                    #[cfg(feature = "tracing")]
-                    tracing::error!(
-                        target: crate::distributed::CLUSTER_LOG_TARGET,
-                        node = node_id,
-                        op,
-                        error = %failure,
-                        "membership change failed after its caller timed out"
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    eprintln!(
-                        "[saci cluster] {op} of node {node_id}: membership change failed after \
-                         its caller timed out: {failure}"
-                    );
-                });
-                Err(still_in_progress(change_timeout))
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = match change.await {
+                Ok(result) => result,
+                Err(e) => Err(MembershipError::Raft(format!(
+                    "membership task failed: {e}"
+                ))),
+            };
+            if let Err(Err(failure)) = tx.send(result) {
+                #[cfg(feature = "tracing")]
+                tracing::error!(
+                    target: crate::distributed::CLUSTER_LOG_TARGET,
+                    node = node_id,
+                    op,
+                    error = %failure,
+                    "membership change failed after its caller timed out"
+                );
+                #[cfg(not(feature = "tracing"))]
+                eprintln!(
+                    "[saci cluster] {op} of node {node_id}: membership change failed after \
+                     its caller timed out: {failure}"
+                );
             }
+        });
+        match tokio::time::timeout_at(give_up_at, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(MembershipError::Raft(
+                "membership task failed: its supervisor stopped".into(),
+            )),
+            Err(_) => Err(still_in_progress(change_timeout)),
         }
     }
 
-    /// The ids a leave removed, which a join never reuses.
-    fn removed_members(
+    /// The ids a leave removed, which a join never reuses. Read on a
+    /// blocking thread: the state machine holds the `app_db` lock through
+    /// snapshot builds and installs.
+    async fn removed_members(
         ctx: &MembershipCtx,
     ) -> Result<std::collections::BTreeSet<u64>, MembershipError> {
-        let db = ctx
-            .app_db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::distributed::consensus::state_machine::read_removed_members(&db)
-            .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))
+        let app_db = Arc::clone(&ctx.app_db);
+        tokio::task::spawn_blocking(move || {
+            let db = app_db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::distributed::consensus::state_machine::read_removed_members(&db)
+                .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))
+        })
+        .await
+        .map_err(|e| MembershipError::Raft(format!("read removed node ids: {e}")))?
+    }
+
+    /// Take `ctx`'s membership lock by `give_up_at`, or answer
+    /// [`MembershipError::InProgress`] for `op`.
+    async fn lock_membership(
+        ctx: &MembershipCtx,
+        op: &str,
+        give_up_at: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, MembershipError> {
+        tokio::time::timeout_at(give_up_at, Arc::clone(&ctx.membership_lock).lock_owned())
+            .await
+            .map_err(|_| {
+                MembershipError::InProgress(format!(
+                    "{op}: another membership change is still committing; retry once \
+                     'cluster members' shows it done"
+                ))
+            })
+    }
+
+    /// Removes its id from [`MembershipCtx::promoting`] when dropped.
+    struct PromotingGuard(Arc<std::sync::Mutex<BTreeSet<u64>>>, u64);
+
+    impl Drop for PromotingGuard {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.1);
+        }
     }
 
     /// Pause between attempts of a membership change that found no leader or
@@ -1087,16 +1175,20 @@ pub(crate) mod raft_impl {
     /// Add `node_id` as a learner and, when `voter`, promote it, on this node
     /// if it leads.
     ///
-    /// The refusals are checked here: a known id at another address, an
-    /// address another id holds, a learner request for a voter, and an id a
-    /// leave removed, since node ids are never reused. A node that already
-    /// is what the request asks for gets the current membership back with
-    /// no change. The change itself runs in a task of its own, so it
-    /// completes even when the caller gives up at `give_up_at`; dropping an
-    /// `add_learner` or `change_membership` future part way can leave a
-    /// joint configuration nobody finishes. A step that fails while the
-    /// membership already lists the node as requested, as when an identical
-    /// join committed first, answers that membership.
+    /// `addr` must be one a peer can dial. The refusals are checked here,
+    /// under [`MembershipCtx::membership_lock`]: a known id at another
+    /// address, an address another id holds, a learner request for a voter,
+    /// and an id a leave removed, since node ids are never reused. A node
+    /// that already is what the request asks for gets the current membership
+    /// back with no change, and a voter join for a learner whose promotion is
+    /// already running waits for that promotion. The change itself runs in a
+    /// task of its own, so it completes even when the caller gives up at
+    /// `give_up_at`; dropping an `add_learner` or `change_membership` future
+    /// part way can leave a joint configuration nobody finishes. A voter join
+    /// waits at most [`MembershipCtx::learner_catch_up_timeout`] for the new
+    /// learner to catch up, then gives up and leaves it a learner. A step
+    /// that fails while the membership already lists the node as requested,
+    /// as when an identical join committed first, answers that membership.
     pub(crate) async fn apply_local_join(
         ctx: &MembershipCtx,
         node_id: u64,
@@ -1105,6 +1197,9 @@ pub(crate) mod raft_impl {
         give_up_at: tokio::time::Instant,
     ) -> Result<ClusterMembershipWire, MembershipError> {
         use openraft::async_runtime::WatchReceiver;
+
+        crate::distributed::peer_addr::validate_peer_addr(&addr)
+            .map_err(MembershipError::InvalidAddr)?;
 
         // Check leadership before inspecting local voter/learner/removed tables:
         // a follower whose local state lags the leader would otherwise answer
@@ -1118,7 +1213,9 @@ pub(crate) mod raft_impl {
                 None => MembershipError::NoLeader,
             });
         }
+        let this_node = m.id;
 
+        let guard = lock_membership(ctx, "join", give_up_at).await?;
         let current = snapshot_membership(&ctx.raft);
         let as_voter = current.voters.iter().find(|(id, _)| *id == node_id);
         let as_learner = current.learners.iter().find(|(id, _)| *id == node_id);
@@ -1135,7 +1232,7 @@ pub(crate) mod raft_impl {
             }
             Some(_) => {}
             None => {
-                if removed_members(ctx)?.contains(&node_id) {
+                if removed_members(ctx).await?.contains(&node_id) {
                     return Err(MembershipError::Conflict(format!(
                         "node {node_id} was removed from this cluster; node ids are never \
                          reused, start it with a new node.id"
@@ -1157,6 +1254,33 @@ pub(crate) mod raft_impl {
         if as_voter.is_some() || (as_learner.is_some() && !voter) {
             return Ok(current);
         }
+        let already_promoting = as_learner.is_some()
+            && ctx
+                .promoting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&node_id);
+        if already_promoting {
+            drop(guard);
+            let wait = give_up_at.saturating_duration_since(tokio::time::Instant::now());
+            return match ctx
+                .raft
+                .wait(Some(wait))
+                .metrics(
+                    |m| {
+                        m.membership_config
+                            .membership()
+                            .voter_ids()
+                            .any(|id| id == node_id)
+                    },
+                    "promotion",
+                )
+                .await
+            {
+                Ok(_) => Ok(snapshot_membership(&ctx.raft)),
+                Err(_) => Err(still_in_progress(ctx.change_timeout)),
+            };
+        }
 
         let task = ctx.clone();
         let change = tokio::spawn(async move {
@@ -1164,8 +1288,18 @@ pub(crate) mod raft_impl {
                 raft,
                 shared_peers,
                 exchange_router,
+                change_timeout,
+                learner_catch_up_timeout,
+                promoting,
                 ..
             } = task;
+            let _promoting = voter.then(|| {
+                promoting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(node_id);
+                PromotingGuard(Arc::clone(&promoting), node_id)
+            });
             let finish = |wire: ClusterMembershipWire| {
                 sync_membership_caches(
                     &wire,
@@ -1183,23 +1317,41 @@ pub(crate) mod raft_impl {
                 };
                 (listed(&wire.voters) || (!voter && listed(&wire.learners))).then_some(wire)
             };
-            if let Err(e) = retry_until_leader_commits(give_up_at, || {
-                raft.add_learner(node_id, BasicNode { addr: addr.clone() }, true)
+            let added = match retry_until_leader_commits(give_up_at, || {
+                raft.add_learner(node_id, BasicNode { addr: addr.clone() }, false)
             })
             .await
             {
-                return match admitted(&raft) {
-                    Some(wire) => finish(wire),
-                    None => Err(membership_write_error(
-                        &raft,
-                        shared_peers.as_ref(),
-                        "add_learner",
-                        e,
-                    )),
-                };
+                Ok(added) => added,
+                Err(e) => {
+                    return match admitted(&raft) {
+                        Some(wire) => finish(wire),
+                        None => Err(membership_write_error(
+                            &raft,
+                            shared_peers.as_ref(),
+                            "add_learner",
+                            e,
+                        )),
+                    };
+                }
+            };
+            drop(guard);
+            if voter && node_id != this_node {
+                let lag = raft.config().replication_lag_threshold;
+                if let Err(e) = raft
+                    .wait(Some(learner_catch_up_timeout))
+                    .replication(node_id, Some(added.log_id.index()), lag)
+                    .await
+                {
+                    return Err(MembershipError::Timeout(format!(
+                        "learner {node_id} did not catch up within \
+                         {learner_catch_up_timeout:?}: {e}; it stays a learner"
+                    )));
+                }
             }
+            let promote_by = give_up_at.max(tokio::time::Instant::now() + change_timeout);
             if voter
-                && let Err(e) = retry_until_leader_commits(give_up_at, || {
+                && let Err(e) = retry_until_leader_commits(promote_by, || {
                     raft.change_membership(
                         ChangeMembers::AddVoterIds(BTreeSet::from([node_id])),
                         false,
@@ -1225,6 +1377,11 @@ pub(crate) mod raft_impl {
     /// Remove `node_id` from membership on this node if it leads, then tell
     /// the removed node.
     ///
+    /// Checked under [`MembershipCtx::membership_lock`]: removing a voter
+    /// is refused with [`MembershipError::Conflict`] unless a majority of the
+    /// remaining voters is reachable (this node, or one whose last heartbeat
+    /// acknowledgement is within twice the election timeout), since the new
+    /// configuration could commit nothing otherwise.
     /// The removal is first recorded with `MemberRemoved`, so the id is
     /// refused by every later join; a failure to record it leaves the
     /// membership unchanged. A node already removed gets the current
@@ -1253,11 +1410,12 @@ pub(crate) mod raft_impl {
             });
         }
 
+        let guard = lock_membership(ctx, "leave", give_up_at).await?;
         let current = snapshot_membership(&ctx.raft);
         let voter_addr = current.voters.iter().find(|(id, _)| *id == node_id);
         let learner_addr = current.learners.iter().find(|(id, _)| *id == node_id);
         let Some((_, removed_addr)) = voter_addr.or(learner_addr).cloned() else {
-            if removed_members(ctx)?.contains(&node_id) {
+            if removed_members(ctx).await?.contains(&node_id) {
                 return Ok(current);
             }
             return Err(MembershipError::NotMember(node_id));
@@ -1265,6 +1423,37 @@ pub(crate) mod raft_impl {
         let is_voter = voter_addr.is_some();
         if is_voter && current.voters.len() <= 1 {
             return Err(MembershipError::LastVoter);
+        }
+        if is_voter {
+            use openraft::Instant as _;
+            let m = ctx.raft.metrics().borrow_watched().clone();
+            let fresh =
+                Duration::from_millis(ctx.raft.config().election_timeout_max.saturating_mul(2));
+            let rest: Vec<u64> = current
+                .voters
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != node_id)
+                .collect();
+            let reachable = rest
+                .iter()
+                .filter(|id| {
+                    **id == m.id
+                        || m.heartbeat
+                            .as_ref()
+                            .and_then(|h| h.get(*id))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|t| t.elapsed() <= fresh)
+                })
+                .count();
+            if reachable * 2 <= rest.len() {
+                return Err(MembershipError::Conflict(format!(
+                    "removing node {node_id} would leave {reachable} of {} remaining voters \
+                     reachable, short of a majority; bring the others back or remove the \
+                     unreachable node first",
+                    rest.len()
+                )));
+            }
         }
 
         let task = ctx.clone();
@@ -1301,6 +1490,7 @@ pub(crate) mod raft_impl {
             .map_err(|e| {
                 membership_write_error(&raft, shared_peers.as_ref(), "change_membership", e)
             })?;
+            drop(guard);
 
             let wire = snapshot_membership(&raft);
             sync_membership_caches(
@@ -1381,16 +1571,24 @@ pub(crate) mod raft_impl {
             tokio::select! {
                 proposal_opt = proposal_rx.recv() => {
                     match proposal_opt {
-                        Some((cmd, reply_tx)) => {
+                        Some((cmd, mut reply_tx)) => {
+                            // A caller that gave up dropped its receiver; its
+                            // command must not commit long after it stopped
+                            // waiting.
+                            if reply_tx.is_closed() {
+                                continue;
+                            }
                             // A proposal that cannot commit, such as one on
                             // a leader removed from the membership, must not
                             // hold up the shutdown; its caller sees the reply
                             // channel close.
-                            tokio::select! {
-                                result = write_command(&raft, &peers, cmd) => {
-                                    let _ = reply_tx.send(result);
-                                }
+                            let result = tokio::select! {
+                                result = write_command(&raft, &peers, cmd) => Some(result),
+                                () = reply_tx.closed() => None,
                                 _ = &mut shutdown_rx => break,
+                            };
+                            if let Some(result) = result {
+                                let _ = reply_tx.send(result);
                             }
                         }
                         None => break,
@@ -1529,6 +1727,7 @@ pub(crate) mod raft_impl {
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
                 removal_notice_window: NOTICE_RETRY_WINDOW,
+                learner_catch_up_timeout: LEARNER_CATCH_UP_TIMEOUT,
             };
 
             let (handle, task) = ArrowRaftDriver::start(
@@ -1562,6 +1761,7 @@ pub(crate) mod raft_impl {
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
                 removal_notice_window: NOTICE_RETRY_WINDOW,
+                learner_catch_up_timeout: LEARNER_CATCH_UP_TIMEOUT,
             };
             let (handle, task) = ArrowRaftDriver::start(
                 config,
@@ -1620,6 +1820,7 @@ pub(crate) mod raft_impl {
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
                 removal_notice_window: NOTICE_RETRY_WINDOW,
+                learner_catch_up_timeout: LEARNER_CATCH_UP_TIMEOUT,
             };
 
             let err = ArrowRaftDriver::start(config, &log_path, &app_path)
@@ -1654,6 +1855,14 @@ pub(crate) mod raft_impl {
                     MembershipError::Timeout("timeout detail".to_string()),
                 ),
                 (
+                    MembershipError::InProgress("in progress detail".to_string()),
+                    MembershipError::InProgress("in progress detail".to_string()),
+                ),
+                (
+                    MembershipError::InvalidAddr("addr detail".to_string()),
+                    MembershipError::InvalidAddr("addr detail".to_string()),
+                ),
+                (
                     MembershipError::Raft("raft detail".to_string()),
                     MembershipError::Raft("raft detail".to_string()),
                 ),
@@ -1677,12 +1886,19 @@ pub(crate) mod raft_impl {
             dir: &std::path::Path,
             listener: tokio::net::TcpListener,
             peers: HashMap<u64, String>,
-        ) -> (
-            ArrowRaftDriverHandle,
-            tokio::task::JoinHandle<SaciResult<()>>,
-            tokio::task::JoinHandle<std::io::Result<()>>,
-        ) {
-            let config = ArrowRaftDriverConfig {
+        ) -> Node {
+            start_serving_with(node_id, dir, listener, peers, |_| {}).await
+        }
+
+        /// [`start_serving`] with `tweak` applied to the driver config.
+        async fn start_serving_with(
+            node_id: u64,
+            dir: &std::path::Path,
+            listener: tokio::net::TcpListener,
+            peers: HashMap<u64, String>,
+            tweak: impl FnOnce(&mut ArrowRaftDriverConfig),
+        ) -> Node {
+            let mut config = ArrowRaftDriverConfig {
                 node_id,
                 listen_addr: listener.local_addr().unwrap(),
                 peers,
@@ -1692,7 +1908,9 @@ pub(crate) mod raft_impl {
                 snapshot_log_interval: 1_000,
                 membership_change_timeout: MEMBERSHIP_CHANGE_TIMEOUT,
                 removal_notice_window: NOTICE_RETRY_WINDOW,
+                learner_catch_up_timeout: LEARNER_CATCH_UP_TIMEOUT,
             };
+            tweak(&mut config);
             // A restart waits for the connection tasks of the previous run,
             // which hold the last references to its redb files, to finish.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1895,8 +2113,10 @@ pub(crate) mod raft_impl {
                 result.unwrap_err(),
             );
             match error {
-                MembershipError::Timeout(msg) => assert!(msg.contains("still committing"), "{msg}"),
-                other => panic!("expected a timeout, got {other:?}"),
+                MembershipError::InProgress(msg) => {
+                    assert!(msg.contains("still committing"), "{msg}")
+                }
+                other => panic!("expected in-progress, got {other:?}"),
             }
             server.abort();
             handle.shutdown().await;
@@ -1946,6 +2166,172 @@ pub(crate) mod raft_impl {
             };
             assert!(line.contains("refused"), "{line}");
             assert!(line.contains("leave"), "{line}");
+        }
+
+        /// A change whose caller was dropped, not timed out, still has its
+        /// failure logged.
+        #[cfg(feature = "tracing")]
+        #[tokio::test]
+        async fn background_failure_is_logged_when_the_caller_is_dropped() {
+            let (logs, _guard) = crate::distributed::exchange::LogCapture::install();
+            let change = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(MembershipError::Raft("add_learner: refused".to_string()))
+            });
+            let wait = Duration::from_secs(10);
+            let caller = await_membership_change(
+                wait,
+                tokio::time::Instant::now() + wait,
+                7,
+                "join",
+                change,
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), caller)
+                    .await
+                    .is_err()
+            );
+            wait_until("the dropped caller's failure was never logged", || {
+                logs.cluster_lines("ERROR")
+                    .iter()
+                    .any(|l| l.contains("after its caller timed out") && l.contains("join"))
+            })
+            .await;
+        }
+
+        /// Node 1 leading a cluster of one, with `tweak` on its config.
+        async fn lone_leader(
+            dir: &std::path::Path,
+            tweak: impl FnOnce(&mut ArrowRaftDriverConfig),
+        ) -> Node {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let node = start_serving_with(1, dir, listener, HashMap::new(), tweak).await;
+            wait_until("node 1 never led", || {
+                node.0.metrics().current_leader == Some(1)
+            })
+            .await;
+            node
+        }
+
+        /// A voter join of a learner nothing can reach gives up once the
+        /// catch-up window passes, logs that once, and leaves a learner;
+        /// re-sent joins wait for the running promotion instead of starting
+        /// another.
+        #[cfg(feature = "tracing")]
+        #[tokio::test]
+        async fn voter_join_of_an_unreachable_learner_gives_up() {
+            let (logs, _guard) = crate::distributed::exchange::LogCapture::install();
+            let dir = TempDir::new().unwrap();
+            let n1 = lone_leader(dir.path(), |c| {
+                c.membership_change_timeout = Duration::from_millis(300);
+                c.learner_catch_up_timeout = Duration::from_secs(1);
+            })
+            .await;
+            for attempt in 0..3 {
+                let result = n1.0.join_member(9, "127.0.0.1:1", true).await;
+                assert!(
+                    matches!(result, Err(MembershipError::Timeout(_))),
+                    "attempt {attempt}: {result:?}"
+                );
+            }
+            let gave_up = || {
+                logs.cluster_lines("ERROR")
+                    .iter()
+                    .filter(|l| l.contains("did not catch up"))
+                    .count()
+            };
+            wait_until("the catch-up failure was never logged", || gave_up() >= 1).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(gave_up(), 1, "{:?}", logs.cluster_lines("ERROR"));
+            let members = n1.0.membership();
+            assert!(
+                members.learners.iter().any(|(id, _)| *id == 9),
+                "{members:?}"
+            );
+            assert!(members.voters.iter().all(|(id, _)| *id != 9), "{members:?}");
+            stop(n1).await;
+        }
+
+        /// Two joins naming one address are checked one after the other,
+        /// so only one is admitted.
+        #[tokio::test]
+        async fn concurrent_joins_for_one_address_admit_one() {
+            let dir = TempDir::new().unwrap();
+            let n1 = lone_leader(dir.path(), |_| {}).await;
+            let (a, b) = tokio::join!(
+                n1.0.join_member(4, "127.0.0.1:4", false),
+                n1.0.join_member(5, "127.0.0.1:4", false)
+            );
+            let results = [a, b];
+            assert_eq!(
+                results.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "{results:?}"
+            );
+            assert!(
+                results.iter().any(|r| matches!(
+                    r,
+                    Err(MembershipError::Conflict(m)) if m.contains("is already node")
+                )),
+                "{results:?}"
+            );
+            stop(n1).await;
+        }
+
+        /// The removed-id read waits on a blocking thread, not a runtime
+        /// worker, while the state machine holds the database.
+        #[tokio::test(flavor = "current_thread")]
+        async fn join_precondition_does_not_block_on_app_db() {
+            let dir = TempDir::new().unwrap();
+            let n1 = lone_leader(dir.path(), |_| {}).await;
+            let db = Arc::clone(n1.0.app_db());
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _held = db.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            locked_rx.recv().unwrap();
+            let timed = async {
+                let start = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                start.elapsed()
+            };
+            let (_, slept) = tokio::join!(n1.0.join_member(9, "127.0.0.1:9", false), timed);
+            assert!(slept < Duration::from_millis(150), "{slept:?}");
+            holder.join().unwrap();
+            stop(n1).await;
+        }
+
+        #[tokio::test]
+        async fn join_with_an_unspecified_addr_is_refused() {
+            let dir = TempDir::new().unwrap();
+            let n1 = lone_leader(dir.path(), |_| {}).await;
+            let result = n1.0.join_member(9, "0.0.0.0:9000", false).await;
+            assert!(
+                matches!(result, Err(MembershipError::InvalidAddr(_))),
+                "{result:?}"
+            );
+            stop(n1).await;
+        }
+
+        #[tokio::test]
+        async fn start_refuses_a_membership_timeout_over_the_forward_read_timeout() {
+            let dir = TempDir::new().unwrap();
+            let config = ArrowRaftDriverConfig {
+                membership_change_timeout: Duration::from_secs(35),
+                ..ArrowRaftDriverConfig::default()
+            };
+            let Err(e) = ArrowRaftDriver::start(
+                config,
+                dir.path().join("log.redb"),
+                dir.path().join("app.redb"),
+            )
+            .await
+            else {
+                panic!("a 35 s membership timeout was accepted");
+            };
+            assert!(e.to_string().contains("must be below"), "{e}");
         }
 
         type Node = (
@@ -2034,6 +2420,36 @@ pub(crate) mod raft_impl {
             stop(n1).await;
         }
 
+        /// A proposal whose caller gave up before it committed is dropped,
+        /// not committed once the quorum comes back.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn abandoned_proposal_is_not_committed() {
+            let (n1, _dir1, dir2, a2, peers2) = leader_with_lapsed_lease().await;
+            let abandoned = tokio::time::timeout(
+                Duration::from_millis(200),
+                n1.0.propose(SmConsensusCommand::MemberRemoved { node_id: 98 }),
+            )
+            .await;
+            assert!(abandoned.is_err(), "{abandoned:?}");
+            let restart = restart_node_2(
+                Duration::from_millis(500),
+                dir2.path().to_path_buf(),
+                a2,
+                peers2,
+            );
+            let response =
+                n1.0.propose(SmConsensusCommand::MemberRemoved { node_id: 99 })
+                    .await;
+            assert!(response.is_ok(), "{response:?}");
+            let removed = {
+                let db = n1.0.app_db().lock().unwrap();
+                crate::distributed::consensus::state_machine::read_removed_members(&db).unwrap()
+            };
+            assert_eq!(removed, std::collections::BTreeSet::from([99]));
+            stop(restart.await.unwrap()).await;
+            stop(n1).await;
+        }
+
         /// A membership change on a leader whose quorum lease lapsed waits
         /// for the quorum to come back inside the caller's deadline.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2059,6 +2475,95 @@ pub(crate) mod raft_impl {
             stop(restart.await.unwrap()).await;
             stop(n3).await;
             stop(n1).await;
+        }
+
+        /// Serve `MembershipNotice` envelopes on a fresh port, counting each
+        /// one; the first `refuse` attempts answer an error, later ones `Ack`.
+        /// Returns the address and the attempt counter.
+        async fn notice_server(refuse: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+            use crate::distributed::consensus::transport::{RpcEnvelope, RpcResponse};
+            use std::sync::atomic::AtomicUsize;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counter = Arc::clone(&counter);
+                    tokio::spawn(async move {
+                        loop {
+                            let mut len = [0u8; 4];
+                            if stream.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut raw = vec![0u8; u32::from_be_bytes(len) as usize];
+                            if stream.read_exact(&mut raw).await.is_err() {
+                                return;
+                            }
+                            let reply = match serde_json::from_slice(&raw).unwrap() {
+                                RpcEnvelope::MembershipNotice {
+                                    removed_node_id: 7, ..
+                                } => {
+                                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                                    if n < refuse {
+                                        RpcResponse::Error("not yet".into())
+                                    } else {
+                                        RpcResponse::Ack
+                                    }
+                                }
+                                _ => RpcResponse::Error("unexpected envelope".into()),
+                            };
+                            let bytes = serde_json::to_vec(&reply).unwrap();
+                            let frame_len = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+                            if stream.write_all(&frame_len).await.is_err()
+                                || stream.write_all(&bytes).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, seen)
+        }
+
+        fn notice_wire() -> ClusterMembershipWire {
+            ClusterMembershipWire {
+                voters: vec![(1, "127.0.0.1:1".into())],
+                learners: vec![],
+                leader_id: Some(1),
+                term: 2,
+            }
+        }
+
+        /// A notice nobody acknowledges is retried with backoff and dropped
+        /// once the next pause would pass its window.
+        #[tokio::test]
+        async fn removal_notice_gives_up_after_its_window() {
+            let (addr, seen) = notice_server(usize::MAX).await;
+            // Attempts at 0 ms and 250 ms; the next pause (500 ms) would end
+            // past the 600 ms window, so the task stops after two.
+            spawn_removal_notice(addr, 7, notice_wire(), Duration::from_millis(600));
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(seen.load(Ordering::SeqCst), 2);
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            assert_eq!(seen.load(Ordering::SeqCst), 2, "the notice kept retrying");
+        }
+
+        /// A notice the removed node acknowledges stops at that answer.
+        #[tokio::test]
+        async fn removal_notice_reaches_a_live_node() {
+            let (addr, seen) = notice_server(1).await;
+            spawn_removal_notice(addr, 7, notice_wire(), Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            assert_eq!(seen.load(Ordering::SeqCst), 2, "refused once, then acked");
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                2,
+                "an acked notice was re-sent"
+            );
         }
     }
 }

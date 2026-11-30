@@ -254,10 +254,7 @@ pub async fn serve(
         .collect();
     let lifecycle = control_enabled.then(|| Arc::new(lifecycle_builder.build()));
 
-    #[cfg(feature = "service-cluster")]
-    let cluster_controller_slot: Arc<
-        std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>,
-    > = Arc::default();
+    let cluster_controller_slot = crate::service::ClusterSlot::default();
 
     let state = ServiceState {
         node_id: config.node.id,
@@ -276,9 +273,7 @@ pub async fn serve(
             (!dlq_registry.is_empty()).then_some(dlq_registry.clone())
         },
         lineage: Some(lineage.clone()),
-        #[cfg(feature = "service-cluster")]
         cluster: cluster_controller_slot.clone(),
-        #[cfg(feature = "service-cluster")]
         cluster_control: config.http.control,
     };
 

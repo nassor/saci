@@ -45,9 +45,10 @@
   and `link ... partition_by` (`PartitionBySpec`, exported from `saci::service` and
   `saci::service::config`), which shuffles an edge's rows to the owning peer. A `partition_by`
   link between two processors must carry exactly one component. A processor no link targets runs
-  on every pass. A node holding more than 64 MiB for its peers pauses only its sources and the
-  processors that feed the exchange, and sends in the background, so one frozen peer does not
-  stall its other rows.
+  on every pass. A cluster DAG polls no source while anything is queued for a peer; past 64 MiB
+  queued it also pauses the processors that feed the exchange. It sends in the background, so one
+  frozen peer does not stall its other rows. A workflow's `window`, `dlq` and `heal` blocks apply
+  to cluster DAG workflows as they do in standalone mode.
 - `service`: `cluster { listen_addr auto_rebalance }`, dynamic membership through
   `GET /api/cluster/members` and `POST /api/cluster/{join,leave,rebalance}` (the `POST` routes
   mounted with `http { control #true }`, the default), and the
@@ -65,7 +66,11 @@
   a voter or learner that restarts later asks the other voters and stops once more than half of
   them answer and the answer at the highest term comes from a leader that no longer lists it.
 - `service` cluster: a dynamic joiner that a seed admitted keeps asking every seed in turn until
-  it sees itself a voter, and a joiner stopped after its admission keeps its Raft files.
+  it sees itself a voter, and a joiner stopped after its admission keeps its Raft files; one
+  admitted only as a learner asks for its promotion at its next start. A `409` from a seed ends
+  the join at once, and the start fails with `dynamic node {id} could not join through any seed`.
+  A manual rebalance takes its width from the leader's voter count, answering 503 when a
+  follower cannot read the leader's membership.
 - `service` cluster: auto-rebalance proposes when the voter count differs from the width of the
   last rebalance, so once at startup on a cluster that has never rebalanced; a refused rebalance
   is not retried until the voter count changes.
@@ -78,7 +83,7 @@
   acknowledged), `saci_exchange_send_failures_total`, `saci_raft_voters` and
   `saci_workflow_batches_poisoned_total`, for thirty-six series in all.
 - `service`: the `saci::cluster` log target, enabled at `warn` whatever `log_level` says and never
-  sampled. It carries refused exchange sends (at most once every 5 seconds per peer), dropped
+  sampled. It carries refused exchange sends (at most once every 5 seconds per workflow and peer), dropped
   batches, auto-rebalance refusals, poisoned batches, registered-batch run failures, state over
   the checkpoint cap, membership changes that failed after their caller timed out, rows left
   undelivered at shutdown, and a node's own removal.
@@ -90,7 +95,10 @@
   (`poisoned_batches`).
 - `distributed-raft`: `ArrowRaftDriverConfig::membership_change_timeout` (default 25 s) and
   `removal_notice_window` (default 120 s).
-- `distributed-raft`: `ConsensusCommand::MemberRemoved`, which records a removed node id.
+- `distributed-raft`: `ConsensusCommand::MemberRemoved`, which records a removed node id,
+  `ConsensusCommand::RebalancePartitions` and `ConsensusCommand::SaveAccumulator`, with the
+  `ConsensusResponse::PartitionsRebalanced` and `ConsensusResponse::MemberRemoved` answers.
+  Neither enum is `#[non_exhaustive]`, so an exhaustive `match` over either needs the new arms.
 
 ### Changed
 
@@ -103,6 +111,67 @@
 
 ### Fixed
 
+- `exchange` with `mode "hash"`: a key column missing from the batch, or an empty key list, is
+  now refused at every width, including a one-partition `exchange` and a one-voter cluster ring,
+  and on empty batches; before, such a run passed rows through until a second partition appeared.
+  A `partitions` value far above the batch's row count no longer allocates one bucket per
+  partition.
+- `TcpExchangeSender` and `ExchangeRouter::new` exist only with the `distributed-raft` feature;
+  without it they compiled to a sender that always failed.
+- `service` cluster: a voter `join` no longer waits forever for a learner the leader cannot reach;
+  it gives up after 10 minutes (`ArrowRaftDriverConfig::learner_catch_up_timeout`), logs
+  `membership change failed after its caller timed out` and leaves the node a learner, and a
+  re-sent join waits for the running promotion instead of starting another. The leader applies
+  one membership change at a time, so two joins can no longer admit two ids at one address. A
+  change refused because another one is still committing is `MembershipError::InProgress`
+  (HTTP 504) instead of `Timeout`, so a dynamic joiner no longer mistakes it for an admission;
+  a join whose `addr` peers cannot dial is `MembershipError::InvalidAddr` (HTTP 400) also when
+  forwarded over the peer port. A background failure is logged when its caller was dropped, not
+  only when it timed out. `ArrowRaftDriver::start` refuses a `membership_change_timeout` at or
+  above the 35 s forwarded-request read timeout.
+- `service` cluster: `leave` of a voter is refused with 409 (`short of a majority`) when half or
+  fewer of the remaining voters are reachable, instead of appending a configuration nothing can
+  commit.
+- `service` cluster: a restarted node reads no source and claims no registered batch until the
+  leader has replicated to it once (or it leads with a quorum), so a voter removed while it was
+  down no longer writes sinks before its eviction probe stops it. A node whose own log already
+  excludes it and that holds a `bootstrap.lock` now probes the voters and stops, and a node
+  evicted as it stops still writes `removed.lock`.
+- `service` cluster: a node's registered-batch runner instance id is derived from `node.id`
+  (`53414349-4e4f-4445-` followed by the id as 16 hex digits) instead of a new UUID per start,
+  and a restarted runner resumes the accumulator chain it saved, so open windows survive a
+  restart instead of starting empty.
+- `distributed`: a registered-batch runner sweeps expired leases every 30 seconds even when its
+  caller re-enters `run` on every idle poll, so a crashed node's claimed batch returns to pending
+  once its lease expires.
+- `distributed`: a registered-batch runner retries a lease renewal, checkpoint, state or
+  accumulator save and ack that failed because the cluster has no leader, while its lease lasts,
+  so an election no longer costs a healthy batch; a save still leaderless when the lease runs out
+  releases the batch without counting toward poisoning, and a failed ack releases the claim
+  instead of leaving it held until its lease expires.
+- `distributed`: an accumulator save from a node whose replica had not applied a partition
+  rebalance yet is refused and retried from the new shard, a replayed save cannot bring back a
+  checkpoint a later save superseded, and a single-node rebalance no longer overwrites an ack
+  that committed while it ran. `ConsumedShard::created_at` is now `Option<u64>` and
+  `load_accumulator_shard` reports an existing empty shard.
+- `distributed`: `saci_source_rows_total` no longer counts the window accumulator rows a claim
+  restores, and a runner tracks consecutive releases for at most 1024 batches.
+- `service` cluster: a failing cluster DAG source and a peer slice that cannot be appended are
+  logged on `saci::cluster`, visible at the default `log_level`, and a failed source poll counts
+  in `saci_workflow_pass_errors_total`.
+- `service` cluster: a stopping node runs its drain even while a frozen peer holds a send, so
+  rows already acknowledged to a peer still reach their sinks; a closed workflow accepts no
+  envelope that was mid-ingest when it closed.
+- `service` cluster: a cluster DAG leaves its sources unfinished when a sink fails to finish at
+  shutdown (`sink finish failed at shutdown; sources not finished`), so the input is read again;
+  a processor run that already started is never cut short by shutdown and re-run over a dataset
+  it partly changed; processor metrics are recorded once per run instead of twice; an `exchange`
+  operator over the outbox high water still drains its own inbox, so two busy nodes no longer
+  refuse each other's rows forever; a peer slice of another component is not written to a sink;
+  a failed background exchange flush is logged as `exchange flush task failed`.
+- `distributed-raft`: a leader refuses to send a snapshot larger than the 256 MiB transfer cap
+  and logs `snapshot exceeds the peer transfer cap; the node cannot catch up` on
+  `saci::cluster`, instead of re-sending it on every retry for the receiver to refuse.
 - `distributed-raft`: stopping a `RaftTcpServer` also closes the connections it accepted, so a
   node restarted on the same port inside one process is reached instead of its stopped
   predecessor.
@@ -116,10 +185,29 @@
 - `distributed-raft`: an `ArrowRaftDriver` task finishes only once `raft-log.redb` is closed, so
   a cluster node stopped and started again inside one process no longer fails with `Database
   already open`.
+- `distributed-raft`: a proposal whose caller gave up waiting is dropped instead of committing
+  once the cluster has a quorum again.
+- `distributed-raft`: a proposal forwarded to a leader that stopped (the connection fails or
+  closes unanswered) fails with a retryable `SaciError::Distributed`, so a runner retries its
+  renewal or save until the new leader answers, within the claim's lease, and its ack for up to
+  30 s, instead of leaving the claim held until its lease runs out and the next sweep.
+- Hash keys (`partition_by`, `exchange` with `mode "hash"`, `group_by`, `join`, `deduplicate`,
+  window `key_by`) of a `Timestamp` type with a named time zone such as `"UTC"` hash instead
+  of failing every batch with `Invalid timezone`: `saci` now enables arrow's `chrono-tz`.
 
 ### Breaking
 
-- New public fields: `ServiceState::cluster_control` (with `service-cluster`), `ClusterConfig::{listen_addr, auto_rebalance}`,
+- `service`: `ServiceState::cluster` and `ServiceState::cluster_control` exist in every build, so a
+  `ServiceState` literal compiles whether or not another crate turns on `service-cluster`.
+  `cluster` is the new `ClusterSlot` (`ClusterSlot::default()` where the literal had
+  `Arc::default()`), and `run_cluster_workflows` takes `Option<ClusterSlot>`.
+- `service` cluster HTTP: `join`, `leave` and `rebalance` bodies with a field not documented
+  (such as `"learner"` or `"removed_instance"`) are refused instead of ignored: 422 for `join`
+  and `leave`, 400 for `rebalance`. A `rebalance` body without `content-type:
+  application/json` answers 415 instead of being dropped, and a rebalance that has not answered
+  after 25 s answers 504. A `join` of a new node at an address where nothing answers the SACI
+  peer protocol within 5 s answers 400 instead of committing a learner that never catches up.
+- New public fields: `ServiceState::cluster_control`, `ClusterConfig::{listen_addr, auto_rebalance}`,
   `LinkSpec::partition_by`, `BuiltEdge::partition_by`, `RunnerConfig::{dynamic_partition, max_claim_releases}`,
   `ArrowRaftDriverConfig::{membership_change_timeout, removal_notice_window}`. Struct literals
   naming these types need the new fields.
@@ -133,6 +221,12 @@
   that differs from this node's own `ip:port` peer `addr`, a hostname as this node's own peer
   `addr` without `listen_addr`, and an IPv6 host without brackets or with an unclosed or invalid
   one.
+- `service` cluster config: `validate` also refuses a peer `addr` whose port has a sign or a
+  leading zero (`h:+9000`, `h:09000`), a non-IP host with characters other than ASCII letters,
+  digits, `.` and `-`, two peer `addr`s differing only in letter case, `heartbeat_interval_ms 0`,
+  an `election_timeout_ms` at or below `heartbeat_interval_ms` (previously refused only by
+  `serve`), an `election_timeout_ms` above `u64::MAX / 2`, and an enabled `http.bind` on this
+  node's Raft peer port.
 
 ## 0.3.1 - 2026-11-21
 

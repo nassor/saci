@@ -207,6 +207,13 @@ pub(crate) fn apply_save_accumulator(
     if claim.accumulator_fenced {
         return Ok(fenced_error(claim_id));
     }
+    if claim.accumulator_superseded {
+        return Ok(ConsensusResponse::Error {
+            message: format!(
+                "accumulator checkpoint refused: claim {claim_id} was already superseded"
+            ),
+        });
+    }
     if !accumulator_already_written(&txn, claim_id, &ipc_bytes)?
         && let Some(refusal) = stale_load_refusal(&txn, claim_id, supersedes, consumed_shard)?
     {
@@ -225,8 +232,8 @@ pub(crate) fn apply_save_accumulator(
 
     if let Some(prev) = supersedes
         && prev != claim_id
-        && read_claim_in_txn(&txn, prev)?
-            .is_some_and(|p| p.instance_id == claim.instance_id || p.instance_id == [0u8; 16])
+        && let Some(mut prev_claim) = read_claim_in_txn(&txn, prev)?
+        && (prev_claim.instance_id == claim.instance_id || prev_claim.instance_id == [0u8; 16])
     {
         let mut cp_table = txn
             .open_table(CHECKPOINTS)
@@ -234,9 +241,19 @@ pub(crate) fn apply_save_accumulator(
         cp_table
             .remove(checkpoint_key(prev.as_bytes(), ACCUMULATOR_STAGE_SENTINEL).as_slice())
             .map_err(|e| SaciError::generic(format!("remove superseded checkpoint: {e}")))?;
+        drop(cp_table);
+        prev_claim.accumulator_superseded = true;
+        let mut claims = txn
+            .open_table(CLAIMS)
+            .map_err(|e| SaciError::generic(format!("open claims: {e}")))?;
+        claims
+            .insert(prev.as_bytes().as_slice(), enc(&prev_claim)?.as_slice())
+            .map_err(|e| SaciError::generic(format!("mark superseded claim: {e}")))?;
     }
 
-    if let Some(shard) = consumed_shard {
+    if let Some(shard) = consumed_shard
+        && let Some(loaded_at) = shard.created_at
+    {
         let shard_id = partition_accumulator_claim_id(shard.ordinal);
         let key = checkpoint_key(shard_id.as_bytes(), ACCUMULATOR_STAGE_SENTINEL);
         let mut cp_table = txn
@@ -247,7 +264,7 @@ pub(crate) fn apply_save_accumulator(
             .map_err(|e| SaciError::generic(format!("get shard checkpoint: {e}")))?
             .map(|g| dec::<CheckpointRecord>(g.value()).map(|r| r.created_at))
             .transpose()?;
-        if created_at == Some(shard.created_at) {
+        if created_at == Some(loaded_at) {
             cp_table
                 .remove(key.as_slice())
                 .map_err(|e| SaciError::generic(format!("remove consumed shard: {e}")))?;
@@ -297,7 +314,7 @@ fn stale_load_refusal(
             partition_accumulator_claim_id(shard.ordinal),
             ACCUMULATOR_STAGE_SENTINEL,
         )?;
-        if stored.map(|cp| cp.created_at) != Some(shard.created_at) {
+        if stored.map(|cp| cp.created_at) != shard.created_at {
             return Ok(Some(ConsensusResponse::Error {
                 message: format!(
                     "accumulator checkpoint refused: shard {} changed since it was loaded",
@@ -606,7 +623,7 @@ mod tests {
             None,
             Some(ConsumedShard {
                 ordinal: 0,
-                created_at: 100,
+                created_at: Some(100),
             }),
             220,
         );
@@ -636,12 +653,114 @@ mod tests {
             None,
             Some(ConsumedShard {
                 ordinal: 0,
-                created_at: 200,
+                created_at: Some(200),
             }),
             240,
         );
         assert!(
             read_checkpoint(&db, shard_id, ACCUMULATOR_STAGE_SENTINEL)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A follower that had not applied a rebalance found no shard and says
+    /// so; once the shard exists that save is refused, and a save naming the
+    /// shard it read consumes it.
+    #[cfg(feature = "windows")]
+    #[test]
+    fn save_accumulator_refuses_a_save_that_missed_a_shard() {
+        use crate::distributed::consensus::state_machine::tests::{
+            acc_ipc, rebalance, register_and_claim, save_acc,
+        };
+
+        let (db, _path) = temp_db();
+        let inst = Uuid::now_v7();
+        let shard_id = partition_accumulator_claim_id(0);
+        let seed = register_and_claim(&db, 1, inst, 10);
+        save_acc(&db, seed, acc_ipc("Orders", &[(0, 1, 1.0)]), None, None, 20);
+        rebalance(&db, 1, vec![], 300);
+
+        let late = register_and_claim(&db, 2, inst, 310);
+        let saved = save_acc(
+            &db,
+            late,
+            acc_ipc("Orders", &[(0, 2, 2.0)]),
+            None,
+            Some(ConsumedShard {
+                ordinal: 0,
+                created_at: None,
+            }),
+            320,
+        );
+        let ConsensusResponse::Error { message } = saved else {
+            panic!("expected a refusal, got {saved:?}");
+        };
+        assert!(
+            message.contains("shard 0 changed since it was loaded"),
+            "{message}"
+        );
+
+        let current = register_and_claim(&db, 3, inst, 330);
+        let saved = save_acc(
+            &db,
+            current,
+            acc_ipc("Orders", &[(0, 3, 3.0)]),
+            None,
+            Some(ConsumedShard {
+                ordinal: 0,
+                created_at: Some(300),
+            }),
+            340,
+        );
+        assert!(
+            matches!(saved, ConsensusResponse::CheckpointWritten { .. }),
+            "{saved:?}"
+        );
+        assert!(
+            read_checkpoint(&db, shard_id, ACCUMULATOR_STAGE_SENTINEL)
+                .unwrap()
+                .is_none(),
+            "the consumed shard is gone"
+        );
+    }
+
+    /// Replaying a save whose checkpoint a later save of the chain already
+    /// superseded is refused, so it cannot resurrect a retired head.
+    #[cfg(feature = "windows")]
+    #[test]
+    fn save_accumulator_replay_does_not_resurrect_a_superseded_checkpoint() {
+        use crate::distributed::consensus::state_machine::tests::{
+            acc_ipc, register_and_claim, save_acc,
+        };
+
+        let (db, _path) = temp_db();
+        let inst = Uuid::now_v7();
+        let a = register_and_claim(&db, 1, inst, 10);
+        let first = acc_ipc("Orders", &[(1, 1, 1.0)]);
+        save_acc(&db, a, first.clone(), None, None, 10);
+        let b = register_and_claim(&db, 2, inst, 15);
+        let saved = save_acc(&db, b, acc_ipc("Orders", &[(1, 2, 2.0)]), Some(a), None, 20);
+        assert!(
+            matches!(saved, ConsensusResponse::CheckpointWritten { .. }),
+            "{saved:?}"
+        );
+        apply(
+            &db,
+            ConsensusCommand::AckClaim {
+                claim_id: b,
+                instance_id: inst,
+            },
+        )
+        .unwrap();
+
+        let replay = save_acc(&db, a, first, None, None, 10);
+        let ConsensusResponse::Error { message } = replay else {
+            panic!("expected a refusal, got {replay:?}");
+        };
+        assert!(message.contains("was already superseded"), "{message}");
+        assert!(
+            read_checkpoint(&db, a, ACCUMULATOR_STAGE_SENTINEL)
                 .unwrap()
                 .is_none()
         );

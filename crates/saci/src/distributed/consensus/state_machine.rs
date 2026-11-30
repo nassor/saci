@@ -13,6 +13,14 @@
 //! | `arrow_claims_by_batch` | `(batch_id_be8 ++ claim_id_16): [u8; 24]` | `start_be4 ++ end_be4 ++ status_byte`: 9 bytes |
 //! | `arrow_checkpoints` | `(claim_id_bytes ++ stage_u32_be): [u8; 20]` | JSON-encoded [`CheckpointRecord`] |
 //! | `arrow_instances` | `instance_id: [u8; 16]` | JSON-encoded [`InstanceRecord`] |
+//! | `arrow_pending_batches` | `batch_id: u64` | empty; present while the batch has rows not covered by `Completed` claims |
+//! | `arrow_sm_meta` | metadata key: `&str` | see below |
+//!
+//! `arrow_sm_meta` keys: `sm_last_applied` and `sm_last_membership`
+//! (postcard-encoded openraft log id and membership, written by the storage
+//! layer), `sm_removed_members` (JSON sorted `Vec<u64>`, `MemberRemoved`),
+//! `sm_poisoned_batches` (JSON sorted `Vec<u64>`, `PoisonBatch`) and
+//! `sm_rebalanced_width` (JSON `u32`, `RebalancePartitions`).
 //!
 //! ## Secondary index for per-batch claim scans
 //!
@@ -57,8 +65,9 @@ use handlers::{
 };
 
 pub use queries::{
-    count_completed_claims, find_data_checkpoint_schema_id, find_first_pending_batch,
-    find_first_pending_claim, read_checkpoint, read_claim, read_master_batch,
+    count_completed_claims, find_accumulator_chain_head, find_data_checkpoint_schema_id,
+    find_first_pending_batch, find_first_pending_claim, read_checkpoint, read_claim,
+    read_master_batch,
 };
 pub use queries::{read_poisoned_batches, read_rebalanced_width, read_removed_members};
 pub use records::{BatchStatus, CheckpointRecord, ClaimRecord, InstanceRecord, MasterBatchRecord};
@@ -361,6 +370,7 @@ mod tests {
         // Fixed UUIDs so both replicas apply byte-identical input.
         let claim1 = uuid::Uuid::from_u128(0x1111_1111_1111_1111_1111_1111_1111_1111);
         let claim2 = uuid::Uuid::from_u128(0x2222_2222_2222_2222_2222_2222_2222_2222);
+        let claim3 = uuid::Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
         let inst = uuid::Uuid::from_u128(0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA);
 
         let cmds = vec![
@@ -412,6 +422,15 @@ mod tests {
                 schema_id: 1,
                 now_at_propose: 1_700_000_000_500,
             },
+            #[cfg(feature = "windows")]
+            ConsensusCommand::SaveAccumulator {
+                claim_id: claim1,
+                ipc_bytes: acc_ipc("alpha", &[(1, 2, 3.0), (4, 5, 6.0)]),
+                schema_id: 1,
+                supersedes: None,
+                consumed_shard: None,
+                now_at_propose: 1_700_000_000_550,
+            },
             ConsensusCommand::AckClaim {
                 claim_id: claim1,
                 instance_id: inst,
@@ -430,16 +449,45 @@ mod tests {
                 claim_id: claim2,
                 instance_id: inst,
             },
+            ConsensusCommand::PoisonBatch {
+                batch_id: 11,
+                now_at_propose: 1_700_000_000_800,
+            },
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 2,
+                removed_instance_ids: vec![],
+                now_at_propose: 1_700_000_000_900,
+            },
+            ConsensusCommand::MemberRemoved { node_id: 5 },
+            ConsensusCommand::ClaimRowRange {
+                batch_id: 10,
+                row_range_start: 150,
+                row_range_end: 300,
+                claim_id: claim3,
+                instance_id: inst,
+                lease_ttl_millis: 1_000,
+                now_at_propose: 1_700_000_001_000,
+            },
+            ConsensusCommand::ReclaimExpired {
+                now_at_propose: 1_700_000_010_000,
+            },
         ];
 
         // A wall-clock gap between the two runs exposes any latent SystemTime read.
-        for cmd in &cmds {
-            apply(&db_a, cmd.clone()).unwrap();
-        }
+        let answers_a: Vec<String> = cmds
+            .iter()
+            .map(|cmd| format!("{:?}", apply(&db_a, cmd.clone()).unwrap()))
+            .collect();
         std::thread::sleep(std::time::Duration::from_millis(25));
-        for cmd in &cmds {
-            apply(&db_b, cmd.clone()).unwrap();
-        }
+        let answers_b: Vec<String> = cmds
+            .iter()
+            .map(|cmd| format!("{:?}", apply(&db_b, cmd.clone()).unwrap()))
+            .collect();
+        assert_eq!(answers_a, answers_b, "replicas answered differently");
+        assert!(
+            !answers_a.iter().any(|a| a.starts_with("Error")),
+            "every command must apply: {answers_a:?}"
+        );
 
         let dump_a = dump_state(&db_a).unwrap();
         let dump_b = dump_state(&db_b).unwrap();
@@ -455,6 +503,7 @@ mod tests {
                 .map(|(k, v)| (k.to_vec(), v))
                 .collect::<Vec<_>>(),
             &dump_a.3,
+            &dump_a.4,
         ))
         .unwrap();
         let json_b = serde_json::to_vec(&(
@@ -466,6 +515,7 @@ mod tests {
                 .map(|(k, v)| (k.to_vec(), v))
                 .collect::<Vec<_>>(),
             &dump_b.3,
+            &dump_b.4,
         ))
         .unwrap();
         assert_eq!(

@@ -9,18 +9,21 @@
 //!
 //! The three `POST` routes are mounted only under `http { control #true }`.
 
+use std::time::Duration;
+
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::distributed::consensus::driver::{MembershipError, voter_partition};
-use crate::distributed::consensus::transport::ClusterMembershipWire;
+use crate::distributed::consensus::transport::{ClusterMembershipWire, request_membership};
 use crate::inspector_wire::{
     ClusterJoinRequest, ClusterLeaveRequest, ClusterMemberWire, ClusterMembersResponse,
     ClusterMutationResponse, ClusterRebalanceRequest,
 };
+use crate::partition::KeyPartition;
 use crate::service::cluster::ClusterController;
 use crate::service::config::validate_peer_addr;
 
@@ -40,15 +43,35 @@ pub(super) fn control_routes() -> Router<ServiceState> {
         .route("/api/cluster/rebalance", post(handle_rebalance))
 }
 
-fn build_members_response(ctrl: &ClusterController) -> ClusterMembersResponse {
-    build_members_response_from_wire(ctrl, ctrl.members())
+/// Longest `POST /api/cluster/join` waits for the new node's peer port to
+/// answer before it refuses the address.
+const JOIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest `POST /api/cluster/rebalance` waits for the leader to commit the
+/// rebalance before it answers 504.
+const REBALANCE_ANSWER_TIMEOUT: Duration = Duration::from_secs(25);
+
+async fn build_members_response(ctrl: &ClusterController) -> ClusterMembersResponse {
+    let poisoned = ctrl.poisoned_batches().await;
+    build_members_response_from_wire(ctrl, ctrl.members(), poisoned)
+}
+
+/// This node's partition among `voters`: none once the leader has evicted
+/// it, whatever its own lagging membership view still lists.
+fn partition_of(voters: &[(u64, String)], node_id: u64, evicted: bool) -> Option<KeyPartition> {
+    if evicted {
+        None
+    } else {
+        voter_partition(voters, node_id)
+    }
 }
 
 fn build_members_response_from_wire(
     ctrl: &ClusterController,
     wire: ClusterMembershipWire,
+    poisoned: Vec<u64>,
 ) -> ClusterMembersResponse {
-    let kp = voter_partition(&wire.voters, ctrl.node_id());
+    let kp = partition_of(&wire.voters, ctrl.node_id(), ctrl.is_evicted());
     let partition_count = wire.voters.len() as u32;
     let voters = wire
         .voters
@@ -78,8 +101,7 @@ fn build_members_response_from_wire(
         instance_id: Some(ctrl.instance_id().to_string()),
         voters,
         learners,
-        // An unreadable replica lists nothing rather than failing the answer.
-        poisoned_batches: ctrl.store().poisoned_batches().unwrap_or_default(),
+        poisoned_batches: poisoned,
     }
 }
 
@@ -100,7 +122,7 @@ fn require_controller(
 
 async fn handle_members(State(state): State<ServiceState>) -> impl IntoResponse {
     match require_controller(&state) {
-        Ok(ctrl) => (StatusCode::OK, Json(build_members_response(ctrl))).into_response(),
+        Ok(ctrl) => (StatusCode::OK, Json(build_members_response(ctrl).await)).into_response(),
         Err(resp) => *resp,
     }
 }
@@ -119,6 +141,31 @@ async fn handle_join(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
+    // A node or address the cluster already lists goes to the driver, which
+    // answers the idempotent repeat or the 409.
+    let known = ctrl.members();
+    let listed = known
+        .voters
+        .iter()
+        .chain(&known.learners)
+        .any(|(id, addr)| *id == req.node_id || *addr == req.addr);
+    if !listed {
+        let probe = tokio::time::timeout(JOIN_PROBE_TIMEOUT, request_membership(&req.addr)).await;
+        let failure = match probe {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!("no answer within {JOIN_PROBE_TIMEOUT:?}")),
+        };
+        if let Some(e) = failure {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "cluster join: nothing answers the SACI peer protocol at '{}': {e}; 'addr' is the node's peer (Raft/exchange) address, not its HTTP port",
+                    req.addr
+                ),
+            );
+        }
+    }
     match ctrl.join(req.node_id, req.addr.clone(), req.voter).await {
         Ok(wire) => (
             StatusCode::OK,
@@ -128,7 +175,11 @@ async fn handle_join(
                     "joined node {} at '{}' (voter={})",
                     req.node_id, req.addr, req.voter
                 ),
-                members: build_members_response_from_wire(ctrl, wire),
+                members: build_members_response_from_wire(
+                    ctrl,
+                    wire,
+                    ctrl.poisoned_batches().await,
+                ),
             }),
         )
             .into_response(),
@@ -150,7 +201,11 @@ async fn handle_leave(
             Json(ClusterMutationResponse {
                 status: "ok".to_string(),
                 message: format!("removed node {} from cluster membership", req.node_id),
-                members: build_members_response_from_wire(ctrl, wire),
+                members: build_members_response_from_wire(
+                    ctrl,
+                    wire,
+                    ctrl.poisoned_batches().await,
+                ),
             }),
         )
             .into_response(),
@@ -165,7 +220,8 @@ fn membership_status(e: &MembershipError) -> StatusCode {
         MembershipError::LastVoter => StatusCode::BAD_REQUEST,
         MembershipError::Conflict(_) => StatusCode::CONFLICT,
         MembershipError::NoLeader => StatusCode::SERVICE_UNAVAILABLE,
-        MembershipError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        MembershipError::Timeout(_) | MembershipError::InProgress(_) => StatusCode::GATEWAY_TIMEOUT,
+        MembershipError::InvalidAddr(_) => StatusCode::BAD_REQUEST,
         MembershipError::NotLeader { .. }
         | MembershipError::Raft(_)
         | MembershipError::Transport(_) => StatusCode::BAD_GATEWAY,
@@ -174,9 +230,34 @@ fn membership_status(e: &MembershipError) -> StatusCode {
 
 async fn handle_rebalance(
     State(state): State<ServiceState>,
-    req: Option<Json<ClusterRebalanceRequest>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let removed = req.map(|Json(r)| r.removed_instances).unwrap_or_default();
+    let req = if body.is_empty() {
+        ClusterRebalanceRequest::default()
+    } else {
+        let is_json = headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        if !is_json {
+            return refuse(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "cluster rebalance: a request body needs content-type: application/json"
+                    .to_string(),
+            );
+        }
+        match serde_json::from_slice::<ClusterRebalanceRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!("cluster rebalance: invalid JSON body: {e}"),
+                );
+            }
+        }
+    };
+    let removed = req.removed_instances;
     let mut removed_ids = Vec::with_capacity(removed.len());
     for raw in &removed {
         match uuid::Uuid::parse_str(raw) {
@@ -193,24 +274,43 @@ async fn handle_rebalance(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let removed = removed_ids;
-    match ctrl.rebalance(removed).await {
-        Ok((released_claims, rebalanced_accumulators)) => (
+    let outcome = answer_rebalance(ctrl.rebalance(removed_ids)).await;
+    match outcome {
+        Ok(Ok((released_claims, rebalanced_accumulators))) => (
             StatusCode::OK,
             Json(ClusterMutationResponse {
                 status: "ok".to_string(),
                 message: format!(
                     "rebalanced {released_claims} released claim(s) and {rebalanced_accumulators} accumulator shard(s)"
                 ),
-                members: build_members_response(ctrl),
+                members: build_members_response(ctrl).await,
             }),
         )
             .into_response(),
-        Err(e) => refuse(
+        Ok(Err(e)) => refuse(
             rebalance_status(&e),
             format!("cluster rebalance failed: {e}"),
         ),
+        Err(resp) => *resp,
     }
+}
+
+/// Await `rebalance` for at most [`REBALANCE_ANSWER_TIMEOUT`]; on elapse the
+/// 504 to answer, since the committed command may still apply.
+async fn answer_rebalance<T>(
+    rebalance: impl std::future::Future<Output = crate::SaciResult<T>>,
+) -> Result<crate::SaciResult<T>, Box<Response>> {
+    tokio::time::timeout(REBALANCE_ANSWER_TIMEOUT, rebalance)
+        .await
+        .map_err(|_| {
+            Box::new(refuse(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "cluster rebalance still in progress after {}s; it may still apply, check 'cluster members'",
+                    REBALANCE_ANSWER_TIMEOUT.as_secs()
+                ),
+            ))
+        })
 }
 
 /// The status a failed rebalance answers with: 409 for a rebalance the state
@@ -246,7 +346,7 @@ mod tests {
             lifecycle: None,
             dlq: None,
             lineage: None,
-            cluster: Arc::default(),
+            cluster: crate::service::ClusterSlot::default(),
             cluster_control: control,
         }
     }
@@ -389,6 +489,8 @@ mod tests {
             (MembershipError::Conflict("c".to_string()), 409),
             (MembershipError::NoLeader, 503),
             (MembershipError::Timeout("t".to_string()), 504),
+            (MembershipError::InProgress("i".to_string()), 504),
+            (MembershipError::InvalidAddr("a".to_string()), 400),
             (MembershipError::NotLeader { leader_addr: None }, 502),
             (MembershipError::Raft("r".to_string()), 502),
             (MembershipError::Transport("t".to_string()), 502),
@@ -500,5 +602,61 @@ mod tests {
         let (status, body) = post_raw(&base, "/api/cluster/rebalance", None, "").await;
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("not initialised"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn join_rejects_unknown_field_with_422() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post(
+            &base,
+            "/api/cluster/join",
+            serde_json::json!({"node_id": 4, "addr": "10.0.0.4:9000", "learner": true}),
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+    }
+
+    /// The rebalance body is parsed by the handler, so an unknown field is a
+    /// 400 there rather than the extractor's 422.
+    #[tokio::test]
+    async fn rebalance_rejects_unknown_field_with_400() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post(
+            &base,
+            "/api/cluster/rebalance",
+            serde_json::json!({"removed_instance": ["x"]}),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("unknown field"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn rebalance_body_without_content_type_is_415() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        let (status, body) = post_raw(
+            &base,
+            "/api/cluster/rebalance",
+            None,
+            r#"{"removed_instances":["x"]}"#,
+        )
+        .await;
+        assert_eq!(status, 415, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebalance_that_does_not_answer_is_504() {
+        let answer = answer_rebalance(std::future::pending::<crate::SaciResult<()>>())
+            .await
+            .expect_err("a pending rebalance times out");
+        assert_eq!(answer.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[test]
+    fn partition_of_is_none_once_evicted() {
+        let voters = vec![(1, "a:1".to_string()), (2, "b:1".to_string())];
+        assert_eq!(partition_of(&voters, 2, true), None);
+        let kp = partition_of(&voters, 2, false).expect("a voter owns a partition");
+        assert_eq!((kp.instance_ordinal, kp.num_instances), (1, 2));
     }
 }

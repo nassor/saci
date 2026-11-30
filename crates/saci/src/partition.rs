@@ -57,7 +57,8 @@ pub enum PartitionMode {
     RoundRobin,
     /// Replicate the entire batch to all partitions (`0..num_partitions`).
     Broadcast,
-    /// Route all rows to a single target ordinal (`target_ordinal < num_partitions`).
+    /// Route all rows to one target ordinal. An ordinal at or past
+    /// `num_partitions` is clamped to the last ordinal, `num_partitions - 1`.
     Gather { target_ordinal: u32 },
 }
 
@@ -70,7 +71,10 @@ pub enum PartitionMode {
 /// # Errors
 ///
 /// Returns [`SaciError::Configuration`] when `num_partitions == 0`, when `Hash`
-/// names no key columns, or when a named key column is missing from `batch`.
+/// names no key columns, or when a named key column is missing from `batch`;
+/// these checks run at every width, also on an empty batch. Returns
+/// [`SaciError::Generic`] when a `Hash` key column cannot be cast for hashing
+/// or Arrow fails to gather a partition's rows.
 pub fn partition_batch(
     batch: &RecordBatch,
     mode: &PartitionMode,
@@ -82,6 +86,27 @@ pub fn partition_batch(
             "num_partitions must be at least 1",
         ));
     }
+    let key_cols: Vec<&ArrayRef> = match mode {
+        PartitionMode::Hash { keys } => {
+            if keys.is_empty() {
+                return Err(SaciError::configuration(
+                    "hash partitioning requires at least one key column",
+                ));
+            }
+            let schema = batch.schema();
+            let mut cols = Vec::with_capacity(keys.len());
+            for key in keys {
+                let idx = schema.index_of(key).map_err(|_| {
+                    SaciError::configuration(format!(
+                        "partition key column '{key}' not found in schema"
+                    ))
+                })?;
+                cols.push(batch.column(idx));
+            }
+            cols
+        }
+        _ => Vec::new(),
+    };
     let n_rows = batch.num_rows();
     if n_rows == 0 {
         return Ok(Vec::new());
@@ -99,55 +124,61 @@ pub fn partition_batch(
             Ok(vec![(ord, batch.clone())])
         }
         PartitionMode::RoundRobin => {
-            let n = num_partitions as usize;
-            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n];
-            for row in 0..n_rows {
-                let ord = ((round_robin_seed.wrapping_add(row as u64)) % n as u64) as usize;
-                buckets[ord].push(row as u32);
-            }
+            let n = u64::from(num_partitions);
+            let buckets = bucket_rows(n_rows, num_partitions, |row| {
+                (round_robin_seed.wrapping_add(row as u64) % n) as u32
+            });
             materialize_buckets(batch, buckets)
         }
-        PartitionMode::Hash { keys } => {
-            if keys.is_empty() {
-                return Err(SaciError::configuration(
-                    "hash partitioning requires at least one key column",
-                ));
-            }
-            let schema = batch.schema();
-            let mut key_cols: Vec<&ArrayRef> = Vec::with_capacity(keys.len());
-            for key in keys {
-                let idx = schema.index_of(key).map_err(|_| {
-                    SaciError::configuration(format!(
-                        "partition key column '{key}' not found in schema"
-                    ))
-                })?;
-                key_cols.push(batch.column(idx));
-            }
+        PartitionMode::Hash { .. } => {
             let hashes = compute_key_hash(&key_cols)?;
-            let n = num_partitions as usize;
-            let n_i64 = num_partitions as i64;
-            let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n];
-            for (row, &h) in hashes.values().iter().enumerate() {
-                let ord = h.rem_euclid(n_i64) as usize;
-                buckets[ord].push(row as u32);
-            }
+            let n_i64 = i64::from(num_partitions);
+            let buckets = bucket_rows(n_rows, num_partitions, |row| {
+                hashes.value(row).rem_euclid(n_i64) as u32
+            });
             materialize_buckets(batch, buckets)
         }
     }
 }
 
+/// Group row indices by partition ordinal, returning non-empty buckets in
+/// ascending ordinal order. Memory follows the row count: a width above the
+/// row count uses a sparse map instead of one bucket per ordinal.
+fn bucket_rows(
+    n_rows: usize,
+    width: u32,
+    ordinal_of: impl Fn(usize) -> u32,
+) -> Vec<(u32, Vec<u32>)> {
+    if width as usize <= n_rows {
+        let mut dense: Vec<Vec<u32>> = vec![Vec::new(); width as usize];
+        for row in 0..n_rows {
+            dense[ordinal_of(row) as usize].push(row as u32);
+        }
+        dense
+            .into_iter()
+            .enumerate()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(ord, rows)| (ord as u32, rows))
+            .collect()
+    } else {
+        let mut sparse: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for row in 0..n_rows {
+            sparse.entry(ordinal_of(row)).or_default().push(row as u32);
+        }
+        sparse.into_iter().collect()
+    }
+}
+
 fn materialize_buckets(
     batch: &RecordBatch,
-    buckets: Vec<Vec<u32>>,
+    buckets: Vec<(u32, Vec<u32>)>,
 ) -> SaciResult<Vec<(u32, RecordBatch)>> {
     let schema = batch.schema();
     let mut out = Vec::new();
-    for (ord, indices) in buckets.into_iter().enumerate() {
-        if indices.is_empty() {
-            continue;
-        }
+    for (ord, indices) in buckets {
         if indices.len() == batch.num_rows() {
-            out.push((ord as u32, batch.clone()));
+            out.push((ord, batch.clone()));
             continue;
         }
         let idx_arr = UInt32Array::from(indices);
@@ -161,7 +192,7 @@ fn materialize_buckets(
             .collect::<SaciResult<Vec<_>>>()?;
         let sub = RecordBatch::try_new(Arc::clone(&schema), cols)
             .map_err(|e| SaciError::generic(format!("partition build RecordBatch: {e}")))?;
-        out.push((ord as u32, sub));
+        out.push((ord, sub));
     }
     Ok(out)
 }
@@ -333,5 +364,172 @@ mod tests {
         );
         // Both "alpha" rows land together at every width.
         assert!(got.iter().take(2).all(|ords| ords[0] == ords[5]));
+    }
+
+    #[test]
+    fn hash_keys_are_checked_at_every_width() {
+        let b = sample_batch();
+        let missing = PartitionMode::Hash {
+            keys: vec!["nope".into()],
+        };
+        for (batch, width) in [(b.clone(), 1), (b.slice(0, 0), 3)] {
+            let err = partition_batch(&batch, &missing, width, 0).unwrap_err();
+            assert!(matches!(err, SaciError::Configuration(_)), "{err}");
+        }
+        let err = partition_batch(&b, &PartitionMode::Hash { keys: vec![] }, 1, 0).unwrap_err();
+        assert!(matches!(err, SaciError::Configuration(_)), "{err}");
+    }
+
+    #[test]
+    fn width_far_above_rows_buckets_per_row() {
+        let b = sample_batch();
+        let parts = partition_batch(&b, &PartitionMode::RoundRobin, u32::MAX, 0).unwrap();
+        assert_eq!(
+            parts.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+            (0..6).collect::<Vec<u32>>()
+        );
+        assert!(parts.iter().all(|(_, p)| p.num_rows() == 1));
+        let parts = partition_batch(
+            &b,
+            &PartitionMode::Hash {
+                keys: vec!["sym".into()],
+            },
+            u32::MAX,
+            0,
+        )
+        .unwrap();
+        assert_eq!(parts.iter().map(|(_, p)| p.num_rows()).sum::<usize>(), 6);
+        assert!(parts.iter().any(|(_, p)| {
+            let s = p.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            (0..p.num_rows())
+                .filter(|&i| s.is_valid(i) && s.value(i) == "AAPL")
+                .count()
+                == 2
+        }));
+    }
+
+    /// Each row's ordinal at `width`, in row order; the batch's last column
+    /// is an `Int64` row index.
+    fn ordinals(batch: &RecordBatch, keys: &[&str], width: u32) -> Vec<u32> {
+        let mode = PartitionMode::Hash {
+            keys: keys.iter().map(|k| (*k).to_string()).collect(),
+        };
+        let mut out = vec![u32::MAX; batch.num_rows()];
+        for (ord, part) in partition_batch(batch, &mode, width, 0).unwrap() {
+            let idx = part
+                .column(part.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in idx.values() {
+                out[*row as usize] = ord;
+            }
+        }
+        out
+    }
+
+    fn keyed(col: ArrayRef) -> RecordBatch {
+        let n = col.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", col.data_type().clone(), true),
+            Field::new("i", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![col, Arc::new(Int64Array::from_iter_values(0..n as i64))],
+        )
+        .unwrap()
+    }
+
+    /// Ordinals are part of the wire contract between nodes of one release:
+    /// a change here moves keys between voters. Literals recorded from the
+    /// current build.
+    #[test]
+    fn hash_partition_ordinals_are_pinned_for_non_string_keys() {
+        use arrow_array::{
+            BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float64Array,
+            TimestampMillisecondArray, types::Int32Type,
+        };
+        let cases: Vec<(&str, ArrayRef)> = vec![
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![1.5, -0.0, 0.0, f64::NAN, 1e21])),
+            ),
+            (
+                "ts",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![0, 1_700_000_000_000, -1, 42])
+                        .with_timezone("+00:00"),
+                ),
+            ),
+            (
+                "dec",
+                Arc::new(
+                    Decimal128Array::from(vec![0, 12_345, -1, 99_999_999])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "bool",
+                Arc::new(BooleanArray::from(vec![true, false, true])),
+            ),
+            (
+                "date",
+                Arc::new(Date32Array::from(vec![0, 19_000, -365, 1])),
+            ),
+        ];
+        let mut got = Vec::new();
+        for (name, col) in cases {
+            let b = keyed(col);
+            got.push((name, ordinals(&b, &["k"], 3), ordinals(&b, &["k"], 4)));
+        }
+        let expected: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
+            ("f64", vec![0, 1, 1, 1, 1], vec![1, 2, 1, 2, 2]),
+            ("ts", vec![2, 2, 0, 2], vec![2, 1, 3, 2]),
+            ("dec", vec![1, 0, 0, 2], vec![3, 0, 1, 1]),
+            ("bool", vec![2, 1, 2], vec![1, 0, 1]),
+            ("date", vec![1, 2, 0, 1], vec![0, 0, 2, 1]),
+        ];
+        assert_eq!(got, expected);
+
+        let words = ["AAPL", "MSFT", "AAPL", "GOOG", "x"];
+        let plain = keyed(Arc::new(StringArray::from(words.to_vec())));
+        let dict: DictionaryArray<Int32Type> = words.into_iter().collect();
+        let dict = keyed(Arc::new(dict));
+        for width in [3, 4] {
+            assert_eq!(
+                ordinals(&dict, &["k"], width),
+                ordinals(&plain, &["k"], width),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn gather_past_width_goes_to_last_ordinal() {
+        let b = sample_batch();
+        let parts =
+            partition_batch(&b, &PartitionMode::Gather { target_ordinal: 7 }, 3, 0).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0, 2);
+        assert_eq!(parts[0].1.num_rows(), b.num_rows());
+    }
+
+    /// A named time zone key hashes like any other: `compute_key_hash` casts
+    /// the column to `Utf8`, which reads a named zone only with arrow's
+    /// `chrono-tz` feature.
+    #[test]
+    fn hash_partition_accepts_a_named_time_zone_key() {
+        use arrow_array::TimestampMillisecondArray;
+        let b = keyed(Arc::new(
+            TimestampMillisecondArray::from(vec![0, 1_700_000_000_000]).with_timezone("UTC"),
+        ));
+        let mode = PartitionMode::Hash {
+            keys: vec!["k".to_string()],
+        };
+        let parts = partition_batch(&b, &mode, 3, 0).unwrap();
+        assert_eq!(parts.iter().map(|(_, p)| p.num_rows()).sum::<usize>(), 2);
+        assert_eq!(parts, partition_batch(&b, &mode, 3, 0).unwrap());
     }
 }

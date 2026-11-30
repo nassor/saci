@@ -305,9 +305,7 @@ impl Harness {
             lifecycle: config.http.control.then_some(registry),
             dlq: None,
             lineage: None,
-            #[cfg(feature = "service-cluster")]
-            cluster: Arc::default(),
-            #[cfg(feature = "service-cluster")]
+            cluster: saci::service::ClusterSlot::default(),
             cluster_control: false,
         };
 

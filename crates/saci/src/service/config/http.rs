@@ -42,7 +42,8 @@ pub struct HttpConfig {
     /// exposure posture is unchanged. `control #false` is the documented
     /// opt-out and drops the routes from the router entirely. A cluster node
     /// never mounts the lifecycle routes: stopping a workflow there is
-    /// stopping the node.
+    /// stopping the node. The dead letter replay and purge routes ride on the
+    /// lifecycle routes, so they are standalone only too.
     #[serde(default = "default_http_control", skip_serializing_if = "is_true")]
     pub control: bool,
 }

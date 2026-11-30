@@ -866,7 +866,9 @@ pub struct ClusterMembersResponse {
     /// Total active voter count used as partition width.
     pub partition_count: u32,
     /// This node's registered-batch runner instance id, the value
-    /// `POST /api/cluster/rebalance` takes in `removed_instances`.
+    /// `POST /api/cluster/rebalance` takes in `removed_instances`. Derived from
+    /// `node.id` (`53414349-4e4f-4445-` then the id as 16 hex digits), so it is
+    /// the same across restarts.
     #[serde(default)]
     pub instance_id: Option<String>,
     /// Voting members.
@@ -881,6 +883,7 @@ pub struct ClusterMembersResponse {
 
 /// Body for `POST /api/cluster/join`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterJoinRequest {
     /// Raft node ID of the joining node.
     pub node_id: u64,
@@ -897,6 +900,7 @@ const fn default_cluster_join_voter() -> bool {
 
 /// Body for `POST /api/cluster/leave`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterLeaveRequest {
     /// Raft node ID of the departing node.
     pub node_id: u64,
@@ -904,6 +908,7 @@ pub struct ClusterLeaveRequest {
 
 /// Optional body for `POST /api/cluster/rebalance`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterRebalanceRequest {
     /// Optional runner instance UUIDs whose active batch claims should be
     /// returned to `Pending` immediately.
@@ -925,6 +930,40 @@ pub struct ClusterMutationResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_requests_refuse_unknown_fields() {
+        assert!(
+            serde_json::from_str::<ClusterJoinRequest>(
+                r#"{"node_id": 4, "addr": "10.0.0.4:9000", "learner": true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClusterRebalanceRequest>(r#"{"removed_instance": ["x"]}"#)
+                .is_err()
+        );
+    }
+
+    /// A body from a build that predates `partition_ordinal`, `instance_id`
+    /// and `poisoned_batches` still reads, with those fields defaulted.
+    #[test]
+    fn cluster_members_response_reads_a_body_without_the_later_fields() {
+        let body = r#"{
+            "node_id": 1,
+            "listen_addr": "10.0.0.1:9000",
+            "leader_id": 1,
+            "term": 3,
+            "partition_count": 1,
+            "voters": [{"node_id": 1, "addr": "10.0.0.1:9000", "role": "voter"}],
+            "learners": []
+        }"#;
+        let resp: ClusterMembersResponse = serde_json::from_str(body).expect("reads");
+        assert_eq!(resp.partition_ordinal, None);
+        assert_eq!(resp.instance_id, None);
+        assert!(resp.poisoned_batches.is_empty());
+        assert_eq!(resp.voters.len(), 1);
+    }
 
     #[test]
     fn pairs_serialize_as_two_element_arrays() {

@@ -97,7 +97,7 @@ pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// block for a full Raft commit round-trip. Must be strictly greater than
 /// `CLUSTER_PROPOSE_TIMEOUT` (30 s) so the store layer's outer timeout fires first.
 #[cfg(feature = "distributed-raft")]
-const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Read-response timeout for one exchange batch.
 ///
@@ -135,7 +135,7 @@ const MAX_ACCEPTED_CONNECTIONS: usize = 1024;
 
 /// Maximum total bytes buffered per in-flight snapshot transfer (256 MiB).
 #[cfg(feature = "distributed-raft")]
-const SNAPSHOT_MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const SNAPSHOT_MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum number of concurrent in-flight snapshot transfers per connection.
 #[cfg(feature = "distributed-raft")]

@@ -283,7 +283,7 @@ runner, between passes:
 | `startup` | the workflow's first pass, so a store left by an earlier run is drained before new work |
 | `heal` | a self-healed sink's first successful write after a rebuild |
 | `schedule` | a widening backoff while letters wait: one second, doubling to a minute |
-| `manual` | `POST /api/workflows/{id}/dlq/replay` |
+| `manual` | `POST /api/workflows/{id}/dlq/replay`, in standalone mode only; a cluster node does not mount it |
 
 `replay "before_sources"`, the default, runs at the head of a pass, before the
 first source is drained, so a stored batch reaches its sink ahead of anything

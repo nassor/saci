@@ -8,9 +8,12 @@
 //! [`PartitionSource`].
 //!
 //! The runner holds what it last saved (the accumulator and the state blob), its release
-//! counts and its backoff in memory across calls to [`DistributedRunner::run`], so a
-//! caller that re-enters `run` after an idle pause continues both chains. A new runner
-//! starts them empty, and its accumulator resumes from this partition's rebalanced shard.
+//! counts, its backoff and its next expired-lease sweep in memory across calls to
+//! [`DistributedRunner::run`], so a caller that re-enters `run` after an idle pause
+//! continues both chains. A new runner resumes its accumulator chain from the newest
+//! accumulator checkpoint saved under its `instance_id`, so a node that restarts with
+//! the same id picks up its open windows; with none, it starts from this partition's
+//! rebalanced shard.
 //!
 //! Lease renewal is checked before execution. If [`PartitionSource::renew_claim`] fails the
 //! runner stops and returns an error; continuing past a lease failure would violate
@@ -61,6 +64,88 @@ pub use crate::partition::KeyPartition;
 const RELEASE_BACKOFF_START: Duration = Duration::from_millis(100);
 /// Longest pause between a released claim and the next claim attempt.
 const RELEASE_BACKOFF_CAP: Duration = Duration::from_secs(5);
+
+/// Longest pause between retries of a store call the cluster could not
+/// commit because it has no leader; shorter for leases under 1.5 s.
+const LEADERLESS_RETRY: Duration = Duration::from_millis(250);
+
+/// Most batches whose consecutive releases a runner tracks at once.
+const MAX_TRACKED_RELEASES: usize = 1024;
+
+/// How long the claim a runner holds stays valid, for retrying store calls
+/// through an election: starts at the claim's lease expiry and moves to the
+/// expiry each successful renewal returns.
+struct Lease {
+    /// Unix milliseconds the lease expires at.
+    deadline: std::sync::atomic::AtomicU64,
+    /// Pause between leaderless retries.
+    pause: Duration,
+}
+
+impl Lease {
+    fn of(claim: &BatchClaim) -> Self {
+        Self {
+            deadline: std::sync::atomic::AtomicU64::new(claim.lease_expires_at),
+            pause: LEADERLESS_RETRY.min(Duration::from_millis((claim.lease_ttl_millis / 6).max(1))),
+        }
+    }
+}
+
+/// How long past the moment it is sent an ack keeps retrying while the
+/// cluster has no reachable leader, whatever is left of the lease; well over
+/// one election.
+const ACK_RETRY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Run `op` again after `lease.pause` while it fails with
+/// [`SaciError::Distributed`] (the cluster has no leader) and the next try
+/// still lands before the lease expires; any other answer, the last error at
+/// the deadline, or `shutdown` firing ends the retries.
+async fn retry_leaderless<T, Fut>(
+    lease: &Lease,
+    shutdown: &CancellationToken,
+    mut op: impl FnMut() -> Fut,
+) -> SaciResult<T>
+where
+    Fut: std::future::Future<Output = SaciResult<T>>,
+{
+    loop {
+        let err = match op().await {
+            Err(e @ SaciError::Distributed(_)) => e,
+            other => return other,
+        };
+        let deadline = lease.deadline.load(std::sync::atomic::Ordering::SeqCst);
+        if shutdown.is_cancelled() || now_millis() + lease.pause.as_millis() as u64 >= deadline {
+            return Err(err);
+        }
+        tokio::select! {
+            () = tokio::time::sleep(lease.pause) => {}
+            () = shutdown.cancelled() => return Err(err),
+        }
+    }
+}
+
+/// Renew `claim` through [`retry_leaderless`], moving `lease` to the new expiry.
+async fn renew_leased<S: PartitionSource + ?Sized>(
+    store: &S,
+    claim_id: Uuid,
+    instance_id: Uuid,
+    lease: &Lease,
+    shutdown: &CancellationToken,
+) -> SaciResult<u64> {
+    let expires_at =
+        retry_leaderless(lease, shutdown, || store.renew_claim(claim_id, instance_id)).await?;
+    lease
+        .deadline
+        .store(expires_at, std::sync::atomic::Ordering::SeqCst);
+    Ok(expires_at)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 /// Configuration for an [`DistributedRunner`].
 #[derive(Clone)]
@@ -176,6 +261,12 @@ struct RunProgress {
     /// Claim and accumulator batch of the last successful `save_accumulator_state`.
     #[cfg(all(feature = "windows", feature = "distributed"))]
     accumulator: Option<(Uuid, arrow_array::RecordBatch)>,
+    /// Whether this runner already asked the store for the chain head a
+    /// previous process with its instance id saved.
+    #[cfg(all(feature = "windows", feature = "distributed"))]
+    chain_resumed: bool,
+    /// When the next `reclaim_expired` sweep is due; kept across `run` calls.
+    next_sweep: Option<tokio::time::Instant>,
     /// Consecutive releases per batch id.
     releases: HashMap<u64, u32>,
     /// Pause after the next counted release; starts at `RELEASE_BACKOFF_START`.
@@ -243,9 +334,9 @@ where
 
         // Recycles orphaned leases from crashed runners without operator intervention.
         // The deadline check is non-blocking, so it fires as the loop iterates between
-        // batches.
+        // batches; the deadline lives in `progress`, so a caller that re-enters `run`
+        // every idle poll still reaches it.
         let sweep_interval = Duration::from_secs(30); // ≈ default TTL (90 s) / 3
-        let mut next_sweep = std::time::Instant::now() + sweep_interval;
 
         loop {
             if let Some(max) = self.config.max_batches
@@ -259,9 +350,10 @@ where
                 break;
             }
 
-            let now_instant = std::time::Instant::now();
-            if now_instant >= next_sweep {
-                next_sweep = now_instant + sweep_interval;
+            let now = tokio::time::Instant::now();
+            let due = *progress.next_sweep.get_or_insert(now + sweep_interval);
+            if now >= due {
+                progress.next_sweep = Some(now + sweep_interval);
                 match self.store.reclaim_expired(Self::now_millis()).await {
                     Ok(n) => {
                         #[cfg(feature = "tracing")]
@@ -355,6 +447,11 @@ where
                 }
             }
 
+            // Rows this claim admitted from the source, before any restored
+            // accumulator rows join the dataset.
+            let admitted_rows = partition_data.rows() as u64;
+            let lease = Lease::of(&claim);
+
             #[cfg(all(feature = "windows", feature = "distributed"))]
             let mut consumed_shard: Option<
                 crate::distributed::checkpoint::ConsumedShard,
@@ -375,6 +472,25 @@ where
                 use crate::component::Component as _;
                 use crate::windows::WindowAccumulator;
 
+                // A runner that has saved nothing yet resumes the chain a
+                // previous process with this instance id left, once: its
+                // head is the newest accumulator checkpoint of this instance.
+                let resumed = if progress.accumulator.is_none() && !progress.chain_resumed {
+                    progress.chain_resumed = true;
+                    match self.resume_chain().await {
+                        Ok(head) => {
+                            progress.accumulator = head;
+                            Ok(())
+                        }
+                        Err(e) => {
+                            progress.chain_resumed = false;
+                            Err(e)
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+
                 // The chain continues from the accumulator this runner last
                 // saved, kept in memory: a save forwarded by a follower returns
                 // before the follower's own replica applies it, so a store read
@@ -385,40 +501,41 @@ where
                     .as_ref()
                     .filter(|(_, batch)| batch.num_rows() > 0)
                     .map(|(_, batch)| batch.clone());
-                let loaded_acc = match prior {
-                    Some(batch) => Ok(Some(batch)),
-                    None => match self.load_partition_shard(shard_ordinal).await {
-                        Ok(Some((batch, shard))) => {
-                            consumed_shard = Some(shard);
-                            Ok(Some(batch))
+                let loaded_acc = match (resumed, prior) {
+                    (Err(e), _) => Err(e),
+                    (Ok(()), Some(batch)) => Ok(Some(batch)),
+                    (Ok(()), None) => match self.load_partition_shard(shard_ordinal).await {
+                        Ok((batch, shard)) => {
+                            consumed_shard = shard;
+                            Ok(batch)
                         }
-                        Ok(None) => Ok(None),
                         Err(e) => Err(e),
                     },
                 };
-
-                match loaded_acc {
-                    Ok(Some(batch)) => {
+                let restored = loaded_acc.and_then(|acc| match acc {
+                    Some(batch)
                         if partition_data
                             .batch_named(WindowAccumulator::name())
-                            .is_ok()
-                        {
-                            let rows =
-                                WindowAccumulator::from_record_batch(&batch).map_err(|e| {
-                                    SaciError::generic(format!(
-                                        "DistributedRunner: failed to decode accumulator: {e}"
-                                    ))
-                                })?;
-                            partition_data
-                                .append::<WindowAccumulator>(&rows)
-                                .map_err(|e| {
-                                    SaciError::generic(format!(
-                                        "DistributedRunner: failed to restore accumulator rows: {e}"
-                                    ))
-                                })?;
-                        }
+                            .is_ok() =>
+                    {
+                        let rows = WindowAccumulator::from_record_batch(&batch).map_err(|e| {
+                            SaciError::generic(format!(
+                                "DistributedRunner: failed to decode accumulator: {e}"
+                            ))
+                        })?;
+                        partition_data
+                            .append::<WindowAccumulator>(&rows)
+                            .map_err(|e| {
+                                SaciError::generic(format!(
+                                    "DistributedRunner: failed to restore accumulator rows: {e}"
+                                ))
+                            })
+                            .map(|_| ())
                     }
-                    Ok(None) => {}
+                    _ => Ok(()),
+                });
+                match restored {
+                    Ok(()) => {}
                     Err(_e) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
@@ -438,10 +555,14 @@ where
             }
 
             if self.store.should_renew(&claim) {
-                match self
-                    .store
-                    .renew_claim(claim.claim_id, claim.instance_id)
-                    .await
+                match renew_leased(
+                    &self.store,
+                    claim.claim_id,
+                    claim.instance_id,
+                    &lease,
+                    &shutdown,
+                )
+                .await
                 {
                     Ok(_) => {}
                     Err(e) => {
@@ -461,6 +582,10 @@ where
             let claim_id = claim.claim_id;
             let claim_instance_id = claim.instance_id;
             let store_ref = &self.store;
+            let lease_ref = &lease;
+            // A started run is never cut short by shutdown, so neither is its
+            // renewal: only the lease bounds the leaderless retries.
+            let never = CancellationToken::new();
             // Borrowed as a local for the same reason as `store_ref`: the async
             // block must not capture `self`.
             #[cfg(feature = "tracing")]
@@ -468,7 +593,10 @@ where
             let renewal_branch = async {
                 loop {
                     tokio::time::sleep(renewal_interval).await;
-                    if let Err(e) = store_ref.renew_claim(claim_id, claim_instance_id).await {
+                    if let Err(e) =
+                        renew_leased(store_ref, claim_id, claim_instance_id, lease_ref, &never)
+                            .await
+                    {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
                             parent: &batch_span,
@@ -485,10 +613,10 @@ where
             };
 
             self.source_metrics.batch();
-            self.source_metrics.rows(partition_data.rows() as u64);
+            self.source_metrics.rows(admitted_rows);
 
             #[cfg(feature = "tracing")]
-            batch_span.record("rows", partition_data.rows() as u64);
+            batch_span.record("rows", admitted_rows);
 
             enum RunOutcome {
                 Ran(SaciResult<RuntimeOutput>),
@@ -505,7 +633,7 @@ where
                     workflow = %self.config.workflow_id,
                     processor = %self.config.processor_id,
                     runtime = runtime.name(),
-                    rows_in = partition_data.rows() as u64,
+                    rows_in = admitted_rows,
                     rows_out = tracing::field::Empty
                 )
             });
@@ -551,9 +679,10 @@ where
 
             if run_error.is_none()
                 && self.config.checkpoint_strategy.should_checkpoint(0)
-                && let Err(e) = self
-                    .write_checkpoint(&claim.claim_id, 0, &partition_data)
-                    .await
+                && let Err(e) = retry_leaderless(&lease, &shutdown, || {
+                    self.write_checkpoint(&claim.claim_id, 0, &partition_data)
+                })
+                .await
             {
                 #[cfg(feature = "tracing")]
                 tracing::error!(
@@ -574,13 +703,16 @@ where
                 use crate::windows::WindowAccumulator;
                 // One store write replaces the chain's previous checkpoint and
                 // the shard this claim loaded, so neither outlives the save.
-                match save_accumulator_state(
-                    &self.store,
-                    claim.claim_id,
-                    &partition_data,
-                    progress.accumulator.as_ref().map(|(id, _)| *id),
-                    consumed_shard,
-                )
+                let supersedes = progress.accumulator.as_ref().map(|(id, _)| *id);
+                match retry_leaderless(&lease, &shutdown, || {
+                    save_accumulator_state(
+                        &self.store,
+                        claim.claim_id,
+                        &partition_data,
+                        supersedes,
+                        consumed_shard,
+                    )
+                })
                 .await
                 {
                     // Advance the chain only once the save is durable, same
@@ -611,12 +743,15 @@ where
                 && !persist_failed
                 && let Some(blob) = next_state
             {
-                match crate::distributed::processor_state_store::save_processor_state(
-                    &self.store,
-                    claim.claim_id,
-                    &blob,
-                    partition_data.schemas().fingerprint(),
-                )
+                let fingerprint = partition_data.schemas().fingerprint();
+                match retry_leaderless(&lease, &shutdown, || {
+                    crate::distributed::processor_state_store::save_processor_state(
+                        &self.store,
+                        claim.claim_id,
+                        &blob,
+                        fingerprint,
+                    )
+                })
                 .await
                 {
                     // Advance the chain only once the blob is durable: a failed save
@@ -674,7 +809,13 @@ where
                         #[cfg(all(feature = "windows", feature = "distributed"))]
                         {
                             progress.accumulator = None;
+                            // The head may have come from a lagging replica.
+                            progress.chain_resumed = false;
                         }
+                        Self::release_with_log(&self.store, &claim).await;
+                    } else if matches!(e, SaciError::Distributed(_)) {
+                        // Still no leader when the lease ran out: the batch
+                        // did nothing wrong, so the release is not counted.
                         Self::release_with_log(&self.store, &claim).await;
                     } else {
                         self.release_and_count(&claim, progress).await;
@@ -690,9 +831,21 @@ where
                     return Err(e);
                 }
                 (None, _) => {
-                    self.store
-                        .ack_claim(claim.claim_id, claim.instance_id)
-                        .await?;
+                    // The state machine accepts an ack until the expired-lease
+                    // sweep reclaims the claim, and a late ack it refuses is
+                    // harmless, so an ack outlasts an election past the lease.
+                    lease.deadline.fetch_max(
+                        now_millis() + ACK_RETRY_WINDOW.as_millis() as u64,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    if let Err(e) = retry_leaderless(&lease, &shutdown, || {
+                        self.store.ack_claim(claim.claim_id, claim.instance_id)
+                    })
+                    .await
+                    {
+                        Self::release_with_log(&self.store, &claim).await;
+                        return Err(e);
+                    }
                     progress.releases.remove(&claim.batch_id);
                     progress.release_backoff = None;
                     processed += 1;
@@ -708,6 +861,16 @@ where
     /// batch once the count reaches `max_claim_releases`.
     async fn release_and_count(&self, claim: &BatchClaim, progress: &mut RunProgress) {
         Self::release_with_log(&self.store, claim).await;
+        if progress.releases.len() >= MAX_TRACKED_RELEASES
+            && !progress.releases.contains_key(&claim.batch_id)
+            && let Some(evict) = progress
+                .releases
+                .iter()
+                .min_by_key(|&(&batch_id, &count)| (count, batch_id))
+                .map(|(&batch_id, _)| batch_id)
+        {
+            progress.releases.remove(&evict);
+        }
         let count = progress.releases.entry(claim.batch_id).or_insert(0);
         *count += 1;
         let released = *count;
@@ -773,33 +936,58 @@ where
         }
     }
 
+    /// The accumulator chain head a previous runner with this instance id
+    /// saved, with its rows, or `Ok(None)` when there is none. A head without
+    /// rows still comes back, so the next save supersedes it.
+    #[cfg(all(feature = "windows", feature = "distributed"))]
+    async fn resume_chain(&self) -> SaciResult<Option<(Uuid, arrow_array::RecordBatch)>> {
+        let Some(head) = self
+            .store
+            .accumulator_chain_head(self.config.instance_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let batch =
+            crate::distributed::accumulator_store::load_accumulator_state(&self.store, head)
+                .await?
+                .unwrap_or_else(|| {
+                    arrow_array::RecordBatch::new_empty(std::sync::Arc::new(
+                        arrow_schema::Schema::empty(),
+                    ))
+                });
+        Ok(Some((head, batch)))
+    }
+
     /// Load `ordinal`'s rebalanced accumulator shard, naming it as the shard
-    /// the next save consumes.
+    /// the next save consumes. A consulted ordinal with no shard is named
+    /// with `created_at: None`, so a save that missed a rebalance the local
+    /// replica had not applied yet is refused.
     #[cfg(all(feature = "windows", feature = "distributed"))]
     async fn load_partition_shard(
         &self,
         ordinal: Option<u32>,
-    ) -> SaciResult<
-        Option<(
-            arrow_array::RecordBatch,
-            crate::distributed::checkpoint::ConsumedShard,
-        )>,
-    > {
+    ) -> SaciResult<(
+        Option<arrow_array::RecordBatch>,
+        Option<crate::distributed::checkpoint::ConsumedShard>,
+    )> {
         let Some(ordinal) = ordinal else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let shard =
             crate::distributed::accumulator_store::load_accumulator_shard(&self.store, ordinal)
                 .await?;
-        Ok(shard.map(|(batch, created_at)| {
-            (
-                batch,
-                crate::distributed::checkpoint::ConsumedShard {
-                    ordinal,
-                    created_at,
-                },
-            )
-        }))
+        let (batch, created_at) = match shard {
+            Some((batch, created_at)) => (batch, Some(created_at)),
+            None => (None, None),
+        };
+        Ok((
+            batch,
+            Some(crate::distributed::checkpoint::ConsumedShard {
+                ordinal,
+                created_at,
+            }),
+        ))
     }
 
     /// Serialize `data` as Arrow IPC and write a checkpoint.
@@ -1070,6 +1258,37 @@ mod tests {
         Dataset::new()
     }
 
+    /// Release counts for batches that never come back stay bounded: the
+    /// least-released batch makes room for a new one.
+    #[tokio::test]
+    async fn release_counts_are_bounded() {
+        let runner = DistributedRunner::new(
+            MemoryStore::new(),
+            Box::new(Pipeline::new("test")),
+            RunnerConfig::default(),
+        );
+        let mut progress = RunProgress::default();
+        for batch_id in 0..1100u64 {
+            let claim = BatchClaim {
+                batch_id,
+                component: "test".to_string(),
+                row_range: 0..1,
+                schema_id: 1,
+                claim_id: Uuid::now_v7(),
+                instance_id: Uuid::now_v7(),
+                lease_expires_at: 0,
+                lease_ttl_millis: TEST_LEASE_TTL_MILLIS,
+                claimed_at: Instant::now(),
+            };
+            runner.release_and_count(&claim, &mut progress).await;
+        }
+        assert!(progress.releases.len() <= MAX_TRACKED_RELEASES);
+        assert!(
+            progress.releases.contains_key(&1099),
+            "the newest batch is tracked"
+        );
+    }
+
     #[tokio::test]
     async fn test_runner_happy_path_no_batches() {
         let store = MemoryStore::new();
@@ -1082,6 +1301,77 @@ mod tests {
         let runner = DistributedRunner::new(store, Box::new(pipeline), config);
         let processed = runner.run(empty_data).await.unwrap();
         assert_eq!(processed, 0);
+    }
+
+    /// Forwards to a `MemoryStore` and counts `reclaim_expired` calls.
+    struct SweepCountingStore {
+        inner: MemoryStore,
+        sweeps: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PartitionSource for SweepCountingStore {
+        async fn claim_next_batch(&self, instance_id: Uuid) -> SaciResult<Option<BatchClaim>> {
+            self.inner.claim_next_batch(instance_id).await
+        }
+        async fn renew_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<u64> {
+            self.inner.renew_claim(claim_id, instance_id).await
+        }
+        async fn ack_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.inner.ack_claim(claim_id, instance_id).await
+        }
+        async fn release_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.inner.release_claim(claim_id, instance_id).await
+        }
+        async fn reclaim_expired(&self, now_millis: u64) -> SaciResult<u32> {
+            self.sweeps.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.reclaim_expired(now_millis).await
+        }
+    }
+
+    #[async_trait]
+    impl CheckpointStore for SweepCountingStore {
+        async fn save_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+            ipc_bytes: Vec<u8>,
+            schema_id: u32,
+        ) -> SaciResult<()> {
+            self.inner
+                .save_checkpoint(claim_id, stage_idx, ipc_bytes, schema_id)
+                .await
+        }
+        async fn load_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+        ) -> SaciResult<Option<Checkpoint>> {
+            self.inner.load_checkpoint(claim_id, stage_idx).await
+        }
+    }
+
+    /// A caller re-entering `run` on an idle store still reaches the sweep:
+    /// the deadline is kept across calls, not reset by each one.
+    #[tokio::test(start_paused = true)]
+    async fn sweep_fires_across_idle_reentries() {
+        let sweeps = Arc::new(AtomicUsize::new(0));
+        let store = SweepCountingStore {
+            inner: MemoryStore::new(),
+            sweeps: Arc::clone(&sweeps),
+        };
+        let config = RunnerConfig {
+            checkpoint_strategy: CheckpointStrategy::None,
+            ..Default::default()
+        };
+        let runner = DistributedRunner::new(store, Box::new(Pipeline::new("test")), config);
+        assert_eq!(runner.run(empty_data).await.unwrap(), 0);
+        assert_eq!(sweeps.load(AtomicOrdering::SeqCst), 0);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        runner.run(empty_data).await.unwrap();
+        assert_eq!(sweeps.load(AtomicOrdering::SeqCst), 1);
+        runner.run(empty_data).await.unwrap();
+        assert_eq!(sweeps.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[tokio::test]

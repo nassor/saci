@@ -623,9 +623,9 @@ pub(super) async fn write_staged(
     }
 }
 
-/// Finalise one sink. `stream` selects the stream runner's wording of the
-/// failure, `stream sink finish error`, over the batch runner's
-/// `sink finish error`.
+/// Finalise one sink and return whether it finished. `stream` selects the
+/// stream runner's wording of the failure, `stream sink finish error`, over
+/// the batch runner's `sink finish error`.
 pub(super) async fn finish_sink(
     sink: &mut dyn Sink,
     id: &str,
@@ -633,7 +633,7 @@ pub(super) async fn finish_sink(
     node_stat: &mut NodeStats,
     stats: &mut WorkflowStats,
     stream: bool,
-) {
+) -> bool {
     if let Err(_e) = sink.finish().await {
         #[cfg(feature = "tracing")]
         {
@@ -657,7 +657,9 @@ pub(super) async fn finish_sink(
         let _ = (id, workflow_id, stream);
         stats.iteration_errors += 1;
         node_stat.errors += 1;
+        return false;
     }
+    true
 }
 
 /// Finalise every sink, in node order. Writes nothing: the runner has already
@@ -685,7 +687,8 @@ pub(super) async fn finish_all_sinks(
     }
 }
 
-/// Write and finalise every sink's staged output. Used both for a normal
+/// Write and finalise every sink's staged output, and return whether every
+/// sink finished. Used both for a normal
 /// final iteration and for a cancellation that lands mid-pass, before the
 /// main loop reaches every sink node on its own. Batch runner only: the stream
 /// runner writes each item as it goes and drops what a mid-item cancellation
@@ -704,7 +707,8 @@ pub(super) async fn flush_and_finish_all(
     node_stats: &mut [NodeStats],
     stats: &mut WorkflowStats,
     mut dlq: Option<&mut DeadLetterQueue>,
-) {
+) -> bool {
+    let mut all_finished = true;
     for i in 0..sinks.len() {
         let (Some(sink), Some(metrics)) = (sinks[i].as_mut(), sink_metrics[i].as_ref()) else {
             continue;
@@ -722,7 +726,7 @@ pub(super) async fn flush_and_finish_all(
             None,
         )
         .await;
-        finish_sink(
+        all_finished &= finish_sink(
             sink.as_mut(),
             &ids[i],
             workflow_id,
@@ -732,6 +736,7 @@ pub(super) async fn flush_and_finish_all(
         )
         .await;
     }
+    all_finished
 }
 
 /// Publish each sink's own backlog under its own id, and return the largest.

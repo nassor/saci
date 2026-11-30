@@ -39,8 +39,7 @@ cluster {
     // 30000 >= 3 * 1500 = 4500, so this holds.
     lease_ttl_ms 30000          // 30 s
     election_timeout_ms 1500    // 1.5 s
-    // openraft refuses to start unless the heartbeat is below
-    // election_timeout_ms; `validate` does not check it, `serve` does.
+    // heartbeat_interval_ms must be below election_timeout_ms.
     heartbeat_interval_ms 300   // 300 ms
     snapshot_log_interval 10000 // snapshot every 10 000 committed log entries
 
@@ -74,7 +73,9 @@ workflow "events" {
 
 // A cluster DAG workflow: every voter reads its own share of the input, and
 // the partitioned link sends each row to the voter that owns its `status`, so
-// every row with one status is filtered and written on one node. Delivery is
+// every row with one status is filtered and written on one node. Each voter
+// aggregates only the rows it holds, so a keyed window, group_by, deduplicate
+// or join behind this link needs the link keyed on its keys. Delivery is
 // at-least-once, so the sink must tolerate a row written twice.
 workflow "orders" {
     codec "csv_fmt" format="csv" {

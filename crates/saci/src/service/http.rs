@@ -60,9 +60,7 @@
 //!         lifecycle: None,
 //!         dlq: None,
 //!         lineage: None,
-//!         #[cfg(feature = "service-cluster")]
-//!         cluster: std::sync::Arc::default(),
-//!         #[cfg(feature = "service-cluster")]
+//!         cluster: saci::service::ClusterSlot::default(),
 //!         cluster_control: false,
 //!     };
 //!
@@ -184,12 +182,37 @@ pub struct ServiceState {
     pub lineage: Option<Arc<crate::service::lineage::LineageDispatcher>>,
     /// Live cluster membership / rebalance controller populated when running
     /// in `mode "cluster"`.
-    #[cfg(feature = "service-cluster")]
-    pub cluster: Arc<std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>>,
+    /// Present in every build, so a `ServiceState` literal compiles whether
+    /// or not `service-cluster` is on; without it the slot stays empty.
+    pub cluster: ClusterSlot,
     /// Mount `POST /api/cluster/{join,leave,rebalance}`, from
     /// `http { control }`. Read only in `mode "cluster"`.
-    #[cfg(feature = "service-cluster")]
     pub cluster_control: bool,
+}
+
+/// The cluster controller a `mode "cluster"` node publishes once it has
+/// started; empty in standalone mode and in builds without `service-cluster`.
+///
+/// Clones share one slot.
+#[derive(Clone, Default)]
+pub struct ClusterSlot {
+    #[cfg(feature = "service-cluster")]
+    inner: Arc<std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>>,
+}
+
+impl ClusterSlot {
+    /// The published controller, or `None` before the node has started.
+    #[cfg(feature = "service-cluster")]
+    #[must_use]
+    pub fn get(&self) -> Option<&Arc<crate::service::cluster::ClusterController>> {
+        self.inner.get()
+    }
+
+    /// Publish `controller`; a second call keeps the first.
+    #[cfg(feature = "service-cluster")]
+    pub(crate) fn set(&self, controller: Arc<crate::service::cluster::ClusterController>) {
+        let _ = self.inner.set(controller);
+    }
 }
 
 /// Build the axum [`Router`] with the origin and the five control-plane
@@ -612,9 +635,7 @@ mod tests {
             lifecycle: None,
             dlq: None,
             lineage: None,
-            #[cfg(feature = "service-cluster")]
-            cluster: Arc::default(),
-            #[cfg(feature = "service-cluster")]
+            cluster: ClusterSlot::default(),
             cluster_control: true,
         }
     }
@@ -901,5 +922,34 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    /// A cluster node has no lifecycle plane, so with a declared queue it
+    /// mounts only the DLQ read routes.
+    #[tokio::test]
+    async fn cluster_router_mounts_no_dlq_posts() {
+        use crate::service::config::test_support::{minimal_standalone_kdl, parse};
+        let config = parse(&minimal_standalone_kdl()).expect("parse");
+        let mut state = make_state(ServiceModeLabel::Cluster);
+        state.dlq = Some(Arc::new(crate::service::dlq::DlqRegistry::from_config(
+            &config,
+        )));
+
+        let (addr, cancel, _handle) = bind_server(state).await;
+        let client = reqwest::Client::new();
+        let read = client
+            .get(format!("http://{addr}/api/dlq"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), 200);
+        let replay = client
+            .post(format!("http://{addr}/api/workflows/w/dlq/replay"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 404);
+
+        cancel.cancel();
     }
 }

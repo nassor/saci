@@ -832,7 +832,7 @@ mod tests {
             supersedes: Some(prev),
             consumed_shard: Some(ConsumedShard {
                 ordinal: 2,
-                created_at: 99,
+                created_at: Some(99),
             }),
             now_at_propose: 12_346,
         };
@@ -855,7 +855,7 @@ mod tests {
                     consumed_shard,
                     Some(ConsumedShard {
                         ordinal: 2,
-                        created_at: 99
+                        created_at: Some(99)
                     })
                 );
                 assert_eq!(now_at_propose, 12_346);

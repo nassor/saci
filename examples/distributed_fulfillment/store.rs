@@ -181,4 +181,8 @@ impl CheckpointStore for FulfillmentStore {
     ) -> SaciResult<Option<Checkpoint>> {
         self.inner.load_checkpoint(claim_id, stage_idx).await
     }
+
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        self.inner.accumulator_chain_head(instance_id).await
+    }
 }

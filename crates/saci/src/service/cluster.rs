@@ -36,7 +36,8 @@ mod membership;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -50,7 +51,9 @@ use crate::distributed::consensus::driver::{
     ArrowRaftDriver, ArrowRaftDriverConfig, ArrowRaftDriverHandle, MembershipError,
 };
 use crate::distributed::consensus::store::RedbSharedStore;
-use crate::distributed::consensus::transport::{ClusterMembershipWire, request_cluster_join};
+use crate::distributed::consensus::transport::{
+    ClusterMembershipWire, request_cluster_join, request_membership,
+};
 use crate::distributed::exchange::ExchangeRouter;
 use crate::distributed::runner::{DistributedRunner, KeyPartition, RunnerConfig};
 use crate::distributed::strategy::CheckpointStrategy;
@@ -67,6 +70,11 @@ const NODE_ID_FILE: &str = "node-id";
 /// Written when this node observes its own removal from membership; a start
 /// on the same directory is refused until the directory is deleted.
 const REMOVED_LOCK_FILE: &str = "removed.lock";
+/// High half of every node's registered-batch runner instance id; the low
+/// half is `node.id`, so the id is stable across restarts and never the
+/// all-zero id that marks a released claim. Node 1 is
+/// `53414349-4e4f-4445-0000-000000000001`.
+const NODE_INSTANCE_TAG: u64 = 0x5341_4349_4e4f_4445;
 
 // ── Timing constants ─────────────────────────────────────────────────────────
 
@@ -176,6 +184,27 @@ impl ClusterController {
         &self.store
     }
 
+    /// Whether the leader has told this node it was removed from the
+    /// cluster; an evicted node owns no partition.
+    #[must_use]
+    pub fn is_evicted(&self) -> bool {
+        self.handle
+            .evicted()
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The batch ids this node's replica lists as poisoned, read on a
+    /// blocking thread: the replica lock is held through snapshot builds and
+    /// installs. An unreadable replica lists nothing.
+    pub(crate) async fn poisoned_batches(&self) -> Vec<u64> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.poisoned_batches())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
     /// Add (or promote) a peer in the Raft cluster, forwarding to the leader if needed.
     ///
     /// # Errors
@@ -200,36 +229,97 @@ impl ClusterController {
     }
 
     /// Synchronize exchange peer tables and propose deterministic claim and
-    /// `WindowAccumulator` shard rebalancing across the current active voters.
+    /// `WindowAccumulator` shard rebalancing across the leader's active
+    /// voters.
+    ///
+    /// The width is the leader's voter count, read from the leader when this
+    /// node follows, so a follower that has not applied a recent `leave` yet
+    /// still rebalances to the committed width. Answers
+    /// `(released_claims, rebalanced_accumulators)`.
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError`] if proposing `RebalancePartitions` fails.
+    /// Returns [`SaciError::Distributed`] when no leader is known or the
+    /// leader's membership cannot be read, and the error proposing
+    /// `RebalancePartitions` returned otherwise.
     pub async fn rebalance(&self, removed_instance_ids: Vec<uuid::Uuid>) -> SaciResult<(u32, u32)> {
         self.handle.sync_exchange_members();
-        let width = self.handle.membership().voters.len().max(1) as u32;
+        let local = self.handle.membership();
+        let node_id = self.handle.node_id();
+        let leader_view = match local.leader_id {
+            Some(leader) if leader != node_id => {
+                let addr = self
+                    .handle
+                    .shared_peers()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&leader)
+                    .cloned()
+                    .or_else(|| {
+                        local
+                            .voters
+                            .iter()
+                            .find(|(id, _)| *id == leader)
+                            .map(|(_, a)| a.clone())
+                    });
+                match addr {
+                    Some(addr) => request_membership(&addr).await.ok(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let width = rebalance_width(node_id, &local, leader_view.as_ref())?;
         self.store
             .rebalance_partitions(width, removed_instance_ids)
             .await
     }
 }
 
-/// Run the cluster scheduler over a single workflow until `cancel` is signalled.
+/// The width a manual rebalance proposes: this node's voter count when it
+/// leads, the leader's count from `leader_view` when it follows.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Distributed`] when this node follows and the
+/// leader's membership was not read.
+fn rebalance_width(
+    node_id: u64,
+    local: &ClusterMembershipWire,
+    leader_view: Option<&ClusterMembershipWire>,
+) -> SaciResult<u32> {
+    if local.leader_id == Some(node_id) {
+        return Ok(local.voters.len().max(1) as u32);
+    }
+    match leader_view {
+        Some(view) => Ok(view.voters.len().max(1) as u32),
+        None => Err(SaciError::distributed(
+            "rebalance: the leader's membership could not be read",
+        )),
+    }
+}
+
+/// Run one workflow on this cluster node until `cancel` is signalled, then
+/// shut the node down.
 ///
 /// The workflow runs the registered-batch path when it is exactly one
-/// processor node, and the cluster DAG path otherwise.
+/// processor node, and the cluster DAG path otherwise. The shorthand for
+/// [`run_cluster_workflows`] without a controller slot.
 ///
 /// # Errors
 ///
 /// Returns [`SaciError::Configuration`] if:
 /// - `config.mode` is not `ServiceMode::Cluster`.
+/// - `node.data_dir` holds `removed.lock`: this node was removed and its id
+///   is never reused.
 /// - The data directory contains `raft-log.redb` without `bootstrap.lock`
-///   (indicates an unclean shutdown before bootstrap completed).
+///   (an unclean shutdown before bootstrap completed).
 /// - The stored `node-id` file disagrees with `config.node.id`.
-/// - The Raft driver cannot be started.
+/// - The Raft driver cannot be started (`ArrowRaftDriver::start failed`).
 ///
-/// Returns [`SaciError::Generic`] if the Raft cluster does not settle within
-/// the configured settle timeout.
+/// Returns [`SaciError::Store`] when the `node-id` file cannot be read or the
+/// peer port cannot be bound, and [`SaciError::Generic`] when Raft does not
+/// settle within 30 s.
 pub async fn run_cluster(
     built: BuiltWorkflow,
     config: &ServiceConfig,
@@ -247,12 +337,14 @@ pub async fn run_cluster(
 /// - [`SaciError::Configuration`] when more than one workflow is a
 ///   registered-batch workflow.
 /// - [`SaciError::Generic`] when this node is a dynamic joiner and no seed
-///   admitted it within 30 s; the raft files it created are removed.
+///   admitted it within 30 s, or a seed refused it outright; the raft files
+///   it created are removed unless its own view lists it; then they are kept
+///   and the next start promotes it.
 pub async fn run_cluster_workflows(
     workflows: Vec<BuiltWorkflow>,
     config: &ServiceConfig,
     cancel: CancellationToken,
-    controller_slot: Option<Arc<OnceLock<Arc<ClusterController>>>>,
+    controller_slot: Option<crate::service::ClusterSlot>,
 ) -> SaciResult<ClusterStats> {
     let start = std::time::Instant::now();
     let mut stats = ClusterStats::default();
@@ -308,6 +400,7 @@ pub async fn run_cluster_workflows(
             ))
         })?;
     let is_dynamic_joiner = !cluster.peers.iter().any(|p| p.id == config.node.id);
+    let promote_addr = this_peer_addr.clone();
 
     let listen_addr: SocketAddr = this_peer_addr.parse().map_err(|e| {
         SaciError::configuration(format!("invalid peer addr '{}': {e}", this_peer_addr))
@@ -346,6 +439,9 @@ pub async fn run_cluster_workflows(
         tokio_util::task::AbortOnDropHandle::new(handle.spawn_tcp_server(listen_addr).await?);
 
     let bootstrap_lock = data_dir.join(BOOTSTRAP_LOCK_FILE);
+    // Sampled before the join and bootstrap branches write it: a marker at
+    // start means this node was a member once, so a pending role probes.
+    let had_marker = bootstrap_lock.exists();
     if is_dynamic_joiner && !bootstrap_lock.exists() {
         let seeds: Vec<String> = cluster.peers.iter().map(|p| p.addr.clone()).collect();
         let deadline = tokio::time::Instant::now() + RAFT_SETTLE_TIMEOUT;
@@ -381,9 +477,8 @@ pub async fn run_cluster_workflows(
                     .collect::<Vec<_>>()
                     .join("; ");
                 return Err(SaciError::generic(format!(
-                    "dynamic node {} failed to join through any seed within {}s: {detail}",
+                    "dynamic node {} could not join through any seed: {detail}",
                     config.node.id,
-                    RAFT_SETTLE_TIMEOUT.as_secs()
                 )));
             }
         };
@@ -444,6 +539,7 @@ pub async fn run_cluster_workflows(
         cluster.auto_rebalance,
         handle.evicted(),
         membership::EvictionProbe::default(),
+        had_marker,
         cancel.child_token(),
     );
     let membership_watcher = tokio_util::task::AbortOnDropHandle::new(membership_watcher);
@@ -452,10 +548,10 @@ pub async fn run_cluster_workflows(
         handle: Arc::new(handle.clone()),
         store: Arc::new(cluster_store(&handle, cluster)),
         listen_addr: this_peer_addr,
-        instance_id: uuid::Uuid::now_v7(),
+        instance_id: uuid::Uuid::from_u64_pair(NODE_INSTANCE_TAG, config.node.id),
     });
     if let Some(slot) = controller_slot {
-        let _ = slot.set(Arc::clone(&controller));
+        slot.set(Arc::clone(&controller));
     }
 
     let metrics = handle.metrics();
@@ -485,6 +581,16 @@ pub async fn run_cluster_workflows(
             &handle,
             data_dir,
             config.node.id,
+            role_rx.clone(),
+            runner_cancel.clone(),
+        )));
+    }
+    if is_dynamic_joiner {
+        runs.push(Box::pin(promote_joined_learner(
+            &handle,
+            config.node.id,
+            promote_addr,
+            role_rx.clone(),
             runner_cancel.clone(),
         )));
     }
@@ -492,6 +598,7 @@ pub async fn run_cluster_workflows(
         role_rx.clone(),
         data_dir,
         config.node.id,
+        handle.evicted(),
         runner_cancel.clone(),
     )));
     if let Some(batch) = registered_batch {
@@ -691,14 +798,19 @@ async fn run_registered_batch(
 }
 
 /// Write `bootstrap.lock` and `node-id` once this node reports a leader, for a
-/// node that had not seen one when the runners started.
+/// node that had not seen one when the runners started. Returns without
+/// writing once `role` reports [`NodeRole::Removed`].
 async fn mark_joined_when_led(
     handle: &ArrowRaftDriverHandle,
     data_dir: &Path,
     node_id: u64,
+    mut role: watch::Receiver<NodeRole>,
     cancel: CancellationToken,
 ) -> ClusterStats {
     loop {
+        if *role.borrow_and_update() == NodeRole::Removed {
+            break;
+        }
         match mark_joined_if_in_cluster(handle, data_dir, node_id) {
             Ok(true) => break,
             Ok(false) => {}
@@ -709,36 +821,102 @@ async fn mark_joined_when_led(
         }
         tokio::select! {
             () = cancel.cancelled() => break,
+            Ok(()) = role.changed() => {}
             () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
     ClusterStats::default()
 }
 
+/// Ask the leader to promote this dynamic joiner while it is a learner, for
+/// a joiner whose earlier start stopped after the leader committed it as a
+/// learner. Returns once it is a voter or removed, on a
+/// [`MembershipError::Conflict`], or on cancel.
+async fn promote_joined_learner(
+    handle: &ArrowRaftDriverHandle,
+    node_id: u64,
+    addr: String,
+    mut role: watch::Receiver<NodeRole>,
+    cancel: CancellationToken,
+) -> ClusterStats {
+    loop {
+        let current = *role.borrow_and_update();
+        match current {
+            NodeRole::Voter | NodeRole::Removed => break,
+            NodeRole::Learner => {
+                let joined = tokio::select! {
+                    r = handle.join_member(node_id, addr.clone(), true) => r,
+                    () = cancel.cancelled() => break,
+                };
+                if let Err(MembershipError::Conflict(e)) = joined {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        target: crate::distributed::CLUSTER_LOG_TARGET,
+                        node = node_id,
+                        "dynamic node {node_id} is a learner and cannot be promoted: {e}"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    eprintln!(
+                        "[saci cluster] dynamic node {node_id} is a learner and cannot be promoted: {e}"
+                    );
+                    break;
+                }
+            }
+            NodeRole::Pending => {}
+        }
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            Ok(()) = role.changed() => {}
+            () = tokio::time::sleep(ADMITTED_RETRY_INTERVAL) => {}
+        }
+    }
+    ClusterStats::default()
+}
+
 /// Wait for this node's removal from the membership and record it in
-/// `removed.lock`, which refuses the next start on the same directory.
+/// `removed.lock`, which refuses the next start on the same directory. A
+/// cancel that arrives once the role is [`NodeRole::Removed`] or `evicted` is
+/// set still writes the lock.
 async fn record_removal(
     mut role: watch::Receiver<NodeRole>,
     data_dir: &Path,
     node_id: u64,
+    evicted: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> ClusterStats {
+    let removed_at_cancel = |role: &watch::Receiver<NodeRole>| {
+        *role.borrow() == NodeRole::Removed || evicted.load(Ordering::SeqCst)
+    };
     loop {
         if *role.borrow_and_update() == NodeRole::Removed {
             break;
         }
         tokio::select! {
-            () = cancel.cancelled() => return ClusterStats::default(),
+            () = cancel.cancelled() => {
+                if removed_at_cancel(&role) {
+                    mark_removed(data_dir, node_id);
+                }
+                return ClusterStats::default();
+            }
             changed = role.changed() => {
                 if changed.is_err() {
                     // The watcher stopped without reporting a removal; only
                     // cancellation is left to end this run.
                     cancel.cancelled().await;
+                    if removed_at_cancel(&role) {
+                        mark_removed(data_dir, node_id);
+                    }
                     return ClusterStats::default();
                 }
             }
         }
     }
+    mark_removed(data_dir, node_id);
+    ClusterStats::default()
+}
+
+/// Log this node's removal and write `removed.lock` in `data_dir`.
+fn mark_removed(data_dir: &Path, node_id: u64) {
     #[cfg(feature = "tracing")]
     tracing::warn!(
         target: crate::distributed::CLUSTER_LOG_TARGET,
@@ -752,7 +930,6 @@ async fn record_removal(
     if let Err(e) = std::fs::write(data_dir.join(REMOVED_LOCK_FILE), node_id.to_string()) {
         eprintln!("[saci cluster] could not write {REMOVED_LOCK_FILE} in {data_dir:?}: {e}");
     }
-    ClusterStats::default()
 }
 
 /// How a dynamic joiner's attempt to be admitted through its seeds ended.
@@ -809,6 +986,9 @@ where
                 Ok(Ok(wire)) => return SeedJoin::Joined(wire),
                 Ok(Err(MembershipError::Timeout(_))) => {
                     return keep_asking(seeds, index, cancel, &join, admitted).await;
+                }
+                Ok(Err(e @ MembershipError::Conflict(_))) => {
+                    return SeedJoin::Failed(vec![(seed.clone(), e.to_string())]);
                 }
                 Ok(Err(e)) => record(seed, e.to_string()),
                 Err(_) => record(seed, "no answer before the join deadline".to_string()),
@@ -889,12 +1069,6 @@ async fn abort_unjoined_start(
     data_dir: &Path,
     node_id: u64,
 ) {
-    let view = handle.membership();
-    let admitted = view
-        .voters
-        .iter()
-        .chain(view.learners.iter())
-        .any(|(id, _)| *id == node_id);
     stop_task(raft_server).await;
     handle.shutdown().await;
     if tokio::time::timeout(DRIVER_DRAIN_TIMEOUT, driver_task)
@@ -906,6 +1080,14 @@ async fn abort_unjoined_start(
             DRIVER_DRAIN_TIMEOUT.as_secs()
         );
     }
+    // Read after the driver drained, so a membership applied while it was
+    // stopping counts.
+    let view = handle.membership();
+    let admitted = view
+        .voters
+        .iter()
+        .chain(view.learners.iter())
+        .any(|(id, _)| *id == node_id);
     if admitted {
         let marked = std::fs::write(data_dir.join(BOOTSTRAP_LOCK_FILE), "joined")
             .map_err(|e| SaciError::store(format!("write bootstrap.lock: {e}")))
@@ -1048,7 +1230,7 @@ fn driver_config(
         peers,
         heartbeat_interval_ms: cluster.heartbeat_interval_ms,
         election_timeout_min_ms: cluster.election_timeout_ms,
-        election_timeout_max_ms: cluster.election_timeout_ms * 2,
+        election_timeout_max_ms: cluster.election_timeout_ms.saturating_mul(2),
         snapshot_log_interval: cluster.snapshot_log_interval,
         ..ArrowRaftDriverConfig::default()
     }
@@ -1934,6 +2116,68 @@ mod tests {
         let _ = result2;
     }
 
+    /// A `Conflict` before admission ends the join at once instead of
+    /// retrying until the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_through_seeds_stops_on_conflict() {
+        let started = tokio::time::Instant::now();
+        let outcome = join_through_seeds(
+            &["seed-a:1".to_string()],
+            started + Duration::from_secs(30),
+            &CancellationToken::new(),
+            |_seed| async { Err(MembershipError::Conflict("node 4 was removed".into())) },
+            &|| None,
+        )
+        .await;
+        match outcome {
+            SeedJoin::Failed(errors) => {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].1.contains("node 4 was removed"), "{errors:?}");
+            }
+            SeedJoin::Joined(_) => panic!("joined despite the conflict"),
+            SeedJoin::Cancelled => panic!("nothing cancelled the join"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The leader uses its own voter count, a follower the leader's, and a
+    /// follower that could not read the leader refuses.
+    #[test]
+    fn rebalance_width_table() {
+        let wire = |leader: Option<u64>, voters: &[u64]| ClusterMembershipWire {
+            voters: voters.iter().map(|id| (*id, format!("n{id}:1"))).collect(),
+            learners: Vec::new(),
+            leader_id: leader,
+            term: 2,
+        };
+        let leader_local = wire(Some(1), &[1, 2, 3]);
+        assert_eq!(rebalance_width(1, &leader_local, None).unwrap(), 3);
+        let stale = wire(Some(1), &[1, 2, 3]);
+        let leader_view = wire(Some(1), &[1, 3]);
+        assert_eq!(rebalance_width(2, &stale, Some(&leader_view)).unwrap(), 2);
+        let err = rebalance_width(2, &stale, None).unwrap_err();
+        assert!(matches!(err, SaciError::Distributed(_)), "{err}");
+        assert!(err.to_string().contains("could not be read"), "{err}");
+    }
+
+    /// A removed node stops waiting for a leader and writes no marker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_joined_when_led_returns_once_removed() {
+        let dir = TempDir::new().unwrap();
+        let (listener, _) = bind_local().await;
+        let peers = HashMap::from([(1, "127.0.0.1:1".to_string())]);
+        let node = serve_node(2, dir.path(), listener, peers, Duration::from_secs(1)).await;
+        let (_tx, rx) = watch::channel(NodeRole::Removed);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            mark_joined_when_led(&node.0, dir.path(), 2, rx, CancellationToken::new()),
+        )
+        .await
+        .expect("returns once removed");
+        assert!(!dir.path().join(BOOTSTRAP_LOCK_FILE).exists());
+        stop_node(node).await;
+    }
+
     /// A seed that never answers holds the joiner no longer than its
     /// deadline, and no attempt starts after it.
     #[tokio::test(start_paused = true)]
@@ -2018,6 +2262,34 @@ mod tests {
             "the re-sends start at the admitting seed and go round"
         );
         assert!(tokio::time::Instant::now() > deadline);
+    }
+
+    /// An `InProgress` answer is no admission: the joiner stops at its
+    /// deadline and reports the message.
+    #[tokio::test(start_paused = true)]
+    async fn join_through_seeds_does_not_wait_out_a_busy_cluster() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let outcome = join_through_seeds(
+            &["seed-a:1".to_string()],
+            deadline,
+            &CancellationToken::new(),
+            |_seed| async {
+                Err(MembershipError::InProgress(
+                    "join: another membership change is still committing".to_string(),
+                ))
+            },
+            &|| None,
+        )
+        .await;
+        match outcome {
+            SeedJoin::Failed(errors) => assert!(
+                errors.iter().any(|(_, m)| m.contains("still committing")),
+                "{errors:?}"
+            ),
+            SeedJoin::Joined(wire) => panic!("a busy cluster admitted the node: {wire:?}"),
+            SeedJoin::Cancelled => panic!("nothing cancelled the join"),
+        }
+        assert!(tokio::time::Instant::now() <= deadline + Duration::from_secs(1));
     }
 
     fn admitted_wire() -> ClusterMembershipWire {
@@ -2313,6 +2585,7 @@ mod tests {
                 after: Duration::from_millis(300),
                 interval: Duration::from_millis(200),
             },
+            true,
             cancel.clone(),
         );
         wait_for(
@@ -2334,5 +2607,134 @@ mod tests {
         stop_node(n3).await;
         stop_node(n2).await;
         stop_node(n1).await;
+    }
+
+    /// A leader that removes itself and stops before it writes
+    /// `removed.lock` restarts as `Pending` from its own log; with its
+    /// `bootstrap.lock` marker it probes and learns of its removal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn self_removed_leader_restart_is_evicted_by_probe() {
+        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let (l1, a1) = bind_local().await;
+        let (l2, a2) = bind_local().await;
+        let (l3, a3) = bind_local().await;
+        let window = Duration::ZERO;
+        let n1 = serve_node(1, dirs[0].path(), l1, HashMap::new(), window).await;
+        wait_for("node 1 never led", Duration::from_secs(10), || {
+            n1.0.metrics().current_leader == Some(1)
+        })
+        .await;
+        let seed = HashMap::from([(1, a1.clone())]);
+        let n2 = serve_node(2, dirs[1].path(), l2, seed.clone(), window).await;
+        let n3 = serve_node(3, dirs[2].path(), l3, seed, window).await;
+        n1.0.join_member(2, a2.clone(), true).await.unwrap();
+        n1.0.join_member(3, a3.clone(), true).await.unwrap();
+
+        n1.0.remove_member(1).await.unwrap();
+        stop_node(n1).await;
+
+        let l1 = tokio::net::TcpListener::bind(&a1).await.unwrap();
+        let peers = HashMap::from([(2, a2), (3, a3)]);
+        let n1 = serve_node(1, dirs[0].path(), l1, peers, window).await;
+        let cancel = CancellationToken::new();
+        let store = RedbSharedStore::multi_node(Arc::clone(n1.0.app_db()), n1.0.clone());
+        let (watcher, role) = membership::spawn_membership_watcher(
+            n1.0.clone(),
+            store,
+            1,
+            false,
+            n1.0.evicted(),
+            membership::EvictionProbe {
+                after: Duration::from_millis(300),
+                interval: Duration::from_millis(200),
+            },
+            true,
+            cancel.clone(),
+        );
+        wait_for(
+            "node 1 never learned of its removal",
+            Duration::from_secs(5),
+            || *role.borrow() == membership::NodeRole::Removed,
+        )
+        .await;
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), watcher).await;
+        stop_node(n1).await;
+        stop_node(n3).await;
+        stop_node(n2).await;
+    }
+
+    /// An eviction set when the run is cancelled still leaves `removed.lock`,
+    /// though the watcher never published `Removed`.
+    #[tokio::test]
+    async fn record_removal_writes_lock_when_evicted_at_cancel() {
+        let dir = TempDir::new().unwrap();
+        let (_tx, role) = watch::channel(NodeRole::Voter);
+        let evicted = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        record_removal(role, dir.path(), 4, evicted, cancel).await;
+        assert!(dir.path().join(REMOVED_LOCK_FILE).exists());
+
+        let dir = TempDir::new().unwrap();
+        let (_tx, role) = watch::channel(NodeRole::Voter);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        record_removal(
+            role,
+            dir.path(),
+            4,
+            Arc::new(AtomicBool::new(false)),
+            cancel,
+        )
+        .await;
+        assert!(
+            !dir.path().join(REMOVED_LOCK_FILE).exists(),
+            "a member cancelled is not removed"
+        );
+    }
+
+    /// The members answer reads the poisoned list on a blocking thread, so a
+    /// held replica lock does not stall the runtime worker serving it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn poisoned_batches_read_does_not_block_the_runtime() {
+        let dir = TempDir::new().unwrap();
+        let (listener, addr) = bind_local().await;
+        let node = serve_node(
+            1,
+            dir.path(),
+            listener,
+            HashMap::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let ctrl = ClusterController {
+            handle: Arc::new(node.0.clone()),
+            store: Arc::new(RedbSharedStore::multi_node(
+                Arc::clone(node.0.app_db()),
+                node.0.clone(),
+            )),
+            listen_addr: addr,
+            instance_id: uuid::Uuid::nil(),
+        };
+        let db = Arc::clone(node.0.app_db());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = db.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        held_rx.recv().unwrap();
+        let timed_sleep = async {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            started.elapsed()
+        };
+        let (poisoned, slept) = tokio::join!(ctrl.poisoned_batches(), timed_sleep);
+        holder.join().unwrap();
+        assert!(poisoned.is_empty(), "{poisoned:?}");
+        assert!(slept < Duration::from_millis(150), "slept {slept:?}");
+        stop_node(node).await;
     }
 }

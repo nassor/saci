@@ -220,3 +220,149 @@ async fn concurrent_runners_exactly_one_acks() {
         "exactly one runner should process the batch; got a={res_a} b={res_b}"
     );
 }
+
+/// Store whose first `failing_renewals` renewals fail as if the cluster had no
+/// leader, whose next `failing_acks` acks fail outright, and whose leases last
+/// `lease_ttl_millis`.
+struct ElectionStore {
+    inner: MemoryStore,
+    lease_ttl_millis: u64,
+    failing_renewals: AtomicUsize,
+    failing_acks: AtomicUsize,
+    ack_count: Arc<AtomicUsize>,
+    release_count: Arc<AtomicUsize>,
+}
+
+impl ElectionStore {
+    fn new(
+        inner: MemoryStore,
+        lease_ttl_millis: u64,
+        failing_renewals: usize,
+        failing_acks: usize,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let ack = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                inner,
+                lease_ttl_millis,
+                failing_renewals: AtomicUsize::new(failing_renewals),
+                failing_acks: AtomicUsize::new(failing_acks),
+                ack_count: Arc::clone(&ack),
+                release_count: Arc::clone(&release),
+            },
+            ack,
+            release,
+        )
+    }
+}
+
+fn wall_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn take_one(counter: &AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+#[async_trait]
+impl PartitionSource for ElectionStore {
+    async fn claim_next_batch(&self, id: Uuid) -> SaciResult<Option<BatchClaim>> {
+        Ok(self.inner.claim_next_batch(id).await?.map(|mut c| {
+            c.lease_ttl_millis = self.lease_ttl_millis;
+            c.lease_expires_at = wall_millis() + self.lease_ttl_millis;
+            c
+        }))
+    }
+    async fn renew_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<u64> {
+        if take_one(&self.failing_renewals) {
+            return Err(SaciError::distributed(
+                "renew_claim: the cluster has no leader",
+            ));
+        }
+        self.inner.renew_claim(claim_id, instance_id).await?;
+        Ok(wall_millis() + self.lease_ttl_millis)
+    }
+    async fn ack_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+        self.ack_count.fetch_add(1, Ordering::SeqCst);
+        if take_one(&self.failing_acks) {
+            return Err(SaciError::generic("ack_claim failed: simulated"));
+        }
+        self.inner.ack_claim(claim_id, instance_id).await
+    }
+    async fn release_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+        self.release_count.fetch_add(1, Ordering::SeqCst);
+        self.inner.release_claim(claim_id, instance_id).await
+    }
+    fn should_renew(&self, _claim: &BatchClaim) -> bool {
+        false
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for ElectionStore {
+    async fn save_checkpoint(
+        &self,
+        claim_id: Uuid,
+        stage_idx: u32,
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+    ) -> SaciResult<()> {
+        self.inner
+            .save_checkpoint(claim_id, stage_idx, ipc_bytes, schema_id)
+            .await
+    }
+    async fn load_checkpoint(
+        &self,
+        claim_id: Uuid,
+        stage_idx: u32,
+    ) -> SaciResult<Option<Checkpoint>> {
+        self.inner.load_checkpoint(claim_id, stage_idx).await
+    }
+}
+
+/// Renewals that fail for want of a leader are retried while the lease
+/// lasts, so an election does not cost the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_without_a_leader_is_retried_until_the_lease_expires() {
+    let inner = MemoryStore::new();
+    seed_batch(&inner, 0).await;
+    let (store, ack_count, release_count) = ElectionStore::new(inner, 300, 2, 0);
+
+    let pipeline = Pipeline::new("slow").system(system_fn(SystemMeta::new("sleep"), |_| {
+        std::thread::sleep(Duration::from_millis(450));
+        Ok(())
+    }));
+    let config = RunnerConfig {
+        max_batches: Some(1),
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(store, Box::new(pipeline), config);
+    let processed = runner.run(empty_dataset).await.unwrap();
+    assert_eq!(processed, 1);
+    assert_eq!(ack_count.load(Ordering::SeqCst), 1);
+    assert_eq!(release_count.load(Ordering::SeqCst), 0);
+}
+
+/// An ack that fails releases the claim instead of leaving it held.
+#[tokio::test]
+async fn runner_releases_the_claim_when_ack_fails() {
+    let inner = MemoryStore::new();
+    seed_batch(&inner, 0).await;
+    let (store, _ack_count, release_count) = ElectionStore::new(inner, 30_000, 0, 1);
+
+    let config = RunnerConfig {
+        max_batches: Some(1),
+        checkpoint_strategy: CheckpointStrategy::None,
+        ..Default::default()
+    };
+    let runner = DistributedRunner::new(store, Box::new(Pipeline::new("test")), config);
+    assert!(runner.run(empty_dataset).await.is_err());
+    assert_eq!(release_count.load(Ordering::SeqCst), 1);
+}
