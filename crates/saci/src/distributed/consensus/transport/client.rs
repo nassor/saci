@@ -892,7 +892,7 @@ pub(crate) async fn send_membership_notice(
 ///
 /// Returns [`MembershipError::Transport`] when `addr` cannot be reached or
 /// answers with anything but a membership.
-#[cfg(feature = "distributed-raft")]
+#[cfg(all(feature = "distributed-raft", feature = "service"))]
 pub(crate) async fn request_membership(
     addr: &str,
 ) -> Result<ClusterMembershipWire, MembershipError> {

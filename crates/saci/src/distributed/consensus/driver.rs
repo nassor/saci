@@ -325,6 +325,7 @@ pub(crate) mod raft_impl {
         /// ring is pinned to its voters, so this node's own lagging Raft view
         /// can no longer change it. Called again with a newer survivors' view
         /// to replace the pinned ring.
+        #[cfg(feature = "service")]
         pub(crate) fn pin_exchange_members(&self, wire: &ClusterMembershipWire) {
             sync_membership_caches(
                 wire,
@@ -2568,7 +2569,7 @@ pub(crate) mod raft_impl {
     }
 }
 
-#[cfg(feature = "distributed-raft")]
+#[cfg(all(feature = "distributed-raft", feature = "service"))]
 pub(crate) use raft_impl::voter_partition;
 #[cfg(feature = "distributed-raft")]
 pub use raft_impl::{

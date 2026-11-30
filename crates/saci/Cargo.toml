@@ -165,7 +165,7 @@ distributed = [
     "engine", "dep:redb", "dep:uuid", "dep:serde_json", "dep:serde_bytes", "dep:base64",
     "dep:futures-util", "dep:hex", "tokio/net", "tokio/io-util", "dep:tokio-util",
 ]
-distributed-raft = ["distributed", "windows", "dep:openraft", "dep:futures-util", "dep:postcard"]
+distributed-raft = ["distributed", "windows", "dep:openraft", "dep:openraft-legacy", "dep:futures-util", "dep:postcard"]
 # Archival Parquet checkpoint store.
 parquet-checkpoint = ["distributed", "dep:parquet"]
 # The WebAssembly processor host.
@@ -277,7 +277,9 @@ uuid          = { workspace = true, optional = true }
 serde_bytes   = { workspace = true, optional = true }
 hex           = { version = "0.4.3", optional = true }
 tokio-util    = { workspace = true, optional = true }
-openraft      = { version = "0.10.1", features = ["serde"], optional = true }
+openraft      = { version = "0.10.2", features = ["serde"], optional = true }
+# The v1 network messages (`AppendEntriesResponse`) the peer wire format carries.
+openraft-legacy = { version = "0.10.2", features = ["serde"], optional = true }
 postcard      = { workspace = true, optional = true }
 wasmtime      = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
@@ -320,7 +322,7 @@ libc          = { workspace = true }
 mimalloc      = "0.1.52"
 mysql_async   = { workspace = true }
 num_cpus      = { workspace = true }
-openraft      = { version = "0.10.1", features = ["serde"] }
+openraft      = { version = "0.10.2", features = ["serde"] }
 opentelemetry = { version = "0.33" }
 opentelemetry-prometheus = { version = "0.33" }
 opentelemetry_sdk = { version = "0.33", features = ["metrics", "trace"] }

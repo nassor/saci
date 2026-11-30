@@ -108,6 +108,8 @@
 - `mode "cluster"` accepts DAG workflows, several workflows beside at most one registered-batch
   workflow, and `flow_control`, which paces cluster DAG sources.
 - `distributed-raft` implies `windows`.
+- `distributed-raft`: requires `openraft` 0.10.2 and adds `openraft-legacy` 0.10.2, which now
+  carries the `AppendEntriesResponse` the peer wire format uses.
 - In cluster mode every HTTP request has a 35-second timeout.
 - `service` cluster: the refusals of a `flow_control` or `heal` block, a processor `window`
   block and a live source name the registered-batch workflow they apply to.

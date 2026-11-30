@@ -55,10 +55,12 @@ use crate::distributed::consensus::types::SaciTypeConfig;
 #[cfg(feature = "distributed-raft")]
 pub use client::TcpNetwork;
 pub use client::TcpNetworkFactory;
+#[cfg(all(feature = "distributed-raft", feature = "service"))]
+pub(crate) use client::request_membership;
 #[cfg(feature = "distributed-raft")]
 pub(crate) use client::{
     forget_peer_pools, forward_proposal, request_cluster_join, request_cluster_leave,
-    request_membership, send_exchange_batch, send_membership_notice,
+    send_exchange_batch, send_membership_notice,
 };
 #[cfg(feature = "distributed-raft")]
 pub use server::RaftTcpServer;

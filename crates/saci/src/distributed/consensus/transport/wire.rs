@@ -11,11 +11,11 @@ use tokio::net::TcpStream;
 
 #[cfg(feature = "distributed-raft")]
 use openraft::{
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
-    },
+    raft::{AppendEntriesRequest, SnapshotResponse, VoteRequest, VoteResponse},
     type_config::alias::{SnapshotMetaOf, VoteOf},
 };
+#[cfg(feature = "distributed-raft")]
+use openraft_legacy::network_v1::AppendEntriesResponse;
 #[cfg(feature = "distributed-raft")]
 use serde::{Deserialize, Serialize};
 

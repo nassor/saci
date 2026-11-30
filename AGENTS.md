@@ -65,7 +65,7 @@ cargo run -p saci --example scheduler_etl                    # Run an example
 cargo run -p saci --example first_pipeline                   # The native tutorial's example
 cargo run -p saci --example distributed_scheduler --features distributed  # No external service
 cargo run -p saci --example scheduler_etl_parallel
-cargo audit                                                  # Security audit (needs cargo-audit)
+cargo audit                                                  # Security audit (needs cargo-audit); required before every push, see Conventions
 cargo xtask quickstart                                       # Build the two Quick Start processors
 cargo xtask ui                                               # Rebuild the /ui dashboard bundle
 cargo xtask validate                                         # Validate example configs: build+run the registry, parse-check the rest
@@ -567,6 +567,15 @@ the in-process inspector (`src/inspector/`) with the `/ui` dashboard (`crates/sa
   changed file (ownership/error-handling intent, no unproven `unwrap`/`expect`/`panic!`,
   Clippy-clean, public-item docs, and test coverage of the new behavior and its error paths), in
   addition to the `cargo fmt`/`cargo clippy`/`cargo test` gates already required above.
+- Security is a finishing check, not optional: run `cargo audit` (`cargo install cargo-audit
+  --locked`) at the end of every task and before every push, and keep it passing; CI's
+  `security_audit` job runs it on every PR. `Cargo.lock` is not committed, so CI resolves the
+  newest compatible versions and a fresh advisory can fail a branch nobody touched: run
+  `cargo update` first to audit what CI will build. Fix a vulnerability by upgrading the crate or
+  its parent. Only when no release fixes it, and the advisory's own conditions show this
+  workspace is unaffected, add its id to `.cargo/audit.toml` with a comment naming the crate, why
+  the workspace is unaffected, the dependency path, and what lets the entry be removed. An
+  `unmaintained` warning does not fail the audit; note it, don't silence it.
 - Performance is a finishing check, not optional: `cargo clippy --all-targets --all-features -- -D
   warnings` (already required above) covers Clippy's Perf lint group on every task. A change that
   touches a hot path (`Dataset`/`System`/`Pipeline` execution in the engine, Arrow IPC ser/de at
@@ -618,7 +627,7 @@ Cutting release `X.Y.Z`:
    the `version` of the `saci` and `saci-macros` entries in `[workspace.dependencies]`. Then
    `cargo update -p saci -p saci-macros --offline` refreshes `Cargo.lock`.
 4. Gate: `cargo fmt --all -- --check`, both `cargo clippy` lines from Commands, the fast nextest
-   suite, `cargo test --workspace --all-features --doc`, and
+   suite, `cargo test --workspace --all-features --doc`, `cargo audit`, and
    `cargo publish -p saci-macros -p saci --dry-run --allow-dirty`. The dry run must print no
    `unused dependency` warning; an `ignoring example` warning is expected for each example outside
    `crates/saci/`.
