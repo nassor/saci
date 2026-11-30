@@ -338,6 +338,7 @@ serde         = { workspace = true }
 serde_arrow   = { workspace = true }
 serde_json    = { workspace = true }
 sha3          = { workspace = true }
+socket2       = { workspace = true }
 tempfile      = { workspace = true }
 testcontainers = "0.28"
 tokio         = { workspace = true, features = ["fs"] }

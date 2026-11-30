@@ -1,6 +1,6 @@
 //! The `config` tables of the UDP source and sink.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Deserialize;
 
@@ -31,6 +31,11 @@ pub struct UdpSourceConfig {
     /// A multicast address to join, of the same IP family as `bind`.
     #[serde(default)]
     pub multicast_group: Option<IpAddr>,
+    /// The local IPv4 address of the interface to join `multicast_group` on,
+    /// e.g. `"127.0.0.1"` or `"10.0.0.5"`. Absent lets the OS pick the
+    /// interface of its multicast route. Needs an IPv4 `multicast_group`.
+    #[serde(default)]
+    pub multicast_interface: Option<Ipv4Addr>,
     /// Decoded batches that may queue before the receive loop stops reading
     /// the socket. At least 1; default `64`.
     #[serde(default = "default_buffer")]
@@ -44,11 +49,27 @@ impl UdpSourceConfig {
         Self {
             bind: bind.into(),
             multicast_group: None,
+            multicast_interface: None,
             buffer: DEFAULT_BUFFER,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), SaciError> {
+        if let Some(interface) = self.multicast_interface {
+            match self.multicast_group {
+                Some(IpAddr::V4(_)) => {}
+                Some(group) => {
+                    return Err(SaciError::configuration(format!(
+                        "UdpSource: 'multicast_interface' {interface} needs an IPv4 'multicast_group', not {group}"
+                    )));
+                }
+                None => {
+                    return Err(SaciError::configuration(format!(
+                        "UdpSource: 'multicast_interface' {interface} needs a 'multicast_group' to join"
+                    )));
+                }
+            }
+        }
         at_least_one("udp", "buffer", self.buffer as u64)
     }
 }
@@ -182,5 +203,41 @@ mod tests {
             err.to_string().contains("udp: 'buffer' must be at least 1"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn a_multicast_interface_needs_an_ipv4_group() {
+        let lone = UdpSourceConfig {
+            multicast_interface: Some(Ipv4Addr::LOCALHOST),
+            ..UdpSourceConfig::new("0.0.0.0:0")
+        };
+        let err = lone.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("needs a 'multicast_group'"),
+            "got: {err}"
+        );
+
+        let v6 = UdpSourceConfig {
+            multicast_group: Some("ff02::1".parse().unwrap()),
+            ..lone.clone()
+        };
+        let err = v6.validate().unwrap_err();
+        assert!(err.to_string().contains("needs an IPv4"), "got: {err}");
+
+        let ok = UdpSourceConfig {
+            multicast_group: Some("239.255.0.1".parse().unwrap()),
+            ..lone
+        };
+        ok.validate().unwrap();
+    }
+
+    #[test]
+    fn a_multicast_interface_parses_as_an_ipv4_address() {
+        let table = from_kdl_str(
+            "bind \"0.0.0.0:9700\"\nmulticast_group \"239.0.0.1\"\nmulticast_interface \"127.0.0.1\"\n",
+        )
+        .unwrap();
+        let cfg: UdpSourceConfig = deserialize_config(&table, "UdpSource").unwrap();
+        assert_eq!(cfg.multicast_interface, Some(Ipv4Addr::LOCALHOST));
     }
 }

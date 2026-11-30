@@ -344,6 +344,12 @@ reads without decoding it, so a stored row whose envelope columns this queue
 cannot read goes the same way; a row the store's own format refuses never
 reaches the purge, because the source half fails on it first.
 
+In cluster mode each node keeps its own queue. A `redb` store lives under that
+node's `data_dir`, and `GET /api/dlq` and `GET /api/workflows/{id}/dlq` read
+only the node they are sent to. A cluster node mounts no replay `POST`, and a
+node removed with `leave` never replays its `redb` letters, so check its queue
+is empty before the `leave`, or use a `kafka` or `nats` store.
+
 ## Which stores
 
 | Store | Sink half | Source half | Notes |

@@ -205,7 +205,13 @@
     and a processor error, counts against the batch; after
     <code>RunnerConfig::max_claim_releases</code> (8) in a row the runner poisons it, and a
     poisoned batch is never claimed again. State over the checkpoint cap is released without
-    counting: the batch is retried, not poisoned, and an <code>error</code> line says so.
+    counting: the batch is retried, not poisoned, and an <code>error</code> line says so. So
+    is an accumulator save the state machine refused because a rebalance re-sharded the state
+    it built on. A renewal, save or ack that failed only because the cluster had no leader is
+    retried every 250&nbsp;ms (or a sixth of the lease, if shorter) while the lease lasts, and
+    an ack for 30&nbsp;s after it is first sent; a save still failing that way at the lease
+    deadline releases the claim without counting, and a failed ack releases it without
+    counting.
 </p>
 
 <p>
@@ -280,8 +286,10 @@
 <p>
     A claim is a raft proposal, and the state machine rejects a range that overlaps a
     claimed or completed one, so the log order arbitrates. Every mutation commits on the
-    leader; reads go to the local replica. The three <code>saci_raft_*</code> gauges report
-    the commit index, the term and the leader id.
+    leader; reads go to the local replica. The four <code>saci_raft_*</code> gauges report
+    the commit index, the term, the leader id and the voter count.
+    <code>saci_exchange_outbox_entries</code> counts the chunks queued for a peer and not yet
+    acknowledged, and <code>saci_exchange_send_failures_total</code> counts failed sends.
 </p>
 
 <p>
@@ -431,7 +439,7 @@ cargo run -p saci --example distributed_windowed --features distributed,windows<
             Each node keeps its own raft log in raft-log.redb, holding its vote and its log
             entries, and its own copy of the application state in cluster-app.redb. Two more
             files sit beside them: bootstrap.lock, written when an operator bootstrapped the
-            cluster, and node-id, the identity this directory belongs to. What travels
+            cluster or when a dynamic node was admitted, and node-id, the identity this directory belongs to. What travels
             between nodes is raft traffic: votes, heartbeats and log entries, and every entry
             carries one application command, so the application data rides along with it.
             Applying those entries leaves every node with the same tables, and five of them
@@ -642,7 +650,9 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     <code>initialize</code> with the configured <code>peer</code> set and then writes
     <code>bootstrap.lock</code>. The file records that this cluster was deliberately
     created, and stops a later start from doing it twice. Every other node starts with
-    <code>cluster { bootstrap #false }</code> and is caught up by the leader.
+    <code>cluster { bootstrap #false }</code> and is caught up by the leader. A node that
+    joins a running cluster through a seed writes <code>bootstrap.lock</code> once the leader
+    admitted it, so its next start does not ask to join again.
 </p>
 
 <p>
@@ -691,6 +701,14 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     the sender re-partitions its queued entries under the new ring before it sends them; rows
     whose acknowledgement was lost across that change can arrive twice. Rows a receiver
     acknowledged live in its memory until processed, and are lost if it crashes.
+</p>
+
+<p>
+    A cluster DAG's sources pause while anything is queued for a peer, and above
+    <code>OUTBOX_HIGH_WATER</code> a pass also skips the processors that feed the exchange,
+    so a slow peer slows its senders instead of growing their memory. At shutdown a node
+    spends at most <code>DRAIN_BUDGET</code> delivering what is queued; whatever is left is
+    reported as undelivered and the sources stay unfinished.
 </p>
 
 <h2 id="caps">Payload caps</h2>
@@ -754,6 +772,36 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
             <td><code>MAX_INBOXES</code></td>
             <td>4096</td>
             <td>The inboxes one router creates for envelopes from peers. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>EXCHANGE_READ_TIMEOUT</code></td>
+            <td>10&nbsp;s</td>
+            <td>How long a sender waits for a peer to acknowledge one exchange envelope. In
+                <code>src/distributed/consensus/transport.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_MAX_CONCURRENT_TRANSFERS</code></td>
+            <td>4</td>
+            <td>Snapshot transfers a node receives at once. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_TRANSFER_IDLE_TIMEOUT</code></td>
+            <td>30&nbsp;s</td>
+            <td>How long a snapshot transfer may go without a chunk before the receiver
+                abandons it. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>OUTBOX_HIGH_WATER</code></td>
+            <td>64&nbsp;MiB</td>
+            <td>The bytes a cluster DAG node queues for peers before a pass stops running
+                the processors that feed the exchange. In
+                <code>src/service/cluster/dag.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>DRAIN_BUDGET</code></td>
+            <td>10&nbsp;s</td>
+            <td>How long a stopping cluster DAG node keeps delivering queued and received
+                rows. Same file.</td>
         </tr>
     </tbody>
 </table>

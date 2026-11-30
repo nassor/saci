@@ -114,6 +114,7 @@ impl Connector for UdpConnector {
             "bind",
             "connect",
             "multicast_group",
+            "multicast_interface",
             "broadcast",
             "probe.kind",
             "probe.interval_ms",

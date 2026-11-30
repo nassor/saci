@@ -116,7 +116,8 @@ its hand parser and refuses a key outside the role's list as `http: unknown key 
 sets: file source `path`, `glob`, `compression`, `hive_partitioning`, `partition_filter`, `watch`,
 and `table_format`, file sink `path`, `truncate`, `compression`, `partition_by`,
 `include_partition_columns`, `rotate`, and `table_format`; tcp source `bind`, `buffer` (64) and
-`max_frame_bytes` (8 MiB), tcp sink `connect`; udp source `bind`, `multicast_group` and `buffer`
+`max_frame_bytes` (8 MiB), tcp sink `connect`; udp source `bind`, `multicast_group`,
+`multicast_interface` (an IPv4 interface address, IPv4 group only) and `buffer`
 (64), udp sink `connect` (one or many), `broadcast`, `max_datagram_bytes` (65507, 1 to 65507) and
 `probe`; peer source `bind`, `buffer` (64) and `max_frame_bytes`, peer sink `connect` (one or many)
 and `handshake_timeout_ms` (5000); channel `name` and `buffer` (8). A `buffer` of 0 is

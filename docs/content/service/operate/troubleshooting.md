@@ -129,15 +129,19 @@ these except the last surface in CI without moving any data.
 | `parsing KDL: 109:18: Expected quoted string` followed by `note: ${OUT_DIR} holds a backslash` | Rewrite that variable's path with forward slashes; a backslash escapes inside the quoted string: [The config file](@/service/config/_index.md). |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block: [Running a cluster](@/service/operate/cluster.md). |
 | `lease_ttl_ms (1000) must be >= 3 × election_timeout_ms (1000) = 3000` | Raise the lease, or lower the election timeout. |
+| `cluster.heartbeat_interval_ms must be at least 1` | Set `heartbeat_interval_ms` to 1 or more. |
+| `cluster.election_timeout_ms (300) must be greater than heartbeat_interval_ms (300); openraft refuses an election timeout at or below the heartbeat` | Raise `election_timeout_ms` above `heartbeat_interval_ms`. |
+| `cluster.election_timeout_ms (N) is too large; the election ceiling is twice it` | Lower `election_timeout_ms`. |
 | `store redb: path must not be empty` | Give the `store "redb"` block a real `path`. |
 | `unknown store kind 'sqlite' (expected "redb")` | Change the store's leading argument to `"redb"`. |
 | `source connector 'tcp' never reaches EOF; it requires standalone mode with run "stream"` | Set `run "stream"`: [Run modes and persistence](@/service/config/run-modes.md). |
+| `source connector 'tcp' never reaches EOF; mode "cluster" does not host a live source` | Give that source a config that ends, or run the workflow on a standalone node: [Run modes and persistence](@/service/config/run-modes.md). |
 | `workflow 'orders': links contain a cycle` | Remove one edge; every graph rule is on [Workflows and links](@/service/config/workflows.md). |
 | `workflow 'orders': link 'enrich' -> 'orders_out': processor 'enrich' does not declare component 'Order', which sink 'orders_out' reads` | Correct the `component` name on the node, or declare that component in the processor. |
 | `workflow 'orders': link 'enrich' -> 'orders_out': component 'Order' schema differs between processor 'enrich' and sink 'orders_out'` | Make the two ends agree field by field, including nullability and order. |
 | `schema fingerprint mismatch: the pipeline declares 4f2a1c08 but this node's persisted checkpoints were written with 91bd3e77.` | Restore the previous processor, or start the node with an empty `data_dir`. |
 | A digest mismatch on `sha3_256` | Recompute the digest of the artifact you are actually shipping, or drop the key. |
-| `mode "cluster"` in a binary without cluster support | Rebuild with `--features service-cluster`: [Install saci-service](@/service/install.md). |
+| `mode "cluster"` in a binary without cluster support | Rebuild with `--features server,service-cluster`: [Install saci-service](@/service/install.md). |
 | A `wasm` or `plugin` node in a binary without that host | Rebuild with the `--features` flag the message names, `wasm-host` or `plugin-host`: [Install saci-service](@/service/install.md). |
 | A `window` block on either, in a binary built without `windows` | Rebuild with `--features windows`: [Install saci-service](@/service/install.md). |
 | `connector="nats"`, or any connector, in a binary built without it | Rebuild with the `--features` flag the message names: [Install saci-service](@/service/install.md). |
@@ -249,11 +253,14 @@ downstream of it is fed. Every one of them logs and increments
 Three places answer "what went wrong", in increasing detail:
 
 - `iteration_errors` on `/status`, per workflow, is the fastest yes or no. It
-  counts every failure below, source, processor and sink alike.
+  counts every failure below, source, processor and sink alike. A cluster node
+  has no workflow block on `/status` (`standalone` is `null`), so there the
+  `saci::cluster` log lines and `/metrics` take its place.
 - `saci_workflow_pass_errors_total` on `/metrics`, under `workflow="<id>"`, is the
   narrower signal for an alert: a processor call that failed, and in cluster
-  mode a claim the node could not renew. A source or sink failure never
-  reaches it, so pair it with `iteration_errors`:
+  mode a claim the node could not renew. A sink failure never
+  reaches it, and a source failure reaches it only in cluster mode, so pair it
+  with `iteration_errors`:
   [Logs, metrics and traces](@/service/operate/observability.md).
 - The Logs tab of the dashboard is where a failure is triaged, because every
   error record carries `workflow`, the `iteration` it happened on, and the

@@ -197,7 +197,8 @@ These connectors need this mode when they are live. `tcp`, `udp`, `peer` and
 config sets `stop_at_end #true`, and a `kafka` source is live unless it sets
 `stop_at_end #true` or `compacted #true`. A live source never reaches EOF, so
 any other run mode refuses the config rather than looping on a source that
-cannot finish.
+cannot finish. `mode "cluster"` hosts no live source at all, so a cluster DAG
+workflow reads only sources that end.
 
 The rule does not run the other way. Some sources report end of file at the end
 of every drain cycle rather than once: every `postgresql` source read mode, and
@@ -295,6 +296,7 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 | Message | What to change |
 |---|---|
 | `source connector 'tcp' never reaches EOF; it requires standalone mode with run "stream"` | Set `run "stream"` (at top level or on that `workflow`), or give that source a config that ends (`stop_at_end #true` on `nats`, `kafka`, and `otlp-*` pull sources). |
+| `source connector 'tcp' never reaches EOF; mode "cluster" does not host a live source` | Give that source a config that ends, or move the workflow to a standalone node. |
 | `stream run mode requires at least one 'source' node (0) declared` | Declare a `source` in the workflow, or pick another run kind. |
 | `run "interval" needs every_ms` | Add `every_ms=N` to the `run` node. |
 | `run "cron" needs expr="..."` | Add `expr="..."` (or `schedule="..."`) to `run "cron"`. |

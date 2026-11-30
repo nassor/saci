@@ -78,6 +78,9 @@ workflow "ticks" {
             // A multicast group to join, of the same IP family as `bind`, for
             // a fan-out feed several receivers read:
             //   multicast_group "239.255.0.1"
+            // and, for an IPv4 group, the local interface address to join it on
+            // (absent lets the OS pick the multicast route's interface):
+            //   multicast_interface "10.0.0.5"
 
             field "id" type="int64" nullable=#false
             field "price" type="float64" nullable=#true

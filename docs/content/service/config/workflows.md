@@ -352,6 +352,11 @@ a voter, with no input rows, and its output goes down its links. A processor
 that generates its own rows needs no source in front of it. A run that writes
 nothing leaves the node idle until the next pass.
 
+A cluster workflow of exactly one `wasm` or `plugin` node and nothing else is
+the registered-batch workflow instead, and a config holds at most one; every
+other cluster workflow needs a `source`:
+[Running a cluster](@/service/operate/cluster.md#1-what-a-cluster-runs).
+
 ### retry
 
 | Key | Type | Default | What it does |
@@ -385,6 +390,11 @@ is the workflow id in the message, and the quoted node ids are yours.
 | `workflow 'orders': source 'orders_in' has no outbound link` | Add a `link` out of that source, or delete it. |
 | `workflow 'orders': sink 'orders_out' has no inbound link` | Add a `link` into that sink, or delete it. |
 | `workflow 'orders': link 'enrich' -> 'score': partition_by carries 2 components (Order, Customer); a partitioned link between processors must carry exactly one component` | Declare one component shared by the two processors, or route each component through its own processors. |
+| `workflow 'orders': link 'enrich' -> 'score': partition_by column 'customer_id' not found in component 'Order' schema` | Name a column the component declares, or correct the component. |
+| `invalid link partition_by mode 'scatter' (expected hash, round_robin, broadcast, or gather)` | Use one of the four modes. |
+| `partition_by mode 'broadcast' does not use 'keys'; only mode 'hash' does` | Delete the `keys` child, or switch to `mode="hash"`. |
+| `partition_by mode 'hash' does not use 'target_ordinal'; only mode 'gather' does` | Delete `target_ordinal`, or switch to `mode="gather"`. |
+| `hash partition_by 'hash:' requires at least one key field` | Name at least one column after `hash:`. |
 | `workflow 'orders': link 'enrich' -> 'orders_out' branch 'bad/branch' is invalid; branches must match ^[A-Za-z0-9][A-Za-z0-9_-]*$ and be at most 64 bytes` | Rename the branch to the same charset as an id. |
 | `workflow 'orders' source 'orders_in': retry.max_attempts must be at least 1` | Set `max_attempts` to 1 or more; `1` is how you disable retrying. |
 | `workflow id 'orders' is declared twice` | Rename one of the two `workflow` blocks. |

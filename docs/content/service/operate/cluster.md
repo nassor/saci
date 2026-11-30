@@ -261,7 +261,9 @@ Peers must be at least one, with distinct ids and distinct addresses, and
 either include `node.id` or specify `listen_addr` alongside `bootstrap #false`.
 A node listed in `peers` that also sets `listen_addr` must give both the same
 address. A node whose own peer `addr` is a hostname needs `listen_addr` for the
-`ip:port` it binds.
+`ip:port` it binds. `heartbeat_interval_ms` must be at least 1 and below
+`election_timeout_ms`, and `http.bind` must not use this node's peer port;
+[Troubleshooting](#troubleshooting) lists the messages.
 
 `validate` confirms the header. The lines below are an excerpt of what it
 prints:
@@ -428,8 +430,10 @@ Membership changes live over Raft, without restarting the surviving nodes.
    `dynamic node {id} could not join through any seed`, followed by the last
    error from each seed, and deletes the half-written Raft files so the next
    start can retry. A refusal such as a removed id or an address another node
-   holds (`409`) ends the start at once, with the same message. A seed that answers that the change is still in
-   progress has admitted the node. The node then keeps going past the 30
+   holds (`409`) ends the start at once, with the same message. A seed that
+   answers `membership change still in progress after 25s` has admitted the
+   node; one that answers `another membership change is still committing` has
+   not, and the node keeps asking until the 30 seconds run out. The node then keeps going past the 30
    seconds, asking every seed in turn once a second and stopping once this
    node sees itself a voter. A seed that answers `409` ends the attempt, since
    the join can never succeed as sent. A node stopped after its admission keeps
@@ -541,7 +545,7 @@ were poisoned. A refusal carries one of these codes:
 
 | Code | When |
 |---|---|
-| `400` | the body is not valid JSON; `addr` is blank, has leading or trailing whitespace, has no port, is an unspecified IP such as `0.0.0.0`, or is an IPv6 host without brackets or with an unclosed one (also when the join reaches the leader through a forwarded peer request); `join` names a new node at an address where nothing answers the SACI peer protocol within 5 seconds, such as a closed port or the node's HTTP port (`nothing answers the SACI peer protocol`); an instance id is not a UUID; a `rebalance` body is not valid JSON or has a field not documented above; the change would remove the last voter |
+| `400` | the body is not valid JSON; `addr` is blank, has leading or trailing whitespace, has no port, is an unspecified IP such as `0.0.0.0`, or is an IPv6 host without brackets or with an unclosed one, has a port that is not 1 to 65535 written in plain digits (no sign, no leading zero), or has a host that is neither an IP address nor a DNS name of ASCII letters, digits, `.` and `-` (also when the join reaches the leader through a forwarded peer request); `join` names a new node at an address where nothing answers the SACI peer protocol within 5 seconds, such as a closed port or the node's HTTP port (`nothing answers the SACI peer protocol`); an instance id is not a UUID; a `rebalance` body is not valid JSON or has a field not documented above; the change would remove the last voter |
 | `404` | `leave` names a node that was never a member |
 | `408` | the node did not answer within 35 seconds; the change may have been applied |
 | `409` | `join` names a node id that is already a member at another address, an address another member holds, a node id that was removed from the cluster, or a voter with `"voter": false`; `leave` of a voter would leave half or fewer of the remaining voters reachable (`short of a majority`); a rebalance was refused because an accumulator shard would reach the 1 MiB checkpoint cap |
@@ -549,7 +553,7 @@ were poisoned. A refusal carries one of these codes:
 | `422` | a `join` or `leave` body is valid JSON without the fields documented above, or with a field not documented above |
 | `500` | the rebalance failed |
 | `502` | Raft or the peer transport failed, including a leader that could not be reached for 25 seconds |
-| `503` | no leader answered within 25 seconds, or the coordinator is not up yet; a rebalance found no leader, or leadership moved while a follower forwarded it |
+| `503` | no leader answered within 25 seconds, or the coordinator is not up yet; a rebalance found no leader, leadership moved while a follower forwarded it, or a follower could not read the leader's membership (`rebalance: the leader's membership could not be read`) |
 | `504` | the change did not commit within 25 seconds; it stays queued on the leader and completes in the background, or another membership change is still committing and this one was not applied; a `rebalance` did not answer within 25 seconds and may still apply (`cluster rebalance still in progress after 25s`) |
 
 A `join` or `leave` keeps trying for 25 seconds while the cluster elects a
@@ -789,6 +793,12 @@ is never sampled. Its lines, and what to do about each:
 :   the leader gave up notifying a removed node after two minutes. If the node
     still runs, stop it
 
+`dynamic node {id} is a learner and cannot be promoted: {error}` <small>error</small>
+:   a dynamic joiner that was admitted as a learner asked to be promoted at
+    restart and the leader refused with `409`; `node` names it. It keeps
+    running as a learner. Read the error, then `leave` it and join it again
+    with a new `node.id` if it should vote
+
 `source drain error (continuing)` <small>warn</small>
 :   a cluster DAG source failed a poll; `source` names it and `error` says
     why. The node keeps running and polls it again; the failure is counted in
@@ -899,7 +909,8 @@ per node and lives in memory, so a restart resets it, and an ack clears it.
 State over the 1 MiB checkpoint cap, and a save refused because a rebalance
 re-sharded the state it built on, are retried without counting. A renewal,
 save or ack the cluster could not commit because it had no leader is tried
-again every 250 ms while the claim's lease lasts; a save still failing that
+again every 250 ms (or a sixth of `lease_ttl_ms`, if shorter) while the claim's
+lease lasts, and an ack for 30 seconds after it is first sent; a save still failing that
 way when the lease runs out releases the batch without counting.
 
 A poisoned batch is never claimed again, and nothing un-poisons it. Its
@@ -976,6 +987,8 @@ action is required.
 | `Raft did not settle within 30s` at startup | the node reached no majority | Check the peer addresses and the peer port between the nodes, and start the nodes within 30 seconds of each other. |
 | `store consistency violation` at startup | `raft-log.redb` and `cluster-app.redb` come from different moments | Restore both from one [backup](#backing-up-a-node), or replace the node. |
 | `cluster.election_timeout_ms (…) must be greater than heartbeat_interval_ms (…)` at `validate` | openraft refuses an election timeout at or below the heartbeat | Lower `heartbeat_interval_ms` below `election_timeout_ms`. |
+| `cluster.heartbeat_interval_ms must be at least 1` at `validate` | the heartbeat is 0 | Set `heartbeat_interval_ms` to at least 1 and below `election_timeout_ms`. |
+| `cluster.election_timeout_ms (…) is too large; the election ceiling is twice it` at `validate` | twice the value overflows | Use an election timeout in the low seconds, such as the default 1500. |
 | `http.bind … and this node's cluster address … share port …` at `validate` | the HTTP control plane and the Raft peer port are one port | Give `http.bind` a port other than this node's peer port. |
 | rows arrive twice at a sink | at-least-once delivery | See [What a processor and sink can assume](#what-a-processor-and-sink-can-assume); make the sink idempotent or deduplicate on a key. |
 

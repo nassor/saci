@@ -128,6 +128,8 @@ source "ticks_in" connector="udp" component="Tick" codec="json" {
 decoded batches queue before the receive loop stops reading the socket. Add
 `multicast_group "239.255.0.1"` to join a group of the same IP family as `bind`, for a feed several
 receivers read; run one receiver per port per host, since the socket takes no address reuse option.
+The OS joins on the interface of its multicast route; on a host with several interfaces,
+`multicast_interface "10.0.0.5"` names the local IPv4 address of the one to join on.
 
 `field` lines are required, because the decoder is built from them while the node is built. That is
 also where a format with no message decoder is refused.
@@ -273,6 +275,7 @@ Source:
 | `bind` | string | required | the address the socket receives datagrams on |
 | `buffer` | integer | `64` | decoded batches queued before the receive loop stops reading; at least 1 |
 | `multicast_group` | string | none | a multicast address to join, of the same IP family as `bind` |
+| `multicast_interface` | string | OS multicast route | the local IPv4 address of the interface to join `multicast_group` on; needs an IPv4 group |
 | `field` | lines | required | the schema each payload decodes against |
 
 Sink:
@@ -303,7 +306,7 @@ beside these keys on both halves.
 | `format '{format}' does not support decoding discrete messages` | name a format that decodes discrete messages |
 | `UdpSink: format '{format}' has no message codec` | the same, for the sink |
 | `UdpSource config: multicast_group: {reason}` | write the group as a bare address, `"239.255.0.1"` |
-| ``UdpSource config: unknown field `{key}`, expected one of `bind`, `multicast_group`, `buffer` `` | fix the key's spelling, or drop it |
+| ``UdpSource config: unknown field `{key}`, expected one of `bind`, `multicast_group`, `multicast_interface`, `buffer` `` | fix the key's spelling, or drop it |
 | ``UdpSink config: unknown field `{key}` `` | the same, for the sink and for the keys of its `probe` |
 | `UdpSink config: {key}: invalid type: {found}, expected {type}` | write the value with the type the table above names |
 | `udp: 'buffer' must be at least 1` | give `buffer` a positive value |
@@ -313,6 +316,8 @@ beside these keys on both halves.
 | `UdpSource: 'multicast_group' {group} is not a multicast address` | name an address in the multicast range |
 | `UdpSource: 'multicast_group' {group} and 'bind' {bind} are not the same IP family` | match the group's family to the bind address |
 | `UdpSource: cannot join multicast group {group}: {e}` | check the host's interfaces and routing |
+| `UdpSource: 'multicast_interface' {interface} needs a 'multicast_group' to join` | add the group, or drop the interface |
+| `UdpSource: 'multicast_interface' {interface} needs an IPv4 'multicast_group', not {group}` | use an IPv4 group; an IPv6 group joins on the OS's choice |
 | `UdpSink: 'connect' names no address` | give `connect` at least one address |
 | `UdpSink: cannot resolve 'connect' address '{connect}': {e}` | fix the host name or the port |
 | `UdpSink: 'connect' address '{connect}' resolved to no address` | the same, when the name resolves to nothing |

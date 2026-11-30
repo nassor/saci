@@ -127,7 +127,7 @@ observability {
 | `log_format` | string | `"pretty"` | `"pretty"` colours the output when stdout is a terminal; `"json"` emits one object per record, for Loki, CloudWatch or Datadog |
 | `log_level` | string | `"error"` | any filter directive string, so `"debug"` and `"warn,saci=debug"` are both valid |
 | `sample_ratio` | number | `1.0` | fraction of spans and events below ERROR that `log_level` admits and the subscriber keeps, 0.0 to 1.0; a value outside that range fails startup |
-| `error_sample_ratio` | number | `1.0` | fraction of ERROR spans and events kept, 0.0 to 1.0; independent of `sample_ratio` |
+| `error_sample_ratio` | number | `1.0` | fraction of ERROR spans and events kept, 0.0 to 1.0; independent of `sample_ratio`. neither ratio applies to the five always-on targets below the table, which are never sampled |
 | `otlp_endpoint` | string | none | collector root for OTLP over HTTP; omit the key and no span exporter is built |
 
 `log_level` becomes the filter
@@ -200,7 +200,7 @@ carries the level of every span name.
 ## 2. Probe it
 
 Four probes answer on `http.bind`, `0.0.0.0:8080` by default, behind a
-10 second request timeout.
+10 second request timeout (35 seconds in cluster mode).
 
 | Endpoint | Body | Status |
 |---|---|---|
@@ -215,7 +215,7 @@ workflow, each carrying `workflow_id`, `iterations`, `rows_processed`,
 `total_busy_micros` and `max_item_micros`, plus `state` when the lifecycle
 endpoints are mounted; see
 [Workflow lifecycle](@/service/operate/workflows.md). In cluster mode `standalone` is `null`;
-the three Raft gauges on `/metrics` carry term, commit index and leader.
+the four `saci_raft_*` gauges on `/metrics` carry term, commit index, leader and voter count.
 
 Linux/macOS:
 
@@ -495,8 +495,8 @@ own, so a dashboard number and a `/metrics` number are always the same value.
 
 - **Export covers spans only.** `otlp_endpoint` installs a span exporter.
   Metrics stay pull-only on `/metrics`.
-- **`/status` has no cluster block.** In cluster mode `standalone` is `null` and the three
-  `saci_raft_*` gauges carry term, commit index and leader.
+- **`/status` has no cluster block.** In cluster mode `standalone` is `null` and the four
+  `saci_raft_*` gauges carry term, commit index, leader and voter count.
 - **`/ready` reports the process, not the workflow.** The flag flips as soon as
   the runner is spawned, so it never means an iteration succeeded.
 - **A native plugin's own metric names are log lines.** A plugin's metric call

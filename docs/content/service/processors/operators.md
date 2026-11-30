@@ -133,6 +133,12 @@ An `sql` operator reads one or more upstream components by name, executes filter
 aggregations, expressions, ordering, and limits, and writes its result to `into` (or updates
 `component` in place when `into` is omitted).
 
+In cluster mode each voter runs `group_by`, `join`, `interval_join`, `lookup_join`, `deduplicate`,
+`sort` and `top_n` over only the rows it holds, so a result is per voter. To get one result per
+key, put a `partition_by` hash link or an `exchange` operator with `mode "hash"` on those keys in
+front of the node; see
+[Windows and state across a membership change](@/service/operate/cluster.md#windows-and-state-across-a-membership-change).
+
 ### SQL across one or more components
 
 ```kdl,name=SQL join with CASE COALESCE HAVING and ORDER BY
@@ -320,7 +326,7 @@ operator "validate_orders" kind="quality" component="Orders" {
 
 ## Distributed shuffle (`exchange` / `repartition` / `shuffle`)
 
-`kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. `mode` defaults to `hash` when `keys` is set and to `round_robin` otherwise; a `keys` that names no column is an error. In cluster mode the operator partitions across the voters, and `partitions` is ignored. A batch from a peer may order its columns differently, but it must carry the same column names and types as this node's. A peer batch that differs is dropped on its own and logged as `exchange stage dropped a peer batch whose schema differs from this node's`, while the stage keeps every other row. In standalone mode `hash` and `round_robin` partition locally into `partitions` buckets and coalesce the rows, while `broadcast` and `gather` pass rows through unchanged. `partition_by` on a `link` runs the same partitioning on that edge.
+`kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. `mode` defaults to `hash` when `keys` is set and to `round_robin` otherwise; a `keys` that names no column is an error. In cluster mode the operator partitions across the voters, and `partitions` is ignored. The operator's node id is its exchange stage id, so every voter must give it the same id: a peer's rows are queued under the id the sender names, and rows sent under an id no local node drains are lost without an error. A batch from a peer may order its columns differently, but it must carry exactly this node's columns, types and nullability. A peer batch that differs, including one with an extra column or with nulls in a field this node declares required, is dropped on its own and logged as `exchange stage dropped a peer batch whose schema differs from this node's`, while the stage keeps every other row. In standalone mode `hash` and `round_robin` partition locally into `partitions` buckets and coalesce the rows, while `broadcast` and `gather` pass rows through unchanged. `partition_by` on a `link` runs the same partitioning on that edge.
 
 ```kdl,name=Hash repartitioning across cluster nodes before stateful aggregation
 operator "shuffle_orders" kind="exchange" component="Orders" {

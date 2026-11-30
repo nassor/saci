@@ -51,7 +51,7 @@ pub async fn run(global: &GlobalOpts, cmd: &ClusterCmd) -> Result<(), SaciError>
 pub async fn run(_global: &GlobalOpts, _cmd: &ClusterCmd) -> Result<(), SaciError> {
     Err(SaciError::configuration(
         "this binary was built without the `service-cluster` feature — \
-         rebuild with `--features service-cluster` to use cluster subcommands",
+         rebuild with `--features server,service-cluster` to use cluster subcommands",
     ))
 }
 

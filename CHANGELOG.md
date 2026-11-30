@@ -7,13 +7,16 @@
 
 ### Added
 
+- `connector-udp`: the source's `multicast_interface` key names the local IPv4 address of the
+  interface to join `multicast_group` on, e.g. `"127.0.0.1"`; without it the OS picks the
+  interface of its multicast route, as before.
 - `crypto` feature (`saci::crypto`, included in `server`): AES-256-GCM and ChaCha20-Poly1305 AEAD data
-  encryption (`Cipher`, `KeyProvider`, `StaticKeyRing`), `EncryptedCodec` whole-payload stream and
+  encryption (`Cipher`, `KeyProvider`, `StaticKeyProvider`), `EncryptedCodec` whole-payload stream and
   message framing, selective field-level and full-batch column encryption (`encrypt_fields`,
   `decrypt_fields`, `encrypt_batch_payload`, `decrypt_batch_payload`), and `EncryptingSink` /
   `DecryptingSource` wrappers.
-- `tls` feature (`saci::tls`): shared rustls TLS and mTLS transport helpers (`TlsClientOptions`,
-  `TlsServerOptions`) adopted across `connector::peer`, `connector::tcp`, `connector::http`
+- `tls` feature (`saci::tls`): shared rustls TLS and mTLS transport helpers (`ClientTlsConfig`,
+  `ServerTlsConfig`) adopted across `connector::peer`, `connector::tcp`, `connector::http`
   (`HttpListenSource`), and `connector::otlp`, plus `connector::postgresql` client certificate
   authentication (`sslcert`, `sslkey`) and `connector::s3` server-side encryption (`sse="s3"|"kms"|"c"`).
 - `service`: declarative `encryption` keyring block (`ServiceEncryptionConfig`), `codec` `encryption`
@@ -209,11 +212,16 @@
   peer protocol within 5 s answers 400 instead of committing a learner that never catches up.
 - New public fields: `ServiceState::cluster_control`, `ClusterConfig::{listen_addr, auto_rebalance}`,
   `LinkSpec::partition_by`, `BuiltEdge::partition_by`, `RunnerConfig::{dynamic_partition, max_claim_releases}`,
-  `ArrowRaftDriverConfig::{membership_change_timeout, removal_notice_window}`. Struct literals
+  `ArrowRaftDriverConfig::{membership_change_timeout, removal_notice_window,
+  learner_catch_up_timeout}`, `UdpSourceConfig::multicast_interface`. Struct literals
   naming these types need the new fields.
 - `distributed-raft`: a rolling upgrade from an earlier release is not supported; stop every node,
   upgrade, then start. An older node cannot decode the `SaveAccumulator`, `RebalancePartitions` and
   `MemberRemoved` log entries or a version 3 snapshot.
+- `distributed-raft`: `ConsensusCommand` and `ConsensusResponse` are not `#[non_exhaustive]` and
+  gained variants (commands `MemberRemoved`, `RebalancePartitions` and `SaveAccumulator`; responses
+  `PartitionsRebalanced` and `MemberRemoved`),
+  so an exhaustive `match` on either needs the new arms.
 - `distributed-raft`: snapshots are version 3 and refuse version 2. `dump_state` returns a fifth
   element and `restore_state` takes it as a trailing parameter: the replicated metadata entries.
 - `service` cluster config: `validate` refuses a peer `addr` with leading or trailing whitespace,

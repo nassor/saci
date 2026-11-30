@@ -75,12 +75,17 @@ variables.
 | `status --url URL` | One summary line from `/status`. `--full` prints the whole JSON document. With no `--url` it loads `--config` and uses `http://{http.bind}`. |
 | `cluster init` | Pre-flight only: confirms `mode "cluster"` and `cluster { bootstrap #true }`, then tells you to run `serve`. It starts nothing. |
 | `cluster status --url URL` | Reads `/status` and prints `node ID  mode=cluster` for a cluster node. With no `--url` it loads `--config` and uses `http://{http.bind}`. |
+| `cluster members --url URL` | Prints the live voters, learners, leader and partition layout. |
+| `cluster join --node-id N --addr HOST:PORT` | Adds node `N` at its peer (Raft and exchange) address and promotes it to voter. `--learner` keeps it a non-voting learner. Accepts `--url URL`. |
+| `cluster leave --node-id N` | Removes node `N` from the membership. Accepts `--url URL`. |
+| `cluster rebalance` | Releases claims and reshards accumulator state across the current voters. Repeatable `--removed-instance UUID`, the `instance=` value `cluster members` printed for a departed node, releases its active claims at once. Accepts `--url URL`. |
 | `backfill WORKFLOW` | Run a parameterized historical backfill (`run "once"` over `[--start, --end]`) against a running service or locally with `--local`. Accepts `--time-field`, repeatable `--param KEY=VALUE`, `--reset-state`, and `--url URL`. |
 | `cursor list WORKFLOW` | Print current source cursors, timestamped checkpoint snapshots, and processor priors from `/api/workflows/{id}/cursors`. Accepts `--url URL`. |
 | `cursor reset WORKFLOW` | Roll back source cursors and priors to a checkpoint (`--to TIMESTAMP` or `--to-unix-ms MS`) or reset to origin (`--source ID`, `--items-processed N`, `--keep-priors`). |
 | `reload` | Live-reload a running service without restarting (`POST /api/reload`). Pass `--file PATH` to upload a replacement KDL file, or omit `--file` to re-read `--config` on disk. |
 
-Every `cluster` subcommand needs `--features service-cluster`; without it the command exits 1.
+Every `cluster` subcommand needs `--features server,service-cluster`; without it the command exits 1.
+A `join`, `leave` or `rebalance` that gets no answer in time, either the 40 second client timeout or an HTTP 408 from the node, fails with `no answer before the request timed out; the change may have been applied, check 'cluster members'`. Run `cluster members` before you retry.
 
 Start with `validate`: it is the one command that touches nothing.
 
@@ -105,7 +110,7 @@ flag wins when both are set.
 | `SACI_CONFIG` | `-c`, `--config` | Config file path |
 | `SACI_NODE_ID` | `--node-id` | Node id override, on `serve` |
 | `SACI_HTTP_BIND` | `--bind` | HTTP bind address, on `serve` |
-| `SACI_URL` | `--url` | Node base URL, on `status`, `cluster status`, `backfill`, `cursor`, and `reload` |
+| `SACI_URL` | `--url` | Node base URL, on `status`, `cluster status`, `cluster members`, `cluster join`, `cluster leave`, `cluster rebalance`, `backfill`, `cursor`, and `reload` |
 | `SACI_LOG_FORMAT` | `--log-format` | `pretty` or `json`, on `serve` |
 | `SACI_LOG_LEVEL` | `--log-level` | The log filter, on `serve` |
 | `SACI_OTLP_ENDPOINT` | `--otlp-endpoint` | OTLP/HTTP collector root for span export, on `serve` |

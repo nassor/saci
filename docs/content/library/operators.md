@@ -305,7 +305,7 @@ let slices = saci::partition_batch(
 )?;
 ```
 
-Give each `ExchangeSystem` in a pipeline its own `with_stage_id`, the same on every node. Two systems left at the default `"exchange"` share one inbox and drain each other's rows. A batch from a peer is aligned to the local schema by column name; one whose columns or types differ is dropped on its own, logged on `saci::cluster` as `exchange stage dropped a peer batch whose schema differs from this node's` and counted in `saci_workflow_pass_errors_total`, and the stage returns every row that aligned.
+Give each `ExchangeSystem` in a pipeline its own `with_stage_id`, the same on every node. A peer's rows are queued under the stage id the sender names, so rows sent under an id no local stage uses are lost without an error. Two systems left at the default `"exchange"` share one inbox and drain each other's rows. A batch from a peer is aligned to the local schema by column name; one whose columns, types or nullability differ, including one with an extra column, is dropped on its own, logged on `saci::cluster` as `exchange stage dropped a peer batch whose schema differs from this node's` and counted in `saci_workflow_pass_errors_total`, and the stage returns every row that aligned.
 
 ## Resizing batches with `set_batch`
 

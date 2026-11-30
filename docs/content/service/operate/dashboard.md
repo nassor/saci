@@ -383,7 +383,7 @@ and a connector that declares none gets no detail at all.
 | `file` | `path` |
 | `kafka` | `topic` |
 | `tcp`, `peer` | `bind`, `connect` |
-| `udp` | `bind`, `connect`, `multicast_group`, `broadcast`, `probe.kind`, `probe.interval_ms`, `probe.timeout_ms`, `probe.on_failure` |
+| `udp` | `bind`, `connect`, `multicast_group`, `multicast_interface`, `broadcast`, `probe.kind`, `probe.interval_ms`, `probe.timeout_ms`, `probe.on_failure` |
 | `channel` | `name` |
 | `http-listen` source | `bind`, `path`, `quic_bind` |
 | `redb` source | `directory`, `file`, `table`, `key_prefix`, `key_suffix` |

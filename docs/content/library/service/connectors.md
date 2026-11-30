@@ -210,8 +210,9 @@ UdpSink::new(UdpSinkConfig, Arc<Schema>, Arc<dyn Codec>) -> Result<Self>
 sink.peer_addrs() -> Vec<SocketAddr>
 ```
 
-`UdpSourceConfig::new(bind)` carries `multicast_group` and `buffer` (default 64,
-at least 1). `UdpSinkConfig::new(connect)` takes one address or several and
+`UdpSourceConfig::new(bind)` carries `multicast_group`, `multicast_interface`
+(`Option<Ipv4Addr>`, the local interface to join an IPv4 group on; default `None`) and
+`buffer` (default 64, at least 1). `UdpSinkConfig::new(connect)` takes one address or several and
 carries `broadcast`, `max_datagram_bytes` (default 65507, 1 to 65507) and
 `probe: Option<ProbeConfig>`. A `ProbeConfig` holds `kind`, `interval_ms`,
 `timeout_ms` and `on_failure`; `ProbeConfig::default()` is the bare `probe`
