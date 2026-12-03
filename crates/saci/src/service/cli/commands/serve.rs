@@ -53,6 +53,7 @@ pub async fn run(
         config_path: Some(config_path.clone()),
         announce: true,
         shutdown: None,
+        http_listener: None,
     };
     match serve(config, customize(ServiceBuilder::new()), options).await? {
         ServeExit::Clean => Ok(()),

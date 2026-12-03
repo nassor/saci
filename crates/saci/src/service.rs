@@ -152,7 +152,8 @@ pub use flow::{
 pub use heal::{HealSettings, HealingSink, HealingSource};
 #[cfg(feature = "service")]
 pub use http::{
-    ClusterSlot, ServiceModeLabel, ServiceState, build_router, serve_http, spawn_watchdog,
+    ClusterSlot, ServiceModeLabel, ServiceState, build_router, serve_http, serve_http_on,
+    spawn_watchdog,
 };
 #[cfg(feature = "service")]
 pub use lifecycle::{

@@ -280,6 +280,11 @@
   `removal_notice_window` (default 120 s).
 - `distributed-raft`: `ConsensusCommand::{MemberRemoved, RebalancePartitions, SaveAccumulator}` and
   `ConsensusResponse::{PartitionsRebalanced, MemberRemoved}`.
+- `service`: `serve_http_on(listener, state, cancel)` serves the HTTP control plane on a listener the
+  caller already bound, and `serve_http` binds its address and calls it. `ServeOptions::http_listener`
+  hands `serve` a bound listener to serve in place of `http.bind`. An `http.bind` on port 0 is bound
+  once and that socket is served, so no other process can take the announced port before the control
+  plane starts answering on it.
 
 ### Changed
 
@@ -372,7 +377,7 @@
   present in every build, so a `ServiceState` literal compiles whether or not another crate turns
   on `service-cluster`. `WorkflowStatus` gained `backfill` and `LifecycleError` gained `Conflict`, so
   a struct literal or an exhaustive `match` needs the new item.
-- New public fields: `ServiceConfig::{encryption, alerts, lineage}`,
+- New public fields: `ServiceConfig::{encryption, alerts, lineage}`, `ServeOptions::http_listener`,
   `WorkflowSpec::{operator, run, schema_evolution}`, `SourceSpec::{decrypt, schema_evolution, on_corrupt}`,
   `SinkSpec::{encrypt, schema_evolution}`, `LinkSpec::{partition_by, schema_evolution}`,
   `CodecSpec::encryption`, `BuiltEdge::partition_by`, `ClusterStats::iteration_errors`,

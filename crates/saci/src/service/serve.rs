@@ -44,7 +44,9 @@ use crate::service::lifecycle::{
 };
 use crate::service::standalone::WorkflowStats;
 use crate::service::topology::{update_topology_from_config, workflow_topology};
-use crate::service::{ServiceBuilder, ShutdownCoordinator, serve_http, spawn_watchdog};
+use crate::service::{
+    ServiceBuilder, ShutdownCoordinator, serve_http, serve_http_on, spawn_watchdog,
+};
 use crate::{SaciError, SaciResult};
 
 /// Total time a stop gets, shared by its two stages: each runner's own
@@ -61,16 +63,23 @@ const ALERT_FLUSH_BUDGET: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Default)]
 pub struct ServeOptions {
     /// The config file, when there is one: with a `store` block configured its
-    /// raw bytes (before variable substitution, so `${VAR}` secrets stay
+    /// raw bytes (before variable substitution, so `${VAR}` secrets stay as
     /// references) are stored beside the redb state. `None` stores nothing.
     pub config_path: Option<PathBuf>,
     /// Print the three stdout lines `serve` owns: `saci-service listening on
     /// ..`, the dashboard or endpoints line, and `saci-service stopped
     /// cleanly`.
     pub announce: bool,
-    /// Stops the service when cancelled, as SIGINT or SIGTERM do. `None`
+    /// Stops the service when cancelled, as SIGINT and SIGTERM do. `None`
     /// leaves the OS signals as the only way to stop it.
     pub shutdown: Option<CancellationToken>,
+    /// A bound listener to serve the HTTP control plane on instead of
+    /// binding `http.bind`, so the caller knows the address before `serve`
+    /// starts and no other process can take the port in between. `serve`
+    /// takes the socket over, sets it non-blocking, announces its address and
+    /// writes that address into `http.bind`. Nothing is served on it when
+    /// `http.enabled` is `false`. The `Arc` keeps `ServeOptions` `Clone`.
+    pub http_listener: Option<Arc<std::net::TcpListener>>,
 }
 
 /// How a [`serve`] call that stopped without an error ended.
@@ -92,13 +101,20 @@ pub enum ServeExit {
 /// workflow is built before the HTTP port is bound, so a bad config is a
 /// startup failure.
 ///
+/// The HTTP control plane serves on [`ServeOptions::http_listener`] when one
+/// is given. Otherwise a `http.bind` with port 0 is bound once, before the
+/// runners start, and that socket is served. A bind of any other address
+/// that fails is logged and the service keeps running without it.
+///
 /// Installs the process-wide tracing subscriber and OpenTelemetry meter
 /// provider, so it runs at most once per process.
 ///
 /// # Errors
 ///
 /// Logging or store initialisation failures, a workflow that does not build,
-/// an invalid HTTP bind address, or whatever error the runners returned.
+/// an invalid HTTP bind address, a port 0 address that cannot be bound, a
+/// [`ServeOptions::http_listener`] that cannot be taken over, or whatever
+/// error the runners returned.
 pub async fn serve(
     mut config: ServiceConfig,
     builder: ServiceBuilder,
@@ -108,6 +124,7 @@ pub async fn serve(
         config_path,
         announce,
         shutdown,
+        http_listener,
     } = options;
 
     // Logging must be initialised before any tracing call. The inspector is
@@ -284,34 +301,16 @@ pub async fn serve(
 
     let watchdog_handle = spawn_watchdog(state.clone(), coord.child());
 
-    // Resolve the bind address and print it so test harnesses can read the
-    // port. For port 0 we pre-bind to learn the OS-assigned port, drop the
-    // temporary listener, and let serve_http rebind. The gap is safe because
-    // the OS does not hand out ephemeral ports in LIFO order.
-    let http_bind_addr: std::net::SocketAddr = config.http.bind.parse().map_err(|e| {
-        SaciError::configuration(format!(
-            "invalid HTTP bind address '{}': {e}",
-            config.http.bind
-        ))
-    })?;
-    let resolved_addr = if http_bind_addr.port() == 0 {
-        let tmp = tokio::net::TcpListener::bind(http_bind_addr)
-            .await
-            .map_err(|e| {
-                SaciError::generic(format!(
-                    "failed to probe HTTP bind address {http_bind_addr}: {e}"
-                ))
-            })?;
-        let addr = tmp
-            .local_addr()
-            .map_err(|e| SaciError::generic(format!("failed to read local address: {e}")))?;
-        drop(tmp);
-        // Update config so serve_http binds the same concrete port.
-        config.http.bind = addr.to_string();
-        addr
-    } else {
-        http_bind_addr
-    };
+    // The control plane's own socket, when it is bound before the runners
+    // start, and the address to announce. Binding once and serving that
+    // socket leaves no gap in which another process can take a port 0 bind's
+    // port.
+    let (http_listener, resolved_addr) =
+        resolve_http_listener(http_listener, &config.http.bind).await?;
+    if http_listener.is_some() {
+        // Whatever reads `http.bind` later sees the address actually served.
+        config.http.bind = resolved_addr.to_string();
+    }
     if announce {
         println!("saci-service listening on {resolved_addr}");
         if state.inspector.as_ref().is_some_and(|i| i.ui_enabled()) {
@@ -325,7 +324,13 @@ pub async fn serve(
     let http_state = state.clone();
     let http_cancel = coord.child();
     let http_handle = tokio::spawn(async move {
-        if let Err(e) = serve_http(&http_config, http_state, http_cancel).await {
+        let served = match http_listener {
+            Some(listener) if http_config.enabled => {
+                serve_http_on(listener, http_state, http_cancel).await
+            }
+            _ => serve_http(&http_config, http_state, http_cancel).await,
+        };
+        if let Err(e) = served {
             tracing::error!(error = %e, "http server failed");
         }
     });
@@ -515,6 +520,50 @@ pub async fn serve(
 
     // Cancellation from a clean shutdown signal is not an error.
     runner_result.map(|()| ServeExit::Clean)
+}
+
+/// The listener `serve` binds before the runners start, with the address it
+/// announces.
+///
+/// `preset` is [`ServeOptions::http_listener`], taken over as it is. With none,
+/// a `bind` of port 0 is bound here and the socket is returned for the server
+/// to use. Any other address is left to [`serve_http`], so a bind failure there
+/// is logged by the HTTP task and does not stop the service.
+async fn resolve_http_listener(
+    preset: Option<Arc<std::net::TcpListener>>,
+    bind: &str,
+) -> SaciResult<(Option<tokio::net::TcpListener>, std::net::SocketAddr)> {
+    let listener = match preset {
+        Some(listener) => adopt_listener(listener).map_err(|e| {
+            SaciError::generic(format!("failed to take over the HTTP listener: {e}"))
+        })?,
+        None => {
+            let addr: std::net::SocketAddr = bind.parse().map_err(|e| {
+                SaciError::configuration(format!("invalid HTTP bind address '{bind}': {e}"))
+            })?;
+            if addr.port() != 0 {
+                return Ok((None, addr));
+            }
+            tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                SaciError::generic(format!("failed to bind HTTP address {addr}: {e}"))
+            })?
+        }
+    };
+    let addr = listener.local_addr().map_err(|e| {
+        SaciError::generic(format!("failed to read the HTTP listener's address: {e}"))
+    })?;
+    Ok((Some(listener), addr))
+}
+
+/// Turns a caller's listener into a tokio one. The socket is duplicated when
+/// the caller still holds a reference to it, and either way its blocking mode
+/// changes for every holder.
+fn adopt_listener(
+    listener: Arc<std::net::TcpListener>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let listener = Arc::try_unwrap(listener).or_else(|shared| shared.try_clone())?;
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
 }
 
 struct ActiveWorkflow {
@@ -1557,5 +1606,79 @@ workflow "w" {{
         );
         assert!(render(&lineage).contains("out_renamed"));
         assert!(active.contains_key("w"), "the new instance is active");
+    }
+}
+
+#[cfg(test)]
+mod http_listener_tests {
+    use super::*;
+
+    /// A listener handed to `serve` stays the socket that is served: same
+    /// address, accepting connections, and taken throughout so nobody else
+    /// can bind it. Run with the caller keeping its own reference too, which
+    /// takes the duplicating path.
+    #[tokio::test]
+    async fn a_listener_handed_in_is_taken_over_as_bound() {
+        for keep_a_reference in [false, true] {
+            let handed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = handed.local_addr().expect("addr");
+            let handed = Arc::new(handed);
+            let kept = keep_a_reference.then(|| Arc::clone(&handed));
+
+            let (listener, announced) = resolve_http_listener(Some(handed), "127.0.0.1:1")
+                .await
+                .expect("the listener is taken over");
+            let listener = listener.expect("the handed listener is served");
+            assert_eq!(announced, addr);
+            assert_eq!(listener.local_addr().expect("addr"), addr);
+            assert!(
+                std::net::TcpListener::bind(addr).is_err(),
+                "{addr} must stay taken"
+            );
+
+            let (client, accepted) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            client.expect("connect to the handed listener");
+            accepted.expect("accept on the handed listener");
+            drop(kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn port_zero_is_bound_once_and_the_socket_is_kept() {
+        let (listener, announced) = resolve_http_listener(None, "127.0.0.1:0")
+            .await
+            .expect("port 0 binds");
+        let listener = listener.expect("the bound socket is returned for serving");
+        assert_ne!(announced.port(), 0);
+        assert_eq!(listener.local_addr().expect("addr"), announced);
+        assert!(
+            std::net::TcpListener::bind(announced).is_err(),
+            "{announced} must stay taken"
+        );
+    }
+
+    /// A fixed port is bound by `serve_http` inside the HTTP task, where a
+    /// failure is logged and the service runs on, so it must not be bound
+    /// here, where a failure would stop `serve`.
+    #[tokio::test]
+    async fn a_fixed_port_is_left_to_the_http_task() {
+        let (listener, announced) = resolve_http_listener(None, "127.0.0.1:8080")
+            .await
+            .expect("a fixed port resolves");
+        assert!(listener.is_none());
+        assert_eq!(
+            announced,
+            "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_address_is_a_configuration_error() {
+        let err = resolve_http_listener(None, "not-an-address")
+            .await
+            .expect_err("the address does not parse");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("not-an-address"), "{err}");
     }
 }

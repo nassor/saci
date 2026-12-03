@@ -124,7 +124,7 @@ these except the last surface in CI without moving any data.
 | `error: Configuration error: reading config file saci.kdl: <os error>` | Point `--config` or `SACI_CONFIG` at a file that exists. |
 | `node.data_dir must not be empty` | Set `data_dir` on the `node` line; it is required even when nothing writes there. |
 | `http.bind 'localhost' is not a valid socket address: invalid socket address syntax` | Give `http.bind` a `host:port` with an IP address, or override it with `saci-service serve --bind 0.0.0.0:8080` (env `SACI_HTTP_BIND`). |
-| `failed to probe HTTP bind address 127.0.0.1:0: <os error>` | The address `--bind` or `http.bind` names cannot be opened with port 0. Pass `--bind` with an address this machine owns. |
+| `failed to bind HTTP address 127.0.0.1:0: <os error>` | The address `--bind` or `http.bind` names cannot be opened with port 0. Pass `--bind` with an address this machine owns. |
 | `invalid variable name "out dir": use [A-Za-z0-9_]` | Rename the entry in the `variables` block to letters, digits and `_`. |
 | `parsing KDL: 109:18: Expected quoted string` followed by `note: ${OUT_DIR} holds a backslash` | Rewrite that variable's path with forward slashes; a backslash escapes inside the quoted string: [The config file](@/service/config/_index.md). |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block: [Running a cluster](@/service/operate/cluster.md). |

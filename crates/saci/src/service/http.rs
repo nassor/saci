@@ -72,6 +72,10 @@
 //! }
 //! # }
 //! ```
+//!
+//! [`serve_http`] binds `HttpConfig::bind` itself. To serve on a socket you
+//! already hold, such as a port-0 listener whose address you need first,
+//! pass it to [`serve_http_on`].
 
 use std::sync::{
     Arc,
@@ -568,16 +572,16 @@ async fn handle_status(State(state): State<ServiceState>) -> impl IntoResponse {
 /// Bind and serve the HTTP control plane.
 ///
 /// If `config.enabled` is `false` this function logs a notice and returns
-/// immediately without binding any port.
-///
-/// The server runs until `cancel` is cancelled, at which point axum drains
-/// any in-flight requests and exits cleanly.
+/// immediately without binding any port. Otherwise it binds `config.bind` and
+/// serves on that listener through [`serve_http_on`], which a caller that
+/// needs the port before the server starts calls with a listener of its own.
 ///
 /// # Errors
 ///
 /// Returns [`SaciError::Generic`] if:
 /// - `config.bind` is not a valid [`std::net::SocketAddr`].
 /// - The OS rejects the `bind` call (e.g. port already in use).
+/// - The server fails, as [`serve_http_on`] describes.
 pub async fn serve_http(
     config: &HttpConfig,
     state: ServiceState,
@@ -595,6 +599,34 @@ pub async fn serve_http(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| SaciError::generic(format!("failed to bind HTTP server on {addr}: {e}")))?;
+
+    serve_http_on(listener, state, cancel).await
+}
+
+/// Serve the HTTP control plane on a listener the caller already bound.
+///
+/// [`serve_http`] binds `config.bind` and calls this. A caller that binds
+/// `127.0.0.1:0` itself, reads the port from the listener and passes it here
+/// leaves no gap in which another process can take the port.
+///
+/// The listener is served as it is. There is no [`HttpConfig`] here, so
+/// `enabled` is not consulted.
+///
+/// The server runs until `cancel` is cancelled, at which point axum drains
+/// any in-flight requests and exits cleanly.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] if the listener's local address cannot be
+/// read or the server fails.
+pub async fn serve_http_on(
+    listener: tokio::net::TcpListener,
+    state: ServiceState,
+    cancel: CancellationToken,
+) -> SaciResult<()> {
+    let addr = listener.local_addr().map_err(|e| {
+        SaciError::generic(format!("failed to read the HTTP listener's address: {e}"))
+    })?;
 
     tracing::info!("HTTP control plane listening on {addr}");
 
@@ -655,16 +687,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
 
-        let state_clone = state.clone();
-        let cancel_clone = cancel.clone();
-
-        let handle = tokio::spawn(async move {
-            let router = build_router(state_clone);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { cancel_clone.cancelled().await })
-                .await
-                .map_err(|e| SaciError::generic(format!("HTTP server error: {e}")))
-        });
+        let handle = tokio::spawn(serve_http_on(listener, state, cancel.clone()));
 
         // Give the server a moment to start.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -876,6 +899,53 @@ mod tests {
         );
 
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn serve_http_on_serves_on_the_listener_it_is_handed() {
+        crate::service::install_ring_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(serve_http_on(
+            listener,
+            make_state(ServiceModeLabel::Standalone),
+            cancel.clone(),
+        ));
+
+        let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        // The listener the server holds is the one that was bound, so its
+        // port is never free for anyone else.
+        assert!(
+            std::net::TcpListener::bind(addr).is_err(),
+            "{addr} must stay taken while the server runs"
+        );
+
+        cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("server shutdown took longer than 2 seconds");
+        assert!(done.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_http_binds_its_address_and_stops_when_cancelled() {
+        let cfg = HttpConfig {
+            bind: "127.0.0.1:0".to_string(),
+            enabled: true,
+            control: false,
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_http(&cfg, make_state(ServiceModeLabel::Standalone), cancel),
+        )
+        .await
+        .expect("a cancelled server must return within 2 seconds");
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

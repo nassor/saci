@@ -82,6 +82,16 @@ impl Service {
     /// Panics if the child exits first, or if the line does not arrive within
     /// [`STARTUP_BUDGET`]. Both messages carry the child's stdout and stderr.
     fn spawn(config_path: &Path) -> Self {
+        Self::spawn_on(config_path, "127.0.0.1:0")
+    }
+
+    /// Spawn `serve --config <path> --bind <bind>` and wait for the address it
+    /// announces.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`Service::spawn`] does.
+    fn spawn_on(config_path: &Path, bind: &str) -> Self {
         let stderr = NamedTempFile::new().expect("tempfile for the child's stderr");
         let stderr_sink = stderr.reopen().expect("reopen the child's stderr file");
         let mut child = std::process::Command::new(BIN)
@@ -89,7 +99,7 @@ impl Service {
             .arg("--config")
             .arg(config_path)
             .arg("--bind")
-            .arg("127.0.0.1:0")
+            .arg(bind)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::from(stderr_sink))
             .spawn()
@@ -547,9 +557,10 @@ async fn test_status_subcommand_hits_running_service() {
     );
 }
 
-/// `serve` is callable as a library: cancelling `ServeOptions::shutdown` drains
-/// the runner, the HTTP server and the watchdog inside the budget and reports
-/// `Clean`, with `announce: false` keeping stdout quiet.
+/// `serve` is callable as a library: it serves the control plane on the listener
+/// it is handed, and cancelling `ServeOptions::shutdown` drains the runner, the
+/// HTTP server and the watchdog inside the budget and reports `Clean`, with
+/// `announce: false` keeping stdout quiet.
 ///
 /// This is the only test in the binary that calls `serve` in-process, so the
 /// process-wide tracing subscriber and meter provider it installs are its own.
@@ -562,19 +573,37 @@ async fn test_serve_returns_clean_after_shutdown_token_fires() {
     let text = std::fs::read_to_string(config_file.path()).expect("read config");
     let config = ServiceConfig::from_kdl(&text).expect("config parses");
 
+    // Bound here and handed over, so the port is known before `serve` starts
+    // and nothing else can take it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the control plane");
+    let addr = listener.local_addr().expect("the listener's address");
+
     let shutdown = tokio_util::sync::CancellationToken::new();
     let options = ServeOptions {
         config_path: None,
         announce: false,
         shutdown: Some(shutdown.clone()),
+        http_listener: Some(Arc::new(listener)),
     };
     // `serve` runs its runners inline and is not `Send`, so it shares this
     // task with the trigger instead of being spawned. `fired` records that
     // the token was cancelled before `serve` returned: a runner that ended on
     // its own would also yield `Clean`, and this tells the two apart.
+    // `answered` records that `/health` replied on the handed listener first.
     let fired = std::sync::atomic::AtomicBool::new(false);
+    let answered = std::sync::atomic::AtomicBool::new(false);
     let stop = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let client = probe_client();
+        let deadline = Instant::now() + STARTUP_BUDGET;
+        while Instant::now() < deadline {
+            if let Ok(resp) = client.get(format!("http://{addr}/health")).send().await
+                && resp.status().is_success()
+            {
+                answered.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         fired.store(true, std::sync::atomic::Ordering::SeqCst);
         shutdown.cancel();
     };
@@ -593,10 +622,58 @@ async fn test_serve_returns_clean_after_shutdown_token_fires() {
         stopped_by_token,
         "serve returned before the shutdown token was cancelled"
     );
+    assert!(
+        answered.load(std::sync::atomic::Ordering::SeqCst),
+        "/health must answer on the listener handed to serve within {STARTUP_BUDGET:?}"
+    );
     assert_eq!(
         exit.expect("serve returns Ok after a requested shutdown"),
         ServeExit::Clean
     );
+}
+
+/// An HTTP bind that fails does not stop `serve`: the failure is logged and the
+/// runners go on, so a service whose control plane address is taken still
+/// drains and exits on a stop signal.
+#[test]
+fn test_serve_keeps_running_when_the_http_bind_fails() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let config = write_standalone_config(dir.path());
+    // Held until the end of the test, so the child's bind cannot succeed.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the taken port");
+    let addr = taken.local_addr().expect("the taken port's address");
+
+    let mut service = Service::spawn_on(config.path(), &addr.to_string());
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    while !service.diagnostics().contains("http server failed") {
+        if let Some(reason) = service.died() {
+            panic!("the service stopped on a failed HTTP bind: {reason}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the failed HTTP bind was never logged{}",
+            service.diagnostics()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // The runner owns the process now; give a service that was going to give
+    // up on the failed bind time to do it.
+    std::thread::sleep(Duration::from_secs(1));
+    let died = service.died();
+
+    service.terminate();
+    let exit = service.wait_exit(SHUTDOWN_BUDGET);
+
+    assert!(
+        died.is_none(),
+        "the service must keep running after a failed HTTP bind: {died:?}"
+    );
+    assert!(
+        exit.is_some(),
+        "the service must exit within {SHUTDOWN_BUDGET:?} of the stop signal{}",
+        service.diagnostics()
+    );
+    drop(taken);
 }
 
 #[cfg(all(

@@ -956,9 +956,20 @@ Key types:
   provider, the store, the dead letter queue registry, every workflow build, the HTTP control plane,
   the runners and the two-stage shutdown. It installs the process-wide tracing subscriber and meter
   provider, so it runs at most once per process. `ServeOptions { config_path: Option<PathBuf>,
-  announce: bool, shutdown: Option<CancellationToken> }`: `config_path` is where the raw config
+  announce: bool, shutdown: Option<CancellationToken>, http_listener:
+  Option<Arc<std::net::TcpListener>> }`: `config_path` is where the raw config
   bytes are stored beside the redb state (`None` stores nothing), `announce` prints the three
-  stdout lines, `shutdown` stops the service as SIGINT and SIGTERM do. `ServeExit::Clean` or
+  stdout lines, `shutdown` stops the service as SIGINT and SIGTERM do, and `http_listener` is a
+  bound socket served in place of `http.bind`. `serve` adopts it (`adopt_listener`: the `Arc` is
+  unwrapped or its socket duplicated, then set non-blocking) and writes its address into
+  `config.http.bind`; the `Arc` is what keeps the struct `Clone`. Without one,
+  `resolve_http_listener` binds a port 0 `http.bind` once and `serve` serves that same socket, so
+  the announced port cannot be taken between the bind and the serve; any other address is left to
+  `serve_http`, inside the HTTP task, so its bind failure is logged (`http server failed`) and
+  the service runs on. `serve_http(config, state, cancel)` binds `HttpConfig::bind` and calls
+  `serve_http_on(listener, state, cancel)` (`src/service/http.rs`), the one place the router is
+  served; a test or embedder that holds a listener calls `serve_http_on` directly, as the
+  `http.rs` test helper does. `ServeExit::Clean` or
   `ShutdownBudgetExceeded`. `cli/commands/serve.rs` loads, checks capabilities, applies the flag
   overrides, calls `serve` and maps `ShutdownBudgetExceeded` to `std::process::exit(1)`.
   `ServiceConfig::load(path)` reads a file and calls `ServiceConfig::from_kdl(text)`, which holds
