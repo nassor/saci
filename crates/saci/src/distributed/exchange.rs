@@ -33,13 +33,13 @@
 //! its outbox under the survivors' ring and still delivers it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use arrow_ipc::reader::StreamReader;
+use arrow_buffer::Buffer;
+use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use async_trait::async_trait;
 use futures_util::future::join_all;
@@ -160,8 +160,6 @@ pub struct ExchangeEnvelope {
     pub sender_epoch: u64,
     /// Hash of the member ring the slice was partitioned under.
     pub ring_hash: u64,
-    /// Target partition ordinal (`0..num_instances`).
-    pub target_ordinal: u32,
     /// Per-sender, strictly increasing per workflow; the receiver drops any
     /// value it has already accepted.
     pub sequence: u64,
@@ -624,7 +622,6 @@ struct OutboxEntry {
     key: ExchangeKey,
     mode: PartitionMode,
     batch: RecordBatch,
-    target_ordinal: u32,
     ring_hash: u64,
     sequence: u64,
     ipc_bytes: Arc<Vec<u8>>,
@@ -637,6 +634,9 @@ struct TargetQueue {
     next_attempt: Option<Instant>,
     backoff: Duration,
     failures: u32,
+    /// A send to this target is under way, so no other flush starts one: the
+    /// queue is sent strictly in order by one sender at a time.
+    in_flight: bool,
     /// When the last send-failure warning for this target was logged; kept
     /// across successes, so a flapping peer warns at most once per
     /// [`BACKOFF_CAP`].
@@ -993,26 +993,45 @@ impl ExchangeRouter {
             return Ok(0);
         }
 
-        let byte_len = env.ipc_bytes.len() as u64;
-        // `arrow_ipc::reader::StreamReader` can panic on corrupt buffer spans,
-        // so isolate decoding inside `catch_unwind` before mutating inbox or dedup state.
+        let byte_len = env.ipc_bytes.len();
+        // The sender keeps its `Arc` only on the in-memory mesh; over TCP the
+        // bytes were just deserialized and are unique, so they move into the
+        // decoder's buffer, and the arrays reference them instead of a copy.
+        let ipc = Arc::try_unwrap(env.ipc_bytes).unwrap_or_else(|shared| (*shared).clone());
+        // `arrow_ipc` can panic on corrupt buffer spans, so isolate decoding
+        // inside `catch_unwind` before mutating inbox or dedup state.
         let (batches, total_rows) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> SaciResult<(Vec<RecordBatch>, u32)> {
-                let reader = StreamReader::try_new(Cursor::new(env.ipc_bytes.as_slice()), None)
-                    .map_err(|e| {
-                        SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
-                    })?;
+                if ipc.is_empty() {
+                    return Err(SaciError::generic(
+                        "exchange ingest IPC stream decode failed: empty payload",
+                    ));
+                }
+                let mut buf = Buffer::from_vec(ipc);
+                let mut decoder = StreamDecoder::new();
                 let mut batches = Vec::new();
                 let mut total_rows: u32 = 0;
-                for item in reader {
-                    let batch = item.map_err(|e| {
-                        SaciError::generic(format!("exchange ingest IPC batch decode failed: {e}"))
-                    })?;
-                    if batch.num_rows() > 0 {
-                        total_rows = total_rows.saturating_add(batch.num_rows() as u32);
-                        batches.push(batch);
+                while !buf.is_empty() {
+                    match decoder.decode(&mut buf) {
+                        Ok(Some(batch)) => {
+                            if batch.num_rows() > 0 {
+                                total_rows = total_rows.saturating_add(batch.num_rows() as u32);
+                                batches.push(batch);
+                            }
+                        }
+                        // The end-of-stream marker, which the encoder always
+                        // writes last, or an exhausted buffer.
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(SaciError::generic(format!(
+                                "exchange ingest IPC batch decode failed: {e}"
+                            )));
+                        }
                     }
                 }
+                decoder.finish().map_err(|e| {
+                    SaciError::generic(format!("exchange ingest IPC stream decode failed: {e}"))
+                })?;
                 Ok((batches, total_rows))
             },
         ))
@@ -1046,7 +1065,7 @@ impl ExchangeRouter {
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(0);
             }
-            inbox.try_push_all(batches, env.ipc_bytes.len())?;
+            inbox.try_push_all(batches, byte_len)?;
             // One entry per `(sender, workflow)`: a restarted sender's old
             // epoch never sends again.
             let (sender, epoch, workflow) = &sender_key;
@@ -1067,7 +1086,7 @@ impl ExchangeRouter {
             .fetch_add(u64::from(total_rows), Ordering::Relaxed);
         self.stats
             .bytes_received
-            .fetch_add(byte_len, Ordering::Relaxed);
+            .fetch_add(byte_len as u64, Ordering::Relaxed);
         Ok(total_rows)
     }
 
@@ -1103,9 +1122,6 @@ impl ExchangeRouter {
         batch: &RecordBatch,
         mode: &PartitionMode,
     ) -> SaciResult<()> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
         let key = ExchangeKey::new(workflow_id, stage_id, component);
         let ring = self.ring();
         let queued = self.route(&key, mode, batch, &ring)?;
@@ -1128,7 +1144,7 @@ impl ExchangeRouter {
         type Chunks = Vec<(RecordBatch, Arc<Vec<u8>>)>;
         enum Routed {
             Local(RecordBatch),
-            Remote(u64, u32, Chunks),
+            Remote(u64, Chunks),
         }
 
         let width = ring.members.len().max(1) as u32;
@@ -1152,14 +1168,14 @@ impl ExchangeRouter {
             } else {
                 self.encode_chunks(&part)?
             };
-            routed.push(Routed::Remote(target, ordinal, chunks));
+            routed.push(Routed::Remote(target, chunks));
         }
 
         let mut queued = Vec::new();
         for slice in routed {
             match slice {
                 Routed::Local(part) => self.push_local(key, part),
-                Routed::Remote(target, ordinal, chunks) => {
+                Routed::Remote(target, chunks) => {
                     queued.extend(chunks.into_iter().map(|(chunk, ipc_bytes)| {
                         (
                             target,
@@ -1167,7 +1183,6 @@ impl ExchangeRouter {
                                 key: key.clone(),
                                 mode: mode.clone(),
                                 batch: chunk,
-                                target_ordinal: ordinal,
                                 ring_hash: ring.hash,
                                 sequence: 0,
                                 ipc_bytes,
@@ -1262,7 +1277,7 @@ impl ExchangeRouter {
             for (target, queue) in targets.iter_mut() {
                 all.extend(queue.entries.drain(..).map(|entry| (*target, entry)));
             }
-            targets.retain(|_, queue| !queue.entries.is_empty());
+            targets.retain(|_, queue| queue.in_flight || !queue.entries.is_empty());
             all
         };
         if drained.is_empty() {
@@ -1321,38 +1336,81 @@ impl ExchangeRouter {
     ///
     /// Entries built under an old ring are re-partitioned first. Targets are
     /// sent to concurrently and each target's queue strictly in order; a
-    /// failed send stops that target for this call and backs it off. Never
+    /// failed send stops that target for this call and backs it off. A target
+    /// another call is already sending to is left to that call, so one frozen
+    /// peer holds back no other target and each queue has one sender. Never
     /// holds the outbox lock across a send.
     pub async fn flush_outbox(&self, workflow_id: &str) -> usize {
         self.reroute_stale(workflow_id);
         let ring = self.ring();
         let now = Instant::now();
-        let due: Vec<(u64, String)> = {
-            let outbox = self.lock_outbox();
+        let due: Vec<(u64, String, InFlight<'_>)> = {
+            let mut outbox = self.lock_outbox();
             outbox
-                .get(workflow_id)
+                .get_mut(workflow_id)
                 .map(|targets| {
                     targets
-                        .iter()
+                        .iter_mut()
                         .filter(|(_, q)| {
-                            !q.entries.is_empty() && q.next_attempt.is_none_or(|at| at <= now)
+                            !q.in_flight
+                                && !q.entries.is_empty()
+                                && q.next_attempt.is_none_or(|at| at <= now)
                         })
-                        .filter_map(|(target, _)| {
-                            ring.addr(*target).map(|addr| (*target, addr.to_string()))
+                        .filter_map(|(target, q)| {
+                            ring.addr(*target).map(|addr| {
+                                q.in_flight = true;
+                                let guard = InFlight {
+                                    router: self,
+                                    workflow_id,
+                                    target: *target,
+                                };
+                                (*target, addr.to_string(), guard)
+                            })
                         })
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        join_all(
-            due.iter()
-                .map(|(target, addr)| self.flush_target(workflow_id, *target, addr, ring.hash)),
-        )
+        join_all(due.into_iter().map(|(target, addr, in_flight)| {
+            self.flush_target(workflow_id, target, addr, ring.hash, in_flight)
+        }))
         .await;
         self.outbox_entries(workflow_id)
     }
 
-    async fn flush_target(&self, workflow_id: &str, target: u64, addr: &str, ring_hash: u64) {
+    /// Whether [`flush_outbox`](Self::flush_outbox) would send something now:
+    /// a target in the ring with queued entries that is neither being sent
+    /// to nor backing off, or entries queued under an older ring, which a
+    /// flush re-partitions first.
+    #[must_use]
+    pub fn has_flushable(&self, workflow_id: &str) -> bool {
+        // Lock order: `ring`, then `outbox`.
+        let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let outbox = self.lock_outbox();
+        outbox.get(workflow_id).is_some_and(|targets| {
+            targets.iter().any(|(target, q)| {
+                // A queue is in ring order, so a stale entry is at its head.
+                q.entries
+                    .front()
+                    .is_some_and(|head| head.ring_hash != ring.hash)
+                    || (!q.in_flight
+                        && !q.entries.is_empty()
+                        && q.next_attempt.is_none_or(|at| at <= now)
+                        && ring.contains(*target))
+            })
+        })
+    }
+
+    async fn flush_target(
+        &self,
+        workflow_id: &str,
+        target: u64,
+        addr: String,
+        ring_hash: u64,
+        _in_flight: InFlight<'_>,
+    ) {
+        let addr = addr.as_str();
         loop {
             // The head stays queued until its send is acknowledged, so a
             // dropped future loses nothing; the receiver drops a resent copy
@@ -1378,7 +1436,6 @@ impl ExchangeRouter {
                 source_node_id: self.node_id,
                 sender_epoch: self.epoch,
                 ring_hash: entry.ring_hash,
-                target_ordinal: entry.target_ordinal,
                 sequence: entry.sequence,
                 ipc_bytes: Arc::clone(&entry.ipc_bytes),
             };
@@ -1502,6 +1559,28 @@ impl ExchangeRouter {
     }
 }
 
+/// Holds one target's `in_flight` flag for the length of its `flush_target`,
+/// and clears it however that ends: a flush dropped mid-send frees the target
+/// for the next flush.
+struct InFlight<'a> {
+    router: &'a ExchangeRouter,
+    workflow_id: &'a str,
+    target: u64,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self
+            .router
+            .lock_outbox()
+            .get_mut(self.workflow_id)
+            .and_then(|targets| targets.get_mut(&self.target))
+        {
+            queue.in_flight = false;
+        }
+    }
+}
+
 /// Encode `batch` into one or more Arrow IPC stream payloads each bounded by
 /// `max_bytes`, completely independent of Raft's 1 MiB
 /// [`MAX_LOG_ENTRY_BYTES`](super::MAX_LOG_ENTRY_BYTES) cap.
@@ -1525,6 +1604,11 @@ pub fn split_batch_for_frame(
     if n_rows == 0 {
         return Ok(Vec::new());
     }
+    // The writer sends a slice's whole dictionary, so a dictionary holding
+    // more values than the batch has rows is compacted before the batch is
+    // measured or encoded.
+    let compacted = compact_dictionaries(batch, true)?;
+    let batch = compacted.as_ref().unwrap_or(batch);
     let est_bytes: usize = batch
         .columns()
         .iter()
@@ -1557,10 +1641,12 @@ fn split_slice_halving(
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    let pre = compact_dictionaries(batch, true)?;
+    let batch = pre.as_ref().unwrap_or(batch);
     let mut ipc = encode_batch_ipc(batch)?;
     let mut compacted = None;
     if ipc.len() > max_bytes
-        && let Some(smaller) = compact_dictionaries(batch)?
+        && let Some(smaller) = compact_dictionaries(batch, false)?
     {
         ipc = encode_batch_ipc(&smaller)?;
         compacted = Some(smaller);
@@ -1577,27 +1663,36 @@ fn split_slice_halving(
     Ok(out)
 }
 
-/// Rebuild every top-level dictionary column of `batch` holding values its
-/// rows do not reference, keeping only the referenced ones. The IPC writer
-/// sends a slice's whole dictionary, so a slice of a large dictionary column
-/// encodes far larger than its rows.
+/// Rebuild the top-level dictionary columns of `batch` that hold values its
+/// rows do not reference, keeping only the referenced ones; with
+/// `oversized_only`, only the columns whose dictionary has more values than
+/// the batch has rows, which cannot all be referenced. The IPC writer sends a
+/// slice's whole dictionary, so a slice of a large dictionary column encodes
+/// far larger than its rows.
 ///
 /// Returns `None` when no dictionary column shrinks. A column the garbage
 /// collector refuses is kept as it is.
-fn compact_dictionaries(batch: &RecordBatch) -> SaciResult<Option<RecordBatch>> {
+fn compact_dictionaries(
+    batch: &RecordBatch,
+    oversized_only: bool,
+) -> SaciResult<Option<RecordBatch>> {
+    use arrow_array::Array as _;
     use arrow_array::cast::AsArray;
 
     let mut changed = false;
     let mut columns = Vec::with_capacity(batch.num_columns());
     for column in batch.columns() {
-        let compacted = column.as_any_dictionary_opt().and_then(|dict| {
-            arrow_select::dictionary::garbage_collect_any_dictionary(dict)
-                .ok()
-                .filter(|gc| {
-                    gc.as_any_dictionary_opt()
-                        .is_some_and(|d| d.values().len() < dict.values().len())
-                })
-        });
+        let compacted = column
+            .as_any_dictionary_opt()
+            .filter(|dict| !oversized_only || dict.values().len() > dict.len())
+            .and_then(|dict| {
+                arrow_select::dictionary::garbage_collect_any_dictionary(dict)
+                    .ok()
+                    .filter(|gc| {
+                        gc.as_any_dictionary_opt()
+                            .is_some_and(|d| d.values().len() < dict.values().len())
+                    })
+            });
         match compacted {
             Some(gc) => {
                 changed = true;
@@ -1641,6 +1736,10 @@ pub fn encode_batch_ipc(batch: &RecordBatch) -> SaciResult<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use arrow_ipc::reader::StreamReader;
+
     use super::*;
     use arrow_array::{ArrayRef, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
@@ -1710,7 +1809,6 @@ mod tests {
             source_node_id: from.node_id(),
             sender_epoch: from.epoch,
             ring_hash: from.ring_hash(),
-            target_ordinal: 0,
             sequence,
             ipc_bytes: Arc::new(ipc_bytes),
         }
@@ -2009,7 +2107,6 @@ mod tests {
             source_node_id: 1,
             sender_epoch: 3,
             ring_hash: 4,
-            target_ordinal: 0,
             sequence: 7,
             ipc_bytes: Arc::new(raw.clone()),
         };
@@ -2675,5 +2772,218 @@ mod tests {
             vals(&routers[2].inbox("wf", "ex", "Order").drain()),
             (0..6).collect::<Vec<_>>()
         );
+    }
+
+    /// Delivers through `inner` except to `frozen`, whose sends never answer;
+    /// counts the sends that reached `frozen`.
+    struct FreezeSender {
+        inner: Arc<dyn ExchangePeerSender>,
+        frozen: u64,
+        frozen_sends: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExchangePeerSender for FreezeSender {
+        async fn send_exchange(
+            &self,
+            target_node_id: u64,
+            target_addr: &str,
+            env: ExchangeEnvelope,
+        ) -> SaciResult<u32> {
+            if target_node_id == self.frozen {
+                self.frozen_sends.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.inner
+                .send_exchange(target_node_id, target_addr, env)
+                .await
+        }
+    }
+
+    /// The `val`s of `batch` that `mode` over `width` partitions gives `ordinal`.
+    fn vals_for_ordinal(batch: &RecordBatch, width: u32, ordinal: u32) -> Vec<i64> {
+        let parts = partition_batch(batch, &hash_by_key(), width, 0).unwrap();
+        vals(
+            &parts
+                .into_iter()
+                .filter(|(ord, _)| *ord == ordinal)
+                .map(|(_, part)| part)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A flush that is stuck sending to a frozen peer does not stop a second
+    /// flush from serving the idle peers, and the second one leaves the
+    /// frozen peer's queue to the first: one sender per target.
+    #[tokio::test]
+    async fn a_second_flush_serves_idle_targets_while_a_frozen_peer_is_in_flight() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2, 3]);
+        let r3 = mesh.add_router(3, ring.clone());
+        let sender = Arc::new(FreezeSender {
+            inner: Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>,
+            frozen: 2,
+            frozen_sends: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let r1 = mesh.add_router_with_sender(
+            1,
+            ring,
+            Arc::clone(&sender) as Arc<dyn ExchangePeerSender>,
+        );
+        r1.register_workflow("wf");
+        r3.register_workflow("wf");
+
+        let first = make_large_batch(64, 8);
+        let second = RecordBatch::try_new(
+            first.schema(),
+            vec![
+                Arc::clone(first.column(0)),
+                Arc::clone(first.column(1)),
+                Arc::new(Int64Array::from((64..128).collect::<Vec<i64>>())) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let first_for_3 = vals_for_ordinal(&first, 3, 2);
+        let second_for_3 = vals_for_ordinal(&second, 3, 2);
+        assert!(!first_for_3.is_empty() && !second_for_3.is_empty());
+
+        r1.enqueue_partitioned("wf", "ex", "Order", &first, &hash_by_key())
+            .unwrap();
+        let stuck = {
+            let r1 = Arc::clone(&r1);
+            tokio::spawn(async move { r1.flush_outbox("wf").await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.frozen_sends.load(Ordering::SeqCst) == 0
+            || r3.pending_rows("wf") < first_for_3.len()
+        {
+            assert!(Instant::now() < deadline, "the first flush never got stuck");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        r1.enqueue_partitioned("wf", "ex", "Order", &second, &hash_by_key())
+            .unwrap();
+        let left = tokio::time::timeout(Duration::from_secs(2), r1.flush_outbox("wf"))
+            .await
+            .expect("a flush returns while one peer is frozen");
+        assert!(left > 0, "the frozen peer's entries stay queued");
+        assert_eq!(
+            sender.frozen_sends.load(Ordering::SeqCst),
+            1,
+            "the frozen peer has one sender"
+        );
+        let mut expected = first_for_3;
+        expected.extend(second_for_3);
+        expected.sort_unstable();
+        assert_eq!(vals(&r3.inbox("wf", "ex", "Order").drain()), expected);
+        stuck.abort();
+    }
+
+    /// `has_flushable` is true for an idle target with queued entries, false
+    /// while its send is in flight and while the target backs off.
+    #[tokio::test]
+    async fn has_flushable_follows_the_idle_due_targets() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let sender = Arc::new(FreezeSender {
+            inner: Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>,
+            frozen: 2,
+            frozen_sends: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let r1 = mesh.add_router_with_sender(
+            1,
+            ring,
+            Arc::clone(&sender) as Arc<dyn ExchangePeerSender>,
+        );
+        r1.register_workflow("wf");
+        assert!(!r1.has_flushable("wf"), "nothing queued");
+        r1.enqueue_partitioned(
+            "wf",
+            "ex",
+            "Order",
+            &make_large_batch(64, 8),
+            &hash_by_key(),
+        )
+        .unwrap();
+        assert!(r1.has_flushable("wf"));
+        let stuck = {
+            let r1 = Arc::clone(&r1);
+            tokio::spawn(async move { r1.flush_outbox("wf").await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.frozen_sends.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the flush never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!r1.has_flushable("wf"), "the only target is being sent to");
+        stuck.abort();
+        let _ = stuck.await;
+        assert!(
+            r1.has_flushable("wf"),
+            "an aborted flush releases its target"
+        );
+    }
+
+    /// A slice of a large dictionary column encodes only the values its rows
+    /// use, also when it is far below the chunk size.
+    #[test]
+    fn a_slice_of_a_large_dictionary_encodes_only_the_values_its_rows_use() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, Int32Array};
+
+        let values = StringArray::from_iter_values((0..10_000).map(|i| format!("value-{i:0>56}")));
+        let keys = Int32Array::from_iter_values(0..10_000);
+        let column: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            column.data_type().clone(),
+            false,
+        )]));
+        let part = RecordBatch::try_new(schema, vec![column])
+            .unwrap()
+            .slice(0, 100);
+
+        let whole_dictionary = encode_batch_ipc(&part).unwrap().len();
+        assert!(
+            whole_dictionary > 500_000,
+            "the writer sends the whole dictionary: {whole_dictionary}"
+        );
+        let chunks = split_batch_for_frame(&part, DEFAULT_EXCHANGE_CHUNK_BYTES).unwrap();
+        assert_eq!(chunks.len(), 1);
+        let (chunk, ipc) = &chunks[0];
+        assert!(
+            ipc.len() * 20 < whole_dictionary,
+            "{} bytes for 100 rows of a {whole_dictionary} byte dictionary",
+            ipc.len()
+        );
+        let decoded: Vec<RecordBatch> = StreamReader::try_new(Cursor::new(ipc.as_slice()), None)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(&decoded[0], chunk);
+        assert_eq!(decoded[0].num_rows(), 100);
+    }
+
+    /// A hash key the batch lacks is refused whether or not the batch has
+    /// rows, so a misconfigured exchange fails on its first empty batch too.
+    #[test]
+    fn empty_batch_with_missing_hash_key_is_refused() {
+        let mesh = InMemoryExchangeMesh::new();
+        let r1 = mesh.add_router(1, members(&[1, 2]));
+        r1.register_workflow("wf");
+        let empty = make_large_batch(0, 4);
+        let missing = PartitionMode::Hash {
+            keys: vec!["nope".to_string()],
+        };
+
+        let err = r1
+            .enqueue_partitioned("wf", "ex", "Order", &empty, &missing)
+            .expect_err("the missing key is refused on an empty batch");
+        assert!(err.to_string().contains("nope"), "{err}");
+        r1.enqueue_partitioned("wf", "ex", "Order", &empty, &hash_by_key())
+            .expect("an empty batch with its key is a no-op");
+        assert_eq!(r1.outbox_entries("wf"), 0);
     }
 }

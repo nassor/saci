@@ -405,7 +405,14 @@ pub(crate) fn apply_ack_claim(
                 message: format!("claim {claim_id} not found"),
             },
             Some(mut record) => {
-                if record.status != ClaimStatus::Claimed {
+                if record.status == ClaimStatus::Completed
+                    && record.instance_id == *instance_id.as_bytes()
+                {
+                    // A retried ack whose first copy already committed: a
+                    // forwarded proposal can be applied twice across an
+                    // election, and the answer must not turn into a failure.
+                    ConsensusResponse::ClaimAcked
+                } else if record.status != ClaimStatus::Claimed {
                     ConsensusResponse::Error {
                         message: format!("claim {claim_id} not in Claimed state"),
                     }
@@ -988,6 +995,43 @@ mod tests {
     };
     use crate::distributed::consensus::state_machine::{apply, read_claim};
     use crate::distributed::consensus::types::ConsensusCommand;
+
+    /// A second `AckClaim` of a claim its own instance already completed
+    /// answers `ClaimAcked` and changes nothing, so a runner that retries an
+    /// ack through an election, whose first copy committed, is not failed.
+    /// Another instance's ack of the same claim stays refused.
+    #[test]
+    fn ack_claim_twice_answers_acked_both_times() {
+        let (db, _path) = temp_db();
+        let (claim_id, instance_id) = seed_claimed_guard(&db);
+        let ack = |instance_id: uuid::Uuid| {
+            apply(
+                &db,
+                ConsensusCommand::AckClaim {
+                    claim_id,
+                    instance_id,
+                },
+            )
+            .unwrap()
+        };
+
+        assert!(matches!(ack(instance_id), ConsensusResponse::ClaimAcked));
+        let completed = read_claim(&db, claim_id).unwrap().unwrap();
+        assert!(
+            matches!(ack(instance_id), ConsensusResponse::ClaimAcked),
+            "the repeated ack is idempotent"
+        );
+        let after = read_claim(&db, claim_id).unwrap().unwrap();
+        assert_eq!(after.status, completed.status);
+        assert_eq!(after.lease_expires_at, completed.lease_expires_at);
+
+        match ack(uuid::Uuid::now_v7()) {
+            ConsensusResponse::Error { message } => {
+                assert!(message.contains("not in Claimed state"), "{message}");
+            }
+            other => panic!("another instance's ack must be refused, got {other:?}"),
+        }
+    }
 
     /// An ack committed while a rebalance waits for the write lock is not
     /// overwritten by the claim record the rebalance read before it.

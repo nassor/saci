@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_avro::schema::AvroSchema;
 use reqwest::Method;
@@ -35,6 +35,51 @@ impl SchemaRegistryKind {
             other => Err(SaciError::configuration(format!(
                 "avro: unknown registry_kind '{other}'; expected confluent, apicurio or glue"
             ))),
+        }
+    }
+}
+
+/// Which id space an Apicurio payload carries.
+///
+/// Apicurio numbers the same schema twice: a `globalId` per artifact version
+/// and a `contentId` per distinct content. Both start at 1, so an id alone
+/// does not say which space it is in; the configuration has to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApicurioIdKind {
+    /// `globalId`, resolved at `/ids/globalIds/{id}`: what the registry
+    /// returns for a registered version and what this codec writes.
+    #[default]
+    Global,
+    /// `contentId`, resolved at `/ids/contentIds/{id}`: what the Apicurio
+    /// serdes write under `use-id=contentId`.
+    Content,
+}
+
+impl ApicurioIdKind {
+    /// Parse an id kind string (`global`, `content`).
+    pub(crate) fn from_name(raw: &str) -> Result<Self, SaciError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" => Ok(Self::Global),
+            "content" => Ok(Self::Content),
+            other => Err(SaciError::configuration(format!(
+                "avro: unknown apicurio_id_kind '{other}'; expected global or content"
+            ))),
+        }
+    }
+
+    /// The `/ids/{segment}/{id}` path segment that resolves this kind.
+    fn path_segment(self) -> &'static str {
+        match self {
+            Self::Global => "globalIds",
+            Self::Content => "contentIds",
+        }
+    }
+
+    /// The field of a registration response that carries this kind of id.
+    fn response_field(self) -> &'static str {
+        match self {
+            Self::Global => "globalId",
+            Self::Content => "contentId",
         }
     }
 }
@@ -166,6 +211,9 @@ pub struct SchemaRegistryConfig {
     pub apicurio_group: String,
     /// When `true`, Apicurio frames 8-byte global/content IDs (`0x00` + 8-byte BE u64).
     pub apicurio_eight_byte_id: bool,
+    /// Which Apicurio id space payloads carry and lookups resolve
+    /// ([`ApicurioIdKind::Global`] by default).
+    pub apicurio_id_kind: ApicurioIdKind,
     /// AWS Glue registry name (`"default-registry"` by default).
     pub glue_registry_name: String,
     /// AWS Glue schema name (defaults to `subject` if unset).
@@ -183,6 +231,7 @@ impl Default for SchemaRegistryConfig {
             auth: RegistryAuth::None,
             apicurio_group: "default".to_string(),
             apicurio_eight_byte_id: false,
+            apicurio_id_kind: ApicurioIdKind::Global,
             glue_registry_name: "default-registry".to_string(),
             glue_schema_name: None,
         }
@@ -256,6 +305,12 @@ impl SchemaRegistryConfig {
     /// Toggle Apicurio 8-byte global/content ID wire framing.
     pub fn with_apicurio_eight_byte_id(mut self, eight_byte: bool) -> Self {
         self.apicurio_eight_byte_id = eight_byte;
+        self
+    }
+
+    /// Choose the Apicurio id space payloads carry and lookups resolve.
+    pub fn with_apicurio_id_kind(mut self, kind: ApicurioIdKind) -> Self {
+        self.apicurio_id_kind = kind;
         self
     }
 
@@ -522,17 +577,66 @@ fn avro_type_compatible(writer: &Value, reader: &Value) -> bool {
     false
 }
 
+/// How long a failed schema lookup is remembered, so a registry outage or an
+/// unknown id costs one request per id rather than one per message.
+const REGISTRY_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
+/// The most failed lookups remembered at once. Ids come off the wire, so the
+/// memory must not grow with them.
+const NEGATIVE_CACHE_CAPACITY: usize = 1024;
+
+/// A schema id in whichever space a payload carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LookupKey {
+    Id32(u32),
+    Id64(u64),
+    Glue(Uuid),
+}
+
+/// The current-thread Tokio runtime that drives registry requests.
+///
+/// A codec is dropped wherever its last owner is, often inside async code, and
+/// dropping a runtime there panics, so the runtime shuts down without waiting.
+#[derive(Debug)]
+struct Driver(Option<tokio::runtime::Runtime>);
+
+impl Driver {
+    fn new() -> std::io::Result<Self> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|runtime| Self(Some(runtime)))
+    }
+
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.0
+            .as_ref()
+            .expect("the runtime is taken only when the driver drops")
+            .block_on(future)
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// Thread-safe client communicating with Confluent, Apicurio, or AWS Glue Schema
 /// Registry, with in-memory ID -> [`AvroSchema`] and schema -> ID caches.
 #[derive(Debug)]
 pub(crate) struct SchemaRegistryClient {
     config: SchemaRegistryConfig,
     http: reqwest::Client,
-    rt: Arc<Mutex<tokio::runtime::Runtime>>,
+    rt: Mutex<Driver>,
     id32_cache: RwLock<HashMap<u32, Arc<AvroSchema>>>,
     id64_cache: RwLock<HashMap<u64, Arc<AvroSchema>>>,
     uuid_cache: RwLock<HashMap<Uuid, Arc<AvroSchema>>>,
     write_cache: RwLock<HashMap<String, RegistrySchemaId>>,
+    /// Lookups that failed within [`REGISTRY_NEGATIVE_TTL`], with their error.
+    negative: Mutex<HashMap<LookupKey, (Instant, SaciError)>>,
 }
 
 impl SchemaRegistryClient {
@@ -546,30 +650,65 @@ impl SchemaRegistryClient {
             ));
         }
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| {
                 SaciError::generic(format!("avro registry: HTTP client init failed: {e}"))
             })?;
-        let rt = Arc::new(Mutex::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| SaciError::generic(format!("avro registry runtime build: {e}")))?,
-        ));
+        let rt = Driver::new()
+            .map_err(|e| SaciError::generic(format!("avro registry runtime build: {e}")))?;
         Ok(Self {
             config,
             http,
-            rt,
+            rt: Mutex::new(rt),
             id32_cache: RwLock::new(HashMap::new()),
             id64_cache: RwLock::new(HashMap::new()),
             uuid_cache: RwLock::new(HashMap::new()),
             write_cache: RwLock::new(HashMap::new()),
+            negative: Mutex::new(HashMap::new()),
         })
     }
 
     pub(crate) fn config(&self) -> &SchemaRegistryConfig {
         &self.config
+    }
+
+    /// Run one uncached lookup behind the negative cache: a lookup that failed
+    /// within [`REGISTRY_NEGATIVE_TTL`] answers with that same error and no
+    /// request.
+    fn lookup(
+        &self,
+        key: LookupKey,
+        fetch: impl FnOnce() -> Result<String, SaciError>,
+    ) -> Result<Arc<AvroSchema>, SaciError> {
+        {
+            let failures = self
+                .negative
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, error)) = failures.get(&key)
+                && at.elapsed() < REGISTRY_NEGATIVE_TTL
+            {
+                return Err(error.clone());
+            }
+        }
+        match fetch() {
+            Ok(schema_json) => Ok(Arc::new(AvroSchema::new(schema_json))),
+            Err(error) => {
+                let mut failures = self
+                    .negative
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if failures.len() >= NEGATIVE_CACHE_CAPACITY {
+                    failures.retain(|_, (at, _)| at.elapsed() < REGISTRY_NEGATIVE_TTL);
+                }
+                if failures.len() < NEGATIVE_CACHE_CAPACITY {
+                    failures.insert(key, (Instant::now(), error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Fetch the Avro writer schema identified by a 32-bit registry id
@@ -580,7 +719,7 @@ impl SchemaRegistryClient {
         {
             return Ok(Arc::clone(cached));
         }
-        let schema_json = match self.config.kind {
+        let parsed = self.lookup(LookupKey::Id32(id), || match self.config.kind {
             SchemaRegistryKind::Confluent => {
                 let url = format!("{}/schemas/ids/{id}", self.config.endpoint);
                 let body = self.send_json(Method::GET, &url, None, &[])?;
@@ -590,21 +729,18 @@ impl SchemaRegistryClient {
                 parsed
                     .get("schema")
                     .and_then(Value::as_str)
+                    .map(str::to_string)
                     .ok_or_else(|| {
                         SaciError::generic(format!(
                             "avro registry: Confluent /schemas/ids/{id} missing 'schema' field"
                         ))
-                    })?
-                    .to_string()
+                    })
             }
-            SchemaRegistryKind::Apicurio => self.fetch_apicurio_raw(u64::from(id))?,
-            SchemaRegistryKind::Glue => {
-                return Err(SaciError::configuration(
-                    "avro registry: AWS Glue uses 18-byte UUID headers, not 32-bit schema IDs",
-                ));
-            }
-        };
-        let parsed = Arc::new(AvroSchema::new(schema_json));
+            SchemaRegistryKind::Apicurio => self.fetch_apicurio_raw(u64::from(id)),
+            SchemaRegistryKind::Glue => Err(SaciError::configuration(
+                "avro registry: AWS Glue uses 18-byte UUID headers, not 32-bit schema IDs",
+            )),
+        })?;
         if let Ok(mut guard) = self.id32_cache.write() {
             guard.insert(id, Arc::clone(&parsed));
         }
@@ -618,13 +754,14 @@ impl SchemaRegistryClient {
         {
             return Ok(Arc::clone(cached));
         }
-        if self.config.kind != SchemaRegistryKind::Apicurio {
-            return Err(SaciError::configuration(
-                "avro registry: 8-byte schema IDs require registry_kind='apicurio'",
-            ));
-        }
-        let schema_json = self.fetch_apicurio_raw(id)?;
-        let parsed = Arc::new(AvroSchema::new(schema_json));
+        let parsed = self.lookup(LookupKey::Id64(id), || {
+            if self.config.kind != SchemaRegistryKind::Apicurio {
+                return Err(SaciError::configuration(
+                    "avro registry: 8-byte schema IDs require registry_kind='apicurio'",
+                ));
+            }
+            self.fetch_apicurio_raw(id)
+        })?;
         if let Ok(mut guard) = self.id64_cache.write() {
             guard.insert(id, Arc::clone(&parsed));
         }
@@ -638,30 +775,31 @@ impl SchemaRegistryClient {
         {
             return Ok(Arc::clone(cached));
         }
-        if self.config.kind != SchemaRegistryKind::Glue {
-            return Err(SaciError::configuration(
-                "avro registry: Glue 18-byte headers require registry_kind='glue'",
-            ));
-        }
-        let payload = json!({ "SchemaVersionId": uuid.to_string() });
-        let body = self.send_glue("AWSGlue.GetSchemaVersion", &payload)?;
-        let parsed: Value = serde_json::from_str(&body).map_err(|e| {
-            SaciError::generic(format!("avro registry: invalid Glue response JSON: {e}"))
+        let parsed = self.lookup(LookupKey::Glue(uuid), || {
+            if self.config.kind != SchemaRegistryKind::Glue {
+                return Err(SaciError::configuration(
+                    "avro registry: Glue 18-byte headers require registry_kind='glue'",
+                ));
+            }
+            let payload = json!({ "SchemaVersionId": uuid.to_string() });
+            let body = self.send_glue("AWSGlue.GetSchemaVersion", &payload)?;
+            let parsed: Value = serde_json::from_str(&body).map_err(|e| {
+                SaciError::generic(format!("avro registry: invalid Glue response JSON: {e}"))
+            })?;
+            parsed
+                .get("SchemaDefinition")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    SaciError::generic(format!(
+                        "avro registry: Glue GetSchemaVersion({uuid}) missing 'SchemaDefinition'"
+                    ))
+                })
         })?;
-        let schema_json = parsed
-            .get("SchemaDefinition")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                SaciError::generic(format!(
-                    "avro registry: Glue GetSchemaVersion({uuid}) missing 'SchemaDefinition'"
-                ))
-            })?
-            .to_string();
-        let parsed_schema = Arc::new(AvroSchema::new(schema_json));
         if let Ok(mut guard) = self.uuid_cache.write() {
-            guard.insert(uuid, Arc::clone(&parsed_schema));
+            guard.insert(uuid, Arc::clone(&parsed));
         }
-        Ok(parsed_schema)
+        Ok(parsed)
     }
 
     /// Resolve, compatibility-check, and (when `auto_register = true`) register
@@ -699,21 +837,17 @@ impl SchemaRegistryClient {
     }
 
     fn fetch_apicurio_raw(&self, id: u64) -> Result<String, SaciError> {
-        let global_url = format!(
-            "{}/apis/registry/v2/ids/globalIds/{id}",
-            self.config.endpoint
+        let url = format!(
+            "{}/apis/registry/v2/ids/{}/{id}",
+            self.config.endpoint,
+            self.config.apicurio_id_kind.path_segment()
         );
-        let body = match self.send_json(Method::GET, &global_url, None, &[]) {
-            Ok(b) => b,
-            Err(_) => {
-                let content_url = format!(
-                    "{}/apis/registry/v2/ids/contentIds/{id}",
-                    self.config.endpoint
-                );
-                self.send_json(Method::GET, &content_url, None, &[])?
-            }
-        };
-        Ok(extract_schema_text(&body))
+        Ok(extract_schema_text(&self.send_json(
+            Method::GET,
+            &url,
+            None,
+            &[],
+        )?))
     }
 
     fn resolve_confluent_write(&self, schema_json: &str) -> Result<RegistrySchemaId, SaciError> {
@@ -873,15 +1007,12 @@ impl SchemaRegistryClient {
                 "avro registry: invalid Apicurio response JSON: {e}"
             ))
         })?;
-        let raw_id = val
-            .get("globalId")
-            .or_else(|| val.get("contentId"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                SaciError::generic(
-                    "avro registry: Apicurio response missing 'globalId' or 'contentId'",
-                )
-            })?;
+        let id_field = self.config.apicurio_id_kind.response_field();
+        let raw_id = val.get(id_field).and_then(Value::as_u64).ok_or_else(|| {
+            SaciError::generic(format!(
+                "avro registry: Apicurio response missing '{id_field}'"
+            ))
+        })?;
         if self.config.apicurio_eight_byte_id {
             Ok(RegistrySchemaId::Id64(raw_id))
         } else {
@@ -1060,7 +1191,7 @@ impl SchemaRegistryClient {
         extra_headers: &[(&str, &str)],
     ) -> Result<(u16, String), SaciError> {
         let http = self.http.clone();
-        let rt = Arc::clone(&self.rt);
+        let rt = &self.rt;
         let auth = self.config.auth.clone();
         let url_owned = url.to_string();
         let headers_owned: Vec<(String, String)> = extra_headers
@@ -1068,70 +1199,95 @@ impl SchemaRegistryClient {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
 
-        // Serialize `block_on` across threads because `current_thread` Tokio runtimes
-        // panic if entered concurrently from multiple OS threads.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let rt_guard = rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    rt_guard.block_on(async move {
-                        let mut req = http.request(method.clone(), &url_owned);
-                        let has_content_type = headers_owned
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
-                        if body.is_some() && !has_content_type {
-                            req = req.header("Content-Type", "application/json");
-                        }
-                        for (k, v) in &headers_owned {
-                            req = req.header(k.as_str(), v.as_str());
-                        }
-                        match &auth {
-                            RegistryAuth::None => {}
-                            RegistryAuth::Basic { username, password } => {
-                                req = req.basic_auth(username, Some(password));
+        // `current_thread` Tokio runtimes panic if entered concurrently from several OS
+        // threads, so `block_on` calls are serialized through the driver's mutex.
+        off_worker(|| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let rt_guard = rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        rt_guard.block_on(async move {
+                            let mut req = http.request(method.clone(), &url_owned);
+                            let has_content_type = headers_owned
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+                            if body.is_some() && !has_content_type {
+                                req = req.header("Content-Type", "application/json");
                             }
-                            RegistryAuth::Bearer { token } => {
-                                req = req.bearer_auth(token);
+                            for (k, v) in &headers_owned {
+                                req = req.header(k.as_str(), v.as_str());
                             }
-                            RegistryAuth::AwsSigV4 {
-                                access_key_id,
-                                secret_access_key,
-                                session_token,
-                                region,
-                            } => {
-                                let payload = body.as_deref().unwrap_or("");
-                                let sig_headers = sign_aws_sigv4(
-                                    method.as_str(),
-                                    &url_owned,
+                            match &auth {
+                                RegistryAuth::None => {}
+                                RegistryAuth::Basic { username, password } => {
+                                    req = req.basic_auth(username, Some(password));
+                                }
+                                RegistryAuth::Bearer { token } => {
+                                    req = req.bearer_auth(token);
+                                }
+                                RegistryAuth::AwsSigV4 {
+                                    access_key_id,
+                                    secret_access_key,
+                                    session_token,
                                     region,
-                                    "glue",
-                                    payload,
-                                    &headers_owned,
-                                    access_key_id.as_deref(),
-                                    secret_access_key.as_deref(),
-                                    session_token.as_deref(),
-                                )?;
-                                for (k, v) in sig_headers {
-                                    req = req.header(k, v);
+                                } => {
+                                    let payload = body.as_deref().unwrap_or("");
+                                    let sig_headers = sign_aws_sigv4(
+                                        method.as_str(),
+                                        &url_owned,
+                                        region,
+                                        "glue",
+                                        payload,
+                                        &headers_owned,
+                                        access_key_id.as_deref(),
+                                        secret_access_key.as_deref(),
+                                        session_token.as_deref(),
+                                    )?;
+                                    for (k, v) in sig_headers {
+                                        req = req.header(k, v);
+                                    }
                                 }
                             }
-                        }
-                        if let Some(b) = body {
-                            req = req.body(b);
-                        }
-                        let resp = req.send().await.map_err(|e| {
-                            SaciError::generic(format!("avro registry HTTP error: {e}"))
-                        })?;
-                        let status = resp.status().as_u16();
-                        let text = resp.text().await.map_err(|e| {
-                            SaciError::generic(format!("avro registry body error: {e}"))
-                        })?;
-                        Ok((status, text))
+                            if let Some(b) = body {
+                                req = req.body(b);
+                            }
+                            let resp = req.send().await.map_err(|e| {
+                                SaciError::system_execution(format!(
+                                    "avro registry HTTP error: {e}"
+                                ))
+                            })?;
+                            let status = resp.status().as_u16();
+                            let text = resp.text().await.map_err(|e| {
+                                SaciError::system_execution(format!(
+                                    "avro registry body error: {e}"
+                                ))
+                            })?;
+                            // A server error is the registry being unavailable, not an answer
+                            // about the schema: the lookup is worth repeating.
+                            if status >= 500 {
+                                return Err(SaciError::system_execution(format!(
+                                    "avro registry HTTP {status} from {url_owned}: {text}"
+                                )));
+                            }
+                            Ok((status, text))
+                        })
                     })
-                })
-                .join()
-                .map_err(|_| SaciError::generic("avro registry thread panicked"))?
+                    .join()
+                    .map_err(|_| SaciError::generic("avro registry thread panicked"))?
+            })
         })
+    }
+}
+
+/// Run `blocking`, first telling a multi-thread Tokio runtime that this worker
+/// is about to block so its other tasks move to another one. On any other
+/// runtime, or none, the wait just happens.
+fn off_worker<R>(blocking: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(blocking)
+        }
+        _ => blocking(),
     }
 }
 
@@ -1275,12 +1431,61 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     hmac::sign(&signing_key, data).as_ref().to_vec()
 }
 
+/// A one-shot HTTP mock registry the codec's own tests share.
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serve `handler(method, path, body) -> (status, body)` on a loopback port
+    /// for the first twelve connections; returns the base URL and the count of
+    /// connections accepted so far.
+    pub(in crate::codec::avro) fn spawn_mock_server(
+        handler: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock registry");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(12) {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut lines = req.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let (status, resp_body) = handler(method, path, body);
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
+    use super::test_support::spawn_mock_server;
     use super::*;
 
     fn orders_v1_json() -> &'static str {
@@ -1319,42 +1524,6 @@ mod tests {
         let v2_with_default = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"long"},{"name":"extra","type":"string","default":"x"}]}"#;
         check_avro_compatibility(v2_with_default, v1, CompatibilityMode::Full)
             .expect("full compatibility passes when new field has default and existing fields stay compatible");
-    }
-
-    fn spawn_mock_server(
-        handler: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
-    ) -> (String, std::sync::Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock registry");
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = Arc::clone(&hits);
-        let handler = Arc::new(handler);
-
-        std::thread::spawn(move || {
-            for stream in listener.incoming().take(12) {
-                let Ok(mut stream) = stream else {
-                    break;
-                };
-                hits_bg.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let mut lines = req.lines();
-                let req_line = lines.next().unwrap_or("");
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                let (status, resp_body) = handler(method, path, body);
-                let reply = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(reply.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://{addr}"), hits)
     }
 
     #[test]
@@ -1686,5 +1855,162 @@ mod tests {
         });
         check_reader_writer_compat(&rec_reader_alias, &rec_writer, "backward")
             .expect("reader field alias resolves writer field and allows int->long promotion");
+    }
+
+    #[test]
+    fn a_registry_outage_is_a_retryable_error() {
+        // 503: the registry answered that it is unavailable.
+        let (endpoint, _) = spawn_mock_server(|_, _, _| (503, "{}".to_string()));
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        let err = client
+            .fetch_schema_by_id32(3)
+            .expect_err("503 is an outage, not a schema");
+        assert!(err.is_retryable(), "got: {err}");
+
+        // Nothing listens: the transport itself fails.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(dead)).unwrap();
+        let err = client
+            .fetch_schema_by_id32(3)
+            .expect_err("a refused connection is an outage");
+        assert!(err.is_retryable(), "got: {err}");
+    }
+
+    #[test]
+    fn an_unknown_schema_id_is_not_retryable() {
+        let (endpoint, _) =
+            spawn_mock_server(|_, _, _| (404, r#"{"error_code":40403}"#.to_string()));
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        let err = client
+            .fetch_schema_by_id32(3)
+            .expect_err("the registry has no such id");
+        assert!(!err.is_retryable(), "got: {err}");
+        assert!(err.message().contains("404"), "got: {err}");
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_repeated_within_the_negative_ttl() {
+        let (endpoint, hits) = spawn_mock_server(|_, _, _| (503, "{}".to_string()));
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        for _ in 0..2 {
+            let err = client.fetch_schema_by_id32(5).expect_err("503");
+            assert!(
+                err.is_retryable(),
+                "a cached failure stays retryable: {err}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the second lookup must be answered from the negative cache"
+        );
+        client
+            .fetch_schema_by_id32(6)
+            .expect_err("another id is looked up on its own");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_inside_a_multi_thread_runtime_completes() {
+        let v1 = serde_json::to_string(orders_v1_json()).unwrap();
+        let (endpoint, _) =
+            spawn_mock_server(move |_, _, _| (200, format!(r#"{{"schema":{v1}}}"#)));
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        client.fetch_schema_by_id32(1).expect("fetch");
+    }
+
+    #[tokio::test]
+    async fn a_lookup_inside_a_current_thread_runtime_completes() {
+        let v1 = serde_json::to_string(orders_v1_json()).unwrap();
+        let (endpoint, _) =
+            spawn_mock_server(move |_, _, _| (200, format!(r#"{{"schema":{v1}}}"#)));
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        client.fetch_schema_by_id32(1).expect("fetch");
+    }
+
+    #[test]
+    fn an_apicurio_lookup_that_fails_is_not_retried_in_the_content_id_space() {
+        let (endpoint, hits) = spawn_mock_server(|method, path, _| match (method, path) {
+            ("GET", "/apis/registry/v2/ids/contentIds/7") => (200, orders_v1_json().to_string()),
+            _ => (404, "{}".to_string()),
+        });
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::apicurio(endpoint)).unwrap();
+        client
+            .fetch_schema_by_id32(7)
+            .expect_err("no schema has globalId 7");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "one request, to the globalIds endpoint only"
+        );
+    }
+
+    #[test]
+    fn apicurio_resolves_ids_in_the_configured_space() {
+        let requested: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&requested);
+        let (endpoint, _) = spawn_mock_server(move |method, path, _| {
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            match path {
+                "/apis/registry/v2/ids/globalIds/7" => (200, orders_v1_json().to_string()),
+                "/apis/registry/v2/ids/contentIds/7" => {
+                    (200, orders_v2_backward_json().to_string())
+                }
+                _ => (404, "{}".to_string()),
+            }
+        });
+        let by_default =
+            SchemaRegistryClient::new(SchemaRegistryConfig::apicurio(endpoint.clone())).unwrap();
+        let by_content = SchemaRegistryClient::new(
+            SchemaRegistryConfig::apicurio(endpoint).with_apicurio_id_kind(ApicurioIdKind::Content),
+        )
+        .unwrap();
+
+        // The same id 7 names a different schema in each space.
+        let global = by_default.fetch_schema_by_id32(7).unwrap();
+        assert_eq!(global.json_string, orders_v1_json());
+        let content = by_content.fetch_schema_by_id32(7).unwrap();
+        assert_eq!(content.json_string, orders_v2_backward_json());
+        assert_eq!(
+            *requested.lock().unwrap(),
+            [
+                "GET /apis/registry/v2/ids/globalIds/7",
+                "GET /apis/registry/v2/ids/contentIds/7"
+            ]
+        );
+    }
+
+    #[test]
+    fn apicurio_registration_returns_the_configured_kind_of_id() {
+        let (endpoint, _) =
+            spawn_mock_server(|_, _, _| (200, r#"{"globalId":9001,"contentId":42}"#.to_string()));
+        let register = |kind| {
+            SchemaRegistryClient::new(
+                SchemaRegistryConfig::apicurio(endpoint.clone())
+                    .with_subject("orders")
+                    .with_apicurio_id_kind(kind),
+            )
+            .unwrap()
+            .resolve_or_register_for_write(orders_v1_json())
+            .unwrap()
+        };
+        assert_eq!(
+            register(ApicurioIdKind::Global),
+            RegistrySchemaId::Id32(9001)
+        );
+        assert_eq!(
+            register(ApicurioIdKind::Content),
+            RegistrySchemaId::Id32(42)
+        );
+    }
+
+    #[test]
+    fn an_unknown_apicurio_id_kind_is_a_configuration_error_naming_both() {
+        let err = ApicurioIdKind::from_name("both").expect_err("not a kind");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("global"), "got: {err}");
+        assert!(err.message().contains("content"), "got: {err}");
     }
 }

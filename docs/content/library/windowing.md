@@ -82,8 +82,8 @@ The accumulator schema is versioned (`version` column, current version 1), so a 
 While `WindowedSystem` writes finalized rows for a single batch into the `WindowResults` resource,
 `WindowAggregateSystem` (exported in `saci::operators` and `saci::prelude` behind `windows`)
 writes closed windows directly to a named output `Component` across passes and retains open rows in
-`WindowAggregateState` (checkpointed automatically when registered via
-`Pipeline::state::<WindowAggregateState>()`).
+`WindowAggregateState` (kept in memory between runs when registered via
+`Pipeline::live_state::<WindowAggregateState>()`; a host that persists it asks the runtime for the bytes).
 
 ```rust,name=Stateful component-to-component windowed aggregation in Rust
 use saci::prelude::*;
@@ -107,7 +107,7 @@ let window_agg = WindowAggregateSystem::new(
 });
 
 let pipeline = Pipeline::new("windowed_sales")
-    .state::<WindowAggregateState>()
+    .live_state::<WindowAggregateState>()
     .system(window_agg);
 ```
 

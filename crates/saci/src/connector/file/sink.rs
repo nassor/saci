@@ -54,12 +54,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::codec::{BatchWriter, Codec};
-use crate::connector::compression::{FileCompression, compress_bytes};
+use crate::connector::compression::{FileCompression, compress_file};
 use crate::connector::file::FileSinkConfig;
 use crate::connector::file::config::FileRotateConfig;
 use crate::connector::partition::split_batch_by_partitions;
 use crate::connector::table_format::{
-    LocalTableStorage, TableFormatSinkConfig, commit_table_write,
+    DataFileEntry, LocalTableStorage, StagedTableFile, TableFormatKind, TableFormatSinkConfig,
+    TableSnapshot, TableWriteMode, WritePlan, blocking, commit_table_write, compute_file_stats,
+    resolve_write_plan,
 };
 use crate::error::SaciError;
 use crate::io::Sink;
@@ -114,6 +116,10 @@ struct OpenPart {
     rows: usize,
     approx_bytes: usize,
     opened_at: DateTime<Utc>,
+    /// The sequence number the first flush attempt named the file with. A flush
+    /// that was cut short may have left that file behind, so the next attempt
+    /// writes the same name and replaces it rather than adding a second copy.
+    attempt_seq: Option<u64>,
 }
 
 struct MultiFileSink {
@@ -128,7 +134,18 @@ struct MultiFileSink {
     table_format: Option<TableFormatSinkConfig>,
     open_parts: HashMap<String, OpenPart>,
     seq: u64,
-    staged_table_files: Vec<crate::connector::table_format::StagedTableFile>,
+    /// `(partition dir, rows, bytes)` the call in flight added, so a failed or
+    /// dropped call can take exactly its own slices back out.
+    in_flight: Vec<(String, usize, usize)>,
+    /// A flush that failed after another partition of the same call had
+    /// landed: the rows stay pending and the call succeeded.
+    deferred: Option<SaciError>,
+    staged_table_files: Vec<StagedTableFile>,
+    /// The table as the last commit left it, so the next one replays only what
+    /// came after.
+    table_cache: Option<TableSnapshot>,
+    /// An Iceberg sink's field ids, resolved on its first write.
+    plan: Option<WritePlan>,
     finished: bool,
 }
 
@@ -252,12 +269,14 @@ impl FileSink {
                 )));
             }
         }
-        if let Some(tf) = &table_format {
-            tf.validate("FileSink")?;
-        }
 
         let single_target_file =
             partition_by.is_empty() && rotate.is_none() && table_format.is_none();
+        if single_target_file && has_active_compression && !truncate {
+            return Err(SaciError::configuration(
+                "FileSink: compression on a single file replaces it when the sink finishes; set truncate=#true, or use partition_by or rotate to append",
+            ));
+        }
         if single_target_file && truncate && path.exists() {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -267,12 +286,18 @@ impl FileSink {
                     SaciError::generic(format!("FileSink: cannot truncate {path:?}: {e}"))
                 })?;
         }
-        let rotate = rotate.unwrap_or_else(|| FileRotateConfig {
-            max_rows: 0,
-            max_bytes: 0,
-            max_age_ms: 0,
-            prefix: "part".to_string(),
-            suffix: default_suffix_for(&codec, compression),
+        // Only a single target file flushes once, at finish.
+        let rotate = rotate.unwrap_or_else(|| {
+            if single_target_file {
+                FileRotateConfig {
+                    max_rows: 0,
+                    max_bytes: 0,
+                    max_age_ms: 0,
+                    ..FileRotateConfig::default()
+                }
+            } else {
+                FileRotateConfig::default()
+            }
         });
         let rotate = if rotate.suffix.is_empty() {
             FileRotateConfig {
@@ -282,6 +307,18 @@ impl FileSink {
         } else {
             rotate
         };
+        if let Some(tf) = &table_format {
+            let compression_active =
+                has_active_compression || compression.resolve(Some(&rotate.suffix), None).is_some();
+            tf.validate_for_sink(
+                "FileSink",
+                codec.format(),
+                compression_active,
+                include_partition_columns,
+                &schema,
+                &partition_by,
+            )?;
+        }
 
         Ok(Self {
             mode: SinkMode::Multi(Box::new(MultiFileSink {
@@ -296,7 +333,11 @@ impl FileSink {
                 table_format,
                 open_parts: HashMap::new(),
                 seq: 0,
+                in_flight: Vec::new(),
+                deferred: None,
                 staged_table_files: Vec::new(),
+                table_cache: None,
+                plan: None,
                 finished: false,
             })),
             #[cfg(test)]
@@ -307,6 +348,7 @@ impl FileSink {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // used by the tests that run with a codec feature
     fn single_mut(&mut self) -> &mut SingleFileSink {
         match &mut self.mode {
             SinkMode::Single(s) => s,
@@ -315,6 +357,7 @@ impl FileSink {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // used by the tests that run with a codec feature
     fn begin(&mut self) -> Result<(), SaciError> {
         match &mut self.mode {
             SinkMode::Single(s) => s.begin(&mut self.fail_cuts),
@@ -323,6 +366,7 @@ impl FileSink {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // used by the tests that run with a codec feature
     fn encode(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
         match &mut self.mode {
             SinkMode::Single(s) => s.encode(batch, &mut self.fail_syncs),
@@ -566,22 +610,6 @@ impl SingleFileSink {
     }
 }
 
-#[derive(Clone, Default)]
-struct MemBuf(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl Write for MemBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn estimate_batch_bytes(batch: &RecordBatch) -> usize {
     let rows = batch.num_rows();
     if rows == 0 {
@@ -604,52 +632,166 @@ fn estimate_batch_bytes(batch: &RecordBatch) -> usize {
     total
 }
 
-impl MultiFileSink {
-    fn flush_part(&mut self, part_dir: &str) -> Result<(), SaciError> {
-        let Some(part) = self.open_parts.remove(part_dir) else {
-            return Ok(());
+/// One part flush, run off the executor: encode into a temp file in the target
+/// directory, compress it when the compression is active, sync it, and move it
+/// into place.
+struct FlushJob {
+    codec: Arc<dyn Codec>,
+    schema: Arc<Schema>,
+    batches: Vec<RecordBatch>,
+    abs_path: PathBuf,
+    rel_path: String,
+    compression: FileCompression,
+    /// Statistics are computed for a table commit only.
+    stats_partitions: Option<BTreeMap<String, Option<String>>>,
+}
+
+impl FlushJob {
+    fn run(self) -> Result<Option<DataFileEntry>, SaciError> {
+        let parent = self.abs_path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            SaciError::generic(format!("FileSink: cannot create dir {parent:?}: {e}"))
+        })?;
+        let tmp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|e| SaciError::generic(format!("FileSink: temp file in {parent:?}: {e}")))?;
+        let io = |what: &str, e: std::io::Error| {
+            SaciError::generic(format!("FileSink: {what} {:?}: {e}", self.abs_path))
         };
-        if part.batches.is_empty() || part.rows == 0 {
-            return Ok(());
-        }
-
-        let is_merge = self.table_format.as_ref().is_some_and(|tf| {
-            tf.write_mode == crate::connector::table_format::TableWriteMode::Merge
-        });
-
-        let part_map: BTreeMap<String, Option<String>> = part.partition_pairs.into_iter().collect();
-
-        // For MERGE mode, defer file materialization to commit_table_write which
-        // reads + merges existing files and writes the merged result.
-        if is_merge {
-            self.staged_table_files
-                .push((part_dir.to_string(), 0, part_map, part.batches));
-            return Ok(());
-        }
-
-        let file_schema = part.batches[0].schema();
-        let buf = MemBuf::default();
+        let handle = tmp
+            .as_file()
+            .try_clone()
+            .map_err(|e| io("clone handle for", e))?;
         let mut writer = self
             .codec
-            .open_writer(Box::new(buf.clone()), Arc::clone(&file_schema))?;
-        for b in &part.batches {
-            writer.write_batch(b)?;
+            .open_writer(Box::new(handle), Arc::clone(&self.schema))?;
+        for batch in &self.batches {
+            writer.write_batch(batch)?;
         }
         writer.finish()?;
-        let raw = std::mem::take(&mut *buf.0.lock().unwrap());
+        let tmp = match self.compression.resolve(Some(&self.rel_path), None) {
+            Some(algorithm) => {
+                let out = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+                    SaciError::generic(format!("FileSink: temp file in {parent:?}: {e}"))
+                })?;
+                let mut src = tmp
+                    .as_file()
+                    .try_clone()
+                    .map_err(|e| io("clone handle for", e))?;
+                let dst = out
+                    .as_file()
+                    .try_clone()
+                    .map_err(|e| io("clone handle for", e))?;
+                compress_file(&mut src, dst, algorithm)?;
+                out
+            }
+            None => tmp,
+        };
+        let size = tmp
+            .as_file()
+            .metadata()
+            .map_err(|e| io("measure", e))?
+            .len();
+        tmp.as_file().sync_data().map_err(|e| io("sync", e))?;
+        tmp.persist(&self.abs_path)
+            .map_err(|e| io("persist", e.error))?;
+        Ok(self
+            .stats_partitions
+            .map(|parts| compute_file_stats(&self.batches, self.rel_path, size, parts)))
+    }
+}
+
+impl MultiFileSink {
+    fn is_merge(&self) -> bool {
+        self.table_format
+            .as_ref()
+            .is_some_and(|tf| tf.write_mode == TableWriteMode::Merge)
+    }
+
+    /// Whether a part has reached a rotation threshold.
+    fn is_due(&self, part: &OpenPart, now: DateTime<Utc>) -> bool {
+        let r = &self.rotate;
+        let age =
+            r.max_age_ms > 0 && (now - part.opened_at).num_milliseconds() >= r.max_age_ms as i64;
+        age || (r.max_rows > 0 && part.rows >= r.max_rows)
+            || (r.max_bytes > 0 && part.approx_bytes >= r.max_bytes)
+    }
+
+    /// Whether a part that cannot flush has grown to twice a threshold: past
+    /// that a failing partition stops being deferred and fails the call.
+    fn part_over_cap(&self) -> bool {
+        let r = &self.rotate;
+        self.open_parts.values().any(|p| {
+            (r.max_rows > 0 && p.rows >= r.max_rows.saturating_mul(2))
+                || (r.max_bytes > 0 && p.approx_bytes >= r.max_bytes.saturating_mul(2))
+        })
+    }
+
+    /// Take back out the slices the call in flight added.
+    fn roll_back_in_flight(&mut self) {
+        for (dir, rows, bytes) in std::mem::take(&mut self.in_flight).into_iter().rev() {
+            let emptied = self.open_parts.get_mut(&dir).is_some_and(|part| {
+                part.batches.pop();
+                part.rows = part.rows.saturating_sub(rows);
+                part.approx_bytes = part.approx_bytes.saturating_sub(bytes);
+                part.batches.is_empty()
+            });
+            if emptied {
+                self.open_parts.remove(&dir);
+            }
+        }
+    }
+
+    /// Persist one open part as a data file. `Ok(true)` when it is now a file
+    /// (or staged merge rows); the part stays open when this fails.
+    async fn flush_part(&mut self, part_dir: &str) -> Result<bool, SaciError> {
+        if self.is_merge() {
+            // A merge applies its rows when the table commits.
+            let Some(part) = self.open_parts.remove(part_dir) else {
+                return Ok(false);
+            };
+            let Some(first) = part.batches.first() else {
+                return Ok(false);
+            };
+            self.staged_table_files.push(StagedTableFile::Rows {
+                partition_values: part.partition_pairs.into_iter().collect(),
+                schema: first.schema(),
+                batches: part.batches,
+            });
+            return Ok(true);
+        }
+        let Some(part) = self.open_parts.get_mut(part_dir) else {
+            return Ok(false);
+        };
+        if part.rows == 0 {
+            self.open_parts.remove(part_dir);
+            return Ok(false);
+        }
+        let seq = *part.attempt_seq.get_or_insert(self.seq);
+        let opened_at = part.opened_at;
+        let batches = part.batches.clone();
+        let stats_partitions = self
+            .table_format
+            .is_some()
+            .then(|| part.partition_pairs.iter().cloned().collect());
+        let batch_schema = batches[0].schema();
+        let file_schema = match &self.plan {
+            Some(plan) => plan.file_schema(&batch_schema)?,
+            None => Arc::clone(&batch_schema),
+        };
 
         let (abs_path, rel_path) = if self.single_target_file {
-            let hint = self.base_path.to_string_lossy().to_string();
-            (self.base_path.clone(), hint)
+            (
+                self.base_path.clone(),
+                self.base_path.to_string_lossy().to_string(),
+            )
         } else {
             let fname = format!(
                 "{}-{}-{:06}{}",
                 self.rotate.prefix,
-                part.opened_at.format("%Y%m%dT%H%M%S%.3fZ"),
-                self.seq,
+                opened_at.format("%Y%m%dT%H%M%S%.3fZ"),
+                seq,
                 self.rotate.suffix
             );
-            self.seq += 1;
             let rel = if part_dir.is_empty() {
                 fname
             } else {
@@ -661,51 +803,61 @@ impl MultiFileSink {
             }
             (abs, rel)
         };
+        let job = FlushJob {
+            codec: Arc::clone(&self.codec),
+            schema: file_schema,
+            batches,
+            abs_path,
+            rel_path,
+            compression: self.compression,
+            stats_partitions,
+        };
+        let entry = blocking(move || job.run()).await?;
 
-        let final_bytes = compress_bytes(&raw, self.compression, Some(&rel_path))?;
-        let byte_len = final_bytes.len() as u64;
-
-        if let Some(parent) = abs_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                SaciError::generic(format!("FileSink: cannot create dir {parent:?}: {e}"))
-            })?;
+        self.open_parts.remove(part_dir);
+        self.seq = self.seq.max(seq + 1);
+        if let Some(entry) = entry {
+            self.staged_table_files.push(StagedTableFile::Written {
+                entry,
+                schema: batch_schema,
+            });
         }
-        let parent = abs_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|e| SaciError::generic(format!("FileSink: temp file in {parent:?}: {e}")))?;
-        tmp.write_all(&final_bytes)
-            .map_err(|e| SaciError::generic(format!("FileSink: write {abs_path:?}: {e}")))?;
-        tmp.as_file()
-            .sync_data()
-            .map_err(|e| SaciError::generic(format!("FileSink: sync {abs_path:?}: {e}")))?;
-        tmp.persist(&abs_path)
-            .map_err(|e| SaciError::generic(format!("FileSink: persist {abs_path:?}: {e}")))?;
-
-        if self.table_format.is_some() {
-            self.staged_table_files
-                .push((rel_path, byte_len, part_map, part.batches));
-        }
-        Ok(())
+        Ok(true)
     }
 
-    fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
+    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
         if self.finished {
             return Err(SaciError::generic(
                 "FileSink: write_batch called after finish",
             ));
         }
+        // A call that was dropped mid-flight never told its caller the outcome,
+        // so the caller re-drives that batch: take it back out first.
+        self.roll_back_in_flight();
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        // A failure deferred by an earlier call is dropped now unless a pending
+        // part has grown to twice a rotate threshold; the parts that failed are
+        // retried below either way.
+        if let Some(error) = self.deferred.take()
+            && self.part_over_cap()
+        {
+            return Err(error);
+        }
+        if self.plan.is_none()
+            && let Some(tf) = &self.table_format
+            && tf.kind == TableFormatKind::Iceberg
+        {
+            let storage = LocalTableStorage::new(&self.base_path);
+            self.plan = resolve_write_plan(&storage, tf, &self.schema, &self.partition_by).await?;
+        }
         let slices =
             split_batch_by_partitions(batch, &self.partition_by, self.include_partition_columns)?;
-        let mut due_keys = Vec::new();
         let now = Utc::now();
-
         for (dir, pairs, sub) in slices {
-            let sub_rows = sub.num_rows();
-            let sub_bytes = estimate_batch_bytes(&sub);
-            let entry = self
+            let (rows, bytes) = (sub.num_rows(), estimate_batch_bytes(&sub));
+            let part = self
                 .open_parts
                 .entry(dir.clone())
                 .or_insert_with(|| OpenPart {
@@ -714,24 +866,44 @@ impl MultiFileSink {
                     rows: 0,
                     approx_bytes: 0,
                     opened_at: now,
+                    attempt_seq: None,
                 });
-            entry.rows += sub_rows;
-            entry.approx_bytes += sub_bytes;
-            entry.batches.push(sub);
+            part.rows += rows;
+            part.approx_bytes += bytes;
+            part.batches.push(sub);
+            self.in_flight.push((dir, rows, bytes));
+        }
 
-            let age_due = self.rotate.max_age_ms > 0
-                && (now - entry.opened_at).num_milliseconds() >= self.rotate.max_age_ms as i64;
-            let rows_due = self.rotate.max_rows > 0 && entry.rows >= self.rotate.max_rows;
-            let bytes_due =
-                self.rotate.max_bytes > 0 && entry.approx_bytes >= self.rotate.max_bytes;
-            if age_due || rows_due || bytes_due {
-                due_keys.push(dir);
+        // Every open part is checked, not only the ones this batch touched: an
+        // idle partition ages out on whichever write comes next.
+        let mut due: Vec<String> = self
+            .open_parts
+            .iter()
+            .filter(|(_, part)| self.is_due(part, now))
+            .map(|(dir, _)| dir.clone())
+            .collect();
+        due.sort();
+        let mut persisted = false;
+        for dir in due {
+            match self.flush_part(&dir).await {
+                Ok(landed) => persisted |= landed,
+                // Nothing of this call is on disk yet: take its slices back out
+                // and let the caller re-drive the whole batch.
+                Err(e) if !persisted => {
+                    self.roll_back_in_flight();
+                    return Err(e);
+                }
+                // Another partition of this batch landed. Failing the call would
+                // have the caller write those rows again, so the failed part
+                // stays pending and the next write or `finish` retries it.
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(error = %e, partition = %dir, "FileSink: flush failed; its rows stay pending");
+                    self.deferred = Some(e);
+                }
             }
         }
-
-        for key in due_keys {
-            self.flush_part(&key)?;
-        }
+        self.in_flight.clear();
         Ok(())
     }
 
@@ -739,31 +911,36 @@ impl MultiFileSink {
         if self.finished {
             return Ok(());
         }
-        let keys: Vec<String> = self.open_parts.keys().cloned().collect();
+        self.roll_back_in_flight();
+        self.deferred = None;
+        let mut keys: Vec<String> = self.open_parts.keys().cloned().collect();
+        keys.sort();
+        let mut first_error = None;
         for key in keys {
-            self.flush_part(&key)?;
+            if let Err(e) = self.flush_part(&key).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         if let Some(tf) = &self.table_format
             && !self.staged_table_files.is_empty()
         {
             let storage = LocalTableStorage::new(&self.base_path);
-            let effective_schema = crate::connector::partition::full_table_schema(
-                &self.staged_table_files[0].3[0].schema(),
-                &self.schema,
-                &self.partition_by,
-            );
             commit_table_write(
                 &storage,
                 tf,
                 &self.codec,
                 self.compression,
-                &effective_schema,
+                &self.schema,
                 &self.partition_by,
-                self.staged_table_files.clone(),
+                &mut self.staged_table_files,
                 &self.rotate.suffix,
+                &mut self.table_cache,
+                self.plan.as_ref(),
             )
             .await?;
-            self.staged_table_files.clear();
         }
         self.finished = true;
         Ok(())
@@ -788,7 +965,7 @@ impl Sink for FileSink {
         let (fail_syncs, fail_cuts) = (&mut self.fail_syncs, &mut self.fail_cuts);
         match &mut self.mode {
             SinkMode::Single(s) => s.write_batch(batch, fail_syncs, fail_cuts),
-            SinkMode::Multi(m) => m.write_batch(batch),
+            SinkMode::Multi(m) => m.write_batch(batch).await,
         }
     }
 
@@ -810,17 +987,12 @@ impl Sink for FileSink {
             SinkMode::Single(_) => None,
             SinkMode::Multi(m) => {
                 let open_rows: usize = m.open_parts.values().map(|p| p.rows).sum();
-                let staged_merge_rows: usize = if m.table_format.as_ref().is_some_and(|tf| {
-                    tf.write_mode == crate::connector::table_format::TableWriteMode::Merge
-                }) {
-                    m.staged_table_files
-                        .iter()
-                        .flat_map(|(_, _, _, batches)| batches.iter().map(RecordBatch::num_rows))
-                        .sum()
-                } else {
-                    0
-                };
-                Some(open_rows + staged_merge_rows)
+                let staged_rows: usize = m
+                    .staged_table_files
+                    .iter()
+                    .map(StagedTableFile::buffered_rows)
+                    .sum();
+                Some(open_rows + staged_rows)
             }
         }
     }
@@ -1428,6 +1600,7 @@ mod tests {
             partition_filter: Some("dt = '2026-11-28'".to_string()),
             watch: None,
             table_format: None,
+            max_decompressed_bytes: crate::connector::compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
         };
         let mut source = FileSource::new_async(src_cfg, Some(part_schema), codec)
             .await
@@ -1469,6 +1642,7 @@ mod tests {
                 stop_at_end: true,
             }),
             table_format: None,
+            max_decompressed_bytes: crate::connector::compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
         };
         let mut s1 = FileSource::new_async(watch_cfg.clone(), Some(schema()), Arc::clone(&codec))
             .await
@@ -1478,6 +1652,11 @@ mod tests {
             rows1 += rb.num_rows();
         }
         assert_eq!(rows1, 1);
+        // Completed files are recorded when the run finishes, after the
+        // pipeline has delivered their rows.
+        s1.finish()
+            .await
+            .expect("finish records the completed files");
 
         // Second watch run only picks up new file b.ndjson, skipping already completed a.ndjson
         let p2 = dir.path().join("b.ndjson");
@@ -1492,11 +1671,13 @@ mod tests {
         assert_eq!(rows2, 2);
     }
 
+    #[cfg(feature = "codec-parquet")]
     #[tokio::test]
-    async fn partitioned_csv_delta_table_with_include_partition_columns_false_merge_and_compacts() {
+    async fn partitioned_parquet_delta_table_with_include_partition_columns_false_merge_and_compacts()
+     {
         use crate::connector::table_format::{
-            LocalTableStorage, TableFormatKind, TableFormatSinkConfig, TableFormatSourceConfig,
-            TableWriteMode, load_snapshot,
+            LoadScope, LocalTableStorage, TableFormatKind, TableFormatSinkConfig,
+            TableFormatSourceConfig, TableWriteMode, load_snapshot,
         };
 
         let dir = TempDir::new().expect("temp dir");
@@ -1505,7 +1686,7 @@ mod tests {
             Field::new("name", DataType::Utf8, false),
             Field::new("dt", DataType::Utf8, false),
         ]));
-        let codec: Arc<dyn Codec> = Arc::new(CsvCodec::new());
+        let codec: Arc<dyn Codec> = Arc::new(crate::codec::parquet::ParquetCodec::new());
 
         let mk_batch = |ids: &[i64], names: &[&str], dts: &[&str]| {
             RecordBatch::try_new(
@@ -1524,11 +1705,11 @@ mod tests {
             FileSinkConfig {
                 path: dir.path().to_path_buf(),
                 truncate: false,
-                compression: FileCompression::Gzip,
+                compression: FileCompression::None,
                 partition_by: vec!["dt".to_string()],
                 include_partition_columns: false,
                 rotate: Some(FileRotateConfig {
-                    suffix: ".csv.gz".to_string(),
+                    suffix: ".parquet".to_string(),
                     ..Default::default()
                 }),
                 table_format: Some(TableFormatSinkConfig {
@@ -1537,6 +1718,7 @@ mod tests {
                     merge_keys: Vec::new(),
                     schema_evolution: true,
                     compact_min_files: None,
+                    compact_target_bytes: 134_217_728,
                     max_commit_retries: 5,
                 }),
             },
@@ -1554,6 +1736,8 @@ mod tests {
             &LocalTableStorage::new(dir.path()),
             TableFormatKind::Delta,
             None,
+            None,
+            LoadScope::Header,
             None,
         )
         .await
@@ -1574,11 +1758,11 @@ mod tests {
             FileSinkConfig {
                 path: dir.path().to_path_buf(),
                 truncate: false,
-                compression: FileCompression::Gzip,
+                compression: FileCompression::None,
                 partition_by: vec!["dt".to_string()],
                 include_partition_columns: false,
                 rotate: Some(FileRotateConfig {
-                    suffix: ".csv.gz".to_string(),
+                    suffix: ".parquet".to_string(),
                     ..Default::default()
                 }),
                 table_format: Some(TableFormatSinkConfig {
@@ -1587,6 +1771,7 @@ mod tests {
                     merge_keys: Vec::new(),
                     schema_evolution: true,
                     compact_min_files: Some(2),
+                    compact_target_bytes: 134_217_728,
                     max_commit_retries: 5,
                 }),
             },
@@ -1604,11 +1789,11 @@ mod tests {
             FileSinkConfig {
                 path: dir.path().to_path_buf(),
                 truncate: false,
-                compression: FileCompression::Gzip,
+                compression: FileCompression::None,
                 partition_by: vec!["dt".to_string()],
                 include_partition_columns: false,
                 rotate: Some(FileRotateConfig {
-                    suffix: ".csv.gz".to_string(),
+                    suffix: ".parquet".to_string(),
                     ..Default::default()
                 }),
                 table_format: Some(TableFormatSinkConfig {
@@ -1617,6 +1802,7 @@ mod tests {
                     merge_keys: vec!["dt".to_string(), "id".to_string()],
                     schema_evolution: true,
                     compact_min_files: None,
+                    compact_target_bytes: 134_217_728,
                     max_commit_retries: 5,
                 }),
             },
@@ -1638,7 +1824,7 @@ mod tests {
             FileSourceConfig {
                 path: dir.path().to_path_buf(),
                 glob: None,
-                compression: FileCompression::Auto,
+                compression: FileCompression::None,
                 hive_partitioning: true,
                 partition_filter: Some("dt = '2026/11'".to_string()),
                 watch: None,
@@ -1648,6 +1834,8 @@ mod tests {
                     timestamp_as_of: None,
                     schema_evolution: true,
                 }),
+                max_decompressed_bytes:
+                    crate::connector::compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
             },
             Some(part_schema),
             codec,
@@ -1674,6 +1862,7 @@ mod tests {
         assert!(saw_merged);
     }
 
+    #[cfg(feature = "codec-parquet")]
     #[tokio::test]
     async fn sliced_batches_do_not_overcount_rotate_max_bytes_and_merge_reports_pending_rows() {
         use crate::connector::table_format::{
@@ -1699,7 +1888,7 @@ mod tests {
                     max_bytes: 4096,
                     max_age_ms: 0,
                     prefix: "part".to_string(),
-                    suffix: ".ndjson".to_string(),
+                    suffix: ".parquet".to_string(),
                 }),
                 table_format: Some(TableFormatSinkConfig {
                     kind: TableFormatKind::Delta,
@@ -1707,11 +1896,12 @@ mod tests {
                     merge_keys: vec!["id".to_string()],
                     schema_evolution: false,
                     compact_min_files: None,
+                    compact_target_bytes: 134_217_728,
                     max_commit_retries: 2,
                 }),
             },
             s,
-            ndjson(),
+            Arc::new(crate::codec::parquet::ParquetCodec::new()),
         )
         .expect("sink");
 
@@ -1725,7 +1915,7 @@ mod tests {
         let data_files: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ndjson"))
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("parquet"))
             .collect();
         assert_eq!(
             data_files.len(),
@@ -1801,6 +1991,8 @@ mod tests {
                 partition_filter: Some("dt = '2026-11-28'".to_string()),
                 watch: None,
                 table_format: None,
+                max_decompressed_bytes:
+                    crate::connector::compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
             },
             Some(part_schema),
             codec,
@@ -1821,6 +2013,325 @@ mod tests {
                 .unwrap()
                 .value(0),
             10
+        );
+    }
+
+    fn dt_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("dt", DataType::Utf8, false),
+        ]))
+    }
+
+    fn dt_batch(ids: &[i64], dt: &str) -> RecordBatch {
+        RecordBatch::try_new(
+            dt_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(vec![dt; ids.len()])),
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// Every `*.ndjson` file under `dir`, recursively.
+    fn ndjson_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(ndjson_files(&path));
+            } else if path.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn ndjson_rows(dir: &Path) -> usize {
+        ndjson_files(dir)
+            .iter()
+            .map(|p| text(p).lines().count())
+            .sum()
+    }
+
+    fn ndjson_rotate(max_rows: usize, max_age_ms: u64) -> FileRotateConfig {
+        FileRotateConfig {
+            max_rows,
+            max_bytes: 0,
+            max_age_ms,
+            prefix: "part".to_string(),
+            suffix: ".ndjson".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_keeps_acknowledged_rows() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = FileSinkConfig::new(dir.path());
+        config.rotate = Some(ndjson_rotate(1000, 0));
+        // The writer's second `write_batch` call (the second batch of the
+        // flush) fails after writing for real.
+        let mut sink = FileSink::new(config, schema(), Faulty::new(ndjson(), &[1])).expect("sink");
+        let first: Vec<i64> = (0..600).collect();
+        let second: Vec<i64> = (600..1200).collect();
+        sink.write_batch(&batch(&first)).await.expect("buffered");
+        sink.write_batch(&batch(&second))
+            .await
+            .expect_err("the flush it triggers fails");
+        sink.finish()
+            .await
+            .expect("finish writes what was acknowledged");
+        assert_eq!(ndjson_rows(dir.path()), 600, "the first batch is not lost");
+    }
+
+    #[tokio::test]
+    async fn partitioned_sink_without_rotate_flushes_at_defaults() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = FileSinkConfig::new(dir.path());
+        config.partition_by = vec!["dt".to_string()];
+        let mut sink = FileSink::new(config, dt_schema(), ndjson()).expect("sink");
+        let ids: Vec<i64> = (0..100_000).collect();
+        sink.write_batch(&dt_batch(&ids, "a")).await.expect("write");
+        assert!(
+            !ndjson_files(dir.path()).is_empty(),
+            "a part file exists before finish"
+        );
+        sink.finish().await.expect("finish");
+        assert_eq!(ndjson_rows(dir.path()), 100_000);
+    }
+
+    #[tokio::test]
+    async fn idle_partition_ages_out_on_next_write() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = FileSinkConfig::new(dir.path());
+        config.partition_by = vec!["dt".to_string()];
+        config.rotate = Some(ndjson_rotate(0, 1000));
+        let mut sink = FileSink::new(config, dt_schema(), ndjson()).expect("sink");
+        sink.write_batch(&dt_batch(&[1], "a")).await.expect("a");
+        let SinkMode::Multi(multi) = &mut sink.mode else {
+            panic!("expected a multi-file sink");
+        };
+        multi
+            .open_parts
+            .get_mut("dt=a")
+            .expect("open part")
+            .opened_at -= chrono::Duration::seconds(10);
+        sink.write_batch(&dt_batch(&[2], "b")).await.expect("b");
+        let files = ndjson_files(dir.path());
+        assert_eq!(files.len(), 1, "only the idle partition flushed: {files:?}");
+        assert!(files[0].to_string_lossy().contains("dt=a"), "{files:?}");
+        sink.finish().await.expect("finish");
+        assert_eq!(ndjson_rows(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn compressed_single_file_without_truncate_is_refused() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = FileSinkConfig::new(dir.path().join("out.ndjson.gz"));
+        config.compression = FileCompression::Gzip;
+        let Err(err) = FileSink::new(config.clone(), schema(), ndjson()) else {
+            panic!("a compressed single file replaces itself when it finishes");
+        };
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("truncate"), "{err}");
+
+        config.truncate = true;
+        FileSink::new(config, schema(), ndjson()).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[tokio::test]
+    async fn backslash_partition_value_stays_inside_the_root() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut config = FileSinkConfig::new(&root);
+        config.partition_by = vec!["dt".to_string()];
+        let mut sink = FileSink::new(config, dt_schema(), ndjson()).expect("sink");
+        sink.write_batch(&dt_batch(&[1], r"..\..\..\evil"))
+            .await
+            .expect("write");
+        sink.finish().await.expect("finish");
+        assert!(!dir.path().join("evil").exists(), "escaped the root");
+        let outside: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(outside.len(), 1, "only the root exists: {outside:?}");
+        assert_eq!(ndjson_rows(&root), 1);
+    }
+
+    #[test]
+    fn delta_sink_refuses_csv_outer_compression_uint32_and_timestamp_partition() {
+        use crate::connector::table_format::{
+            TableFormatKind, TableFormatSinkConfig, TableWriteMode,
+        };
+
+        let dir = TempDir::new().expect("temp dir");
+        let delta = TableFormatSinkConfig {
+            kind: TableFormatKind::Delta,
+            write_mode: TableWriteMode::Append,
+            merge_keys: Vec::new(),
+            schema_evolution: false,
+            compact_min_files: None,
+            compact_target_bytes: 134_217_728,
+            max_commit_retries: 3,
+        };
+        let refused = |config: FileSinkConfig, schema: Arc<Schema>, codec: Arc<dyn Codec>| {
+            let Err(err) = FileSink::new(config, schema, codec) else {
+                panic!("a Delta table sink must refuse this configuration");
+            };
+            assert_eq!(err.category(), "configuration", "{err}");
+            err.message().to_string()
+        };
+        let table = |path: &Path| FileSinkConfig {
+            table_format: Some(delta.clone()),
+            ..FileSinkConfig::new(path)
+        };
+        let parquet: Arc<dyn Codec> = Arc::new(ParquetCodec::new());
+
+        let message = refused(table(dir.path()), schema(), csv(true));
+        assert!(
+            message.contains("writes Parquet data files") && message.contains("\"csv\""),
+            "{message}"
+        );
+
+        let mut compressed = table(dir.path());
+        compressed.compression = FileCompression::Gzip;
+        let message = refused(compressed, schema(), Arc::clone(&parquet));
+        assert!(message.contains("remove 'compression'"), "{message}");
+
+        let unsigned = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+        let message = refused(table(dir.path()), unsigned, Arc::clone(&parquet));
+        assert!(
+            message.contains("UInt32 has no Delta Lake equivalent"),
+            "{message}"
+        );
+
+        let by_time = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+        ]));
+        let mut partitioned = table(dir.path());
+        partitioned.partition_by = vec!["ts".to_string()];
+        let message = refused(partitioned, by_time, parquet);
+        assert!(
+            message.contains("cannot partition by column 'ts'"),
+            "{message}"
+        );
+    }
+
+    #[cfg(feature = "codec-parquet")]
+    #[tokio::test]
+    async fn iceberg_table_appends_overwrites_and_reads_an_earlier_snapshot() {
+        use crate::codec::parquet::ParquetCodec;
+        use crate::connector::table_format::{
+            TableFormatKind, TableFormatSinkConfig, TableFormatSourceConfig, TableWriteMode,
+        };
+
+        async fn run(
+            dir: &std::path::Path,
+            schema: &Arc<Schema>,
+            mode: TableWriteMode,
+            batch: RecordBatch,
+        ) {
+            let mut config = FileSinkConfig::new(dir);
+            config.partition_by = vec!["region".to_string()];
+            config.include_partition_columns = true;
+            config.rotate = Some(FileRotateConfig {
+                suffix: ".parquet".to_string(),
+                ..Default::default()
+            });
+            config.table_format = Some(TableFormatSinkConfig {
+                kind: TableFormatKind::Iceberg,
+                write_mode: mode,
+                merge_keys: Vec::new(),
+                schema_evolution: false,
+                compact_min_files: None,
+                compact_target_bytes: 134_217_728,
+                max_commit_retries: 3,
+            });
+            let mut sink = FileSink::new(config, Arc::clone(schema), Arc::new(ParquetCodec::new()))
+                .expect("sink");
+            sink.write_batch(&batch).await.expect("write");
+            sink.finish().await.expect("finish");
+        }
+
+        async fn ids(dir: &std::path::Path, version: Option<u64>) -> Vec<i64> {
+            let mut config = FileSourceConfig::new(dir);
+            config.table_format = Some(TableFormatSourceConfig {
+                kind: TableFormatKind::Iceberg,
+                version,
+                timestamp_as_of: None,
+                schema_evolution: false,
+            });
+            let mut source = FileSource::new_async(config, None, Arc::new(ParquetCodec::new()))
+                .await
+                .expect("source");
+            let mut out = Vec::new();
+            while let Some(batch) = source.next_batch().await.expect("batch") {
+                let column = batch
+                    .column_by_name("id")
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                    .expect("id column");
+                out.extend(column.values().iter().copied());
+            }
+            out.sort_unstable();
+            out
+        }
+
+        let dir = TempDir::new().expect("temp dir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        let rows = |ids: &[i64], regions: &[&str]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    Arc::new(StringArray::from(regions.to_vec())),
+                ],
+            )
+            .expect("batch")
+        };
+        run(
+            dir.path(),
+            &schema,
+            TableWriteMode::Append,
+            rows(&[1, 2, 3], &["a", "b", "a"]),
+        )
+        .await;
+        assert_eq!(ids(dir.path(), None).await, [1, 2, 3]);
+        let first: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("metadata/v1.metadata.json")).expect("v1"),
+        )
+        .expect("json");
+        let first = first["current-snapshot-id"]
+            .as_u64()
+            .expect("a snapshot id");
+
+        // Overwriting region a replaces its files and leaves b's.
+        run(
+            dir.path(),
+            &schema,
+            TableWriteMode::Overwrite,
+            rows(&[4], &["a"]),
+        )
+        .await;
+        assert_eq!(ids(dir.path(), None).await, [2, 4]);
+        assert_eq!(ids(dir.path(), Some(first)).await, [1, 2, 3]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("metadata/version-hint.text")).expect("hint"),
+            "2"
         );
     }
 }

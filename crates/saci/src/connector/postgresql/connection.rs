@@ -455,6 +455,7 @@ fn build_client_config(
 
     let identity = crate::tls::load_client_identity(
         what,
+        ("connection.sslcert", "connection.sslkey"),
         cfg.sslcert.as_deref().map(std::path::Path::new),
         cfg.sslkey.as_deref().map(std::path::Path::new),
     )?;
@@ -1082,6 +1083,45 @@ mod tests {
         };
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("corrupt.pem"), "{}", err.message());
+    }
+
+    /// A client identity that cannot be read names the `connection` option the
+    /// user wrote, not the `tls` block a PostgreSQL config does not have.
+    #[test]
+    fn an_unreadable_client_identity_names_the_connection_option() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed certificate");
+        let cert = dir.path().join("cert.pem");
+        std::fs::write(&cert, issued.cert.pem()).expect("write cert");
+
+        let mut cfg = base();
+        cfg.sslmode = SslModeConfig::Require;
+        cfg.sslrootcert = Some(cert.display().to_string());
+        cfg.sslcert = Some(cert.display().to_string());
+        cfg.sslkey = Some("no/such/client.key".to_string());
+        let Err(err) = Connector::new("PostgresSource", &cfg) else {
+            panic!("a missing sslkey must be rejected");
+        };
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.message()
+                .contains("connection.sslkey 'no/such/client.key'"),
+            "{}",
+            err.message()
+        );
+        assert!(!err.message().contains("tls."), "{}", err.message());
+
+        cfg.sslcert = Some("no/such/client.pem".to_string());
+        let Err(err) = Connector::new("PostgresSource", &cfg) else {
+            panic!("a missing sslcert must be rejected");
+        };
+        assert!(
+            err.message()
+                .contains("connection.sslcert 'no/such/client.pem'"),
+            "{}",
+            err.message()
+        );
     }
 
     /// `numeric(12,2)`'s packed `atttypmod`: precision high, scale low, plus

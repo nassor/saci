@@ -84,7 +84,7 @@ table, and the sink can forward spans filtered or enriched by SACI operators.
 - The `connector-otlp` feature (`--features server,connector-otlp`).
 - `run "stream"` whenever a listening source is declared (a `stop_at_end` pull source reaches EOF
   and runs in batch modes too).
-- `field` lines only when the pipeline projects away from the canonical sixteen columns.
+- `field` lines only when the pipeline projects away from the canonical seventeen columns.
 
 No `codec` node is declared: an OTLP request is already the wire format.
 
@@ -104,8 +104,17 @@ source "traces_in" connector="otlp-traces" component="TraceSpan" {
 }
 ```
 
-`bind` defaults to `127.0.0.1:4318` and `path` defaults to `/v1/traces`. The listener serves HTTP/1.1
-and HTTP/2, and accepts a `tls` block for server TLS or mutual TLS.
+`bind` defaults to `127.0.0.1:4318` and `path` defaults to `/v1/traces`. A `mode kind="push"` block
+that names no `path` takes the same default. The listener serves HTTP/1.1 and HTTP/2, and accepts a
+`tls` block for server TLS or mutual TLS.
+
+A request may carry `content-encoding: gzip`, which is what the OpenTelemetry Collector sends by
+default. Any other encoding answers `415`, a body that inflates past `max_body_bytes` answers
+`413`, and a body that is not valid gzip answers `400`.
+
+A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8 is left out of the batch, and
+the response reports how many in `partial_success.rejected_spans`. A link with an id of the wrong
+length is skipped.
 
 ## 2. A url instead of a listener
 
@@ -115,7 +124,6 @@ Set `mode kind="pull"` to fetch an OTLP/HTTP endpoint once (`stop_at_end #true`)
 source "traces_in" connector="otlp-traces" component="TraceSpan" {
     config {
         mode kind="pull" url="http://127.0.0.1:8888/v1/traces" stop_at_end=#true
-        buffer 64
     }
 }
 ```
@@ -138,6 +146,13 @@ sink "traces_out" connector="otlp-traces" component="TraceSpan" {
 `encoding` selects `"protobuf"` (default) or `"json"`. Rows are grouped into `ResourceSpans` and
 `ScopeSpans` by `resource_attributes`, `scope_name`, and `scope_version`.
 
+The sink reads each canonical text column only as `utf8`. A `binary` `trace_id` or an integer
+`kind` is refused, naming the column, rather than exported as a synthetic id or `internal`.
+`flags` carries the span's W3C flags, including the sampled bit. The attributes of a span's
+instrumentation scope have no column of their own. They travel in `attributes` under the key
+`otel.scope` as an object with `name`, `version` and `attributes`, and the sink restores them.
+`scope_name` and `scope_version` win over the embedded name and version when both are set.
+
 ## 4. Validate and run
 
 `examples/configs/otlp_observability.kdl` runs an `otlp-traces` workflow alongside an `otlp-logs`
@@ -150,7 +165,7 @@ saci-service validate --config examples/configs/otlp_observability.kdl --connect
 saci-service serve --config examples/configs/otlp_observability.kdl
 ```
 
-## Canonical schema (16 columns)
+## Canonical schema (17 columns)
 
 | Column | Type | Null | What it holds |
 |---|---|---|---|
@@ -158,6 +173,7 @@ saci-service serve --config examples/configs/otlp_observability.kdl
 | `span_id` | utf8 | no | 16-char lowercase hex W3C span ID |
 | `parent_span_id` | utf8 | yes | 16-char lowercase hex parent span ID |
 | `trace_state` | utf8 | yes | W3C `tracestate` header string |
+| `flags` | uint32 | yes | W3C trace flags, including the sampled bit and whether the parent is remote |
 | `name` | utf8 | no | span operation name |
 | `kind` | utf8 | no | `internal`, `server`, `client`, `producer`, `consumer`, or `unspecified` |
 | `start_timestamp` | uint64 | no | start time in Unix nanoseconds |

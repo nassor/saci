@@ -155,6 +155,11 @@ impl OffsetStore {
         )
     }
 
+    /// The statement that removes this source's row.
+    fn delete_sql(&self) -> String {
+        format!("DELETE FROM {} WHERE source_name = ?", self.quoted)
+    }
+
     /// The upsert that commits one row, shaped for the server that runs it.
     fn store_sql(&self, flavor: Flavor) -> String {
         format!(
@@ -321,6 +326,26 @@ impl OffsetStore {
             ))
         })
     }
+
+    /// Forget this source's offset, so the next start resolves its initial
+    /// position again. A missing offset table is already forgotten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Generic`] when the `DELETE` fails for any reason
+    /// other than the table not existing.
+    pub(crate) async fn delete(&self, conn: &mut Conn) -> Result<(), SaciError> {
+        match exec_closing(conn, &self.delete_sql(), (self.source_name.as_str(),)).await {
+            Ok(_) => Ok(()),
+            Err(e) if server_code(&e) == Some(ER_NO_SUCH_TABLE) => Ok(()),
+            Err(e) => Err(SaciError::generic(format!(
+                "{}: cannot clear offset table '{}': {}",
+                self.what,
+                self.table,
+                mysql_detail(&e)
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +399,18 @@ mod tests {
         assert_eq!(
             store("saci_offsets").load_sql(),
             "SELECT cursor_value, tiebreak_value FROM `meta`.`saci_offsets` WHERE source_name = ?"
+        );
+    }
+
+    #[test]
+    fn delete_sql_is_quoted_and_binds_the_source_name() {
+        assert_eq!(
+            store("saci_offsets").delete_sql(),
+            "DELETE FROM `meta`.`saci_offsets` WHERE source_name = ?"
+        );
+        assert_eq!(
+            store("t`; DROP TABLE x; --").delete_sql(),
+            "DELETE FROM `meta`.`t``; DROP TABLE x; --` WHERE source_name = ?"
         );
     }
 

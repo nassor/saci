@@ -663,7 +663,7 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     transport the peers already use. Reads never leave the node, and open the local
     <code>cluster-app.redb</code> directly. A propose made while no leader is elected comes
     back as a retryable error, and one that reaches a leader but never commits times out
-    after 30 seconds. The <code>saci-service</code> binary does all
+    after 30 seconds with a retryable <code>Distributed</code> error too. The <code>saci-service</code> binary does all
     of the wiring above from a config file under <code>mode "cluster"</code>, so
     hand-rolling it is only for embedding the runner in your own process.
 </p>

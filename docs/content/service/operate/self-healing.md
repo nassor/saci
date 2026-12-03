@@ -104,6 +104,7 @@ A connector declares whether building it a second time is sound:
 | `turso` sink | no | the connector does not declare that building it a second time is sound |
 | `file` source, `s3` source, `redb` source | no | each reads its input once from the start, so a fresh instance would re-deliver everything already read |
 | `file` sink with `truncate #true` | no | a fresh instance would replace the file and erase what this run already wrote |
+| a sink whose `codec` has `encryption` enabled | no | an encrypted stream is sealed once at `finish`, so a second build would leave an unfinished stream in the file |
 | `channel` source and sink | no (heal) / yes (workflow restart) | an in-process channel cannot drop its network peer mid-pass, so per-call self-healing does not replace it; stopping, restarting, or reloading the workflow swaps fresh channel halves cleanly |
 
 A connector from outside this repository is not rebuilt until it says so,

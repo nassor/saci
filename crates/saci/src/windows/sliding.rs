@@ -14,7 +14,7 @@ use arrow_schema::DataType;
 use arrow_select::take::take;
 
 use crate::error::SaciError;
-use crate::window::sliding_ids;
+use crate::window::{sliding_ids, sliding_k};
 
 use super::function::ReduceAggregate;
 
@@ -38,7 +38,7 @@ pub(super) fn expand_for_sliding(
     slide_ms: i64,
     offset_ms: i64,
 ) -> Result<(RecordBatch, Int64Array, Int64Array), SaciError> {
-    let k = (size_ms + slide_ms - 1) / slide_ms;
+    let k = sliding_k(size_ms, slide_ms);
 
     if k as u64 * n_rows as u64 > SLIDING_MAX_EXPANDED_ROWS {
         return Err(SaciError::generic(format!(
@@ -100,14 +100,19 @@ pub(super) fn aggregate_output_name(aggregate: ReduceAggregate, field: &str) -> 
 
 /// Apply a `ReduceAggregate` to an array slice, returning a single-element `ArrayRef`.
 ///
-/// Numeric aggregates operate on `Float64` (and widen other numeric types);
-/// `Count`, `CountDistinct`, `First`, and `Last` accept any Arrow column type.
+/// `Sum`, `Min`, `Max` and `Mean` operate on a `Float64` column. `Variance`,
+/// `StdDev`, `First` and `Last` go through the same kernel as
+/// [`GroupBySystem`](crate::operators::GroupBySystem), so a sample variance
+/// over fewer than two values is NULL and any numeric column widens to
+/// `Float64`. `Count`, `CountDistinct`, `First` and `Last` accept any Arrow
+/// column type. `field` names the aggregated column in error messages.
 pub(super) fn apply_reduce_aggregate(
     aggregate: ReduceAggregate,
     col: &ArrayRef,
+    field: &str,
 ) -> Result<ArrayRef, SaciError> {
-    use crate::operators::aggregate::{count_distinct_non_null, welford_variance};
-    use arrow_array::UInt32Array;
+    use crate::operators::AggregateOp;
+    use crate::operators::aggregate::{count_distinct_non_null, evaluate_column_aggregate};
 
     match aggregate {
         ReduceAggregate::Count => {
@@ -117,23 +122,14 @@ pub(super) fn apply_reduce_aggregate(
             let distinct = count_distinct_non_null(col)?;
             Ok(Arc::new(Float64Array::from(vec![distinct as f64])) as ArrayRef)
         }
-        ReduceAggregate::First | ReduceAggregate::Last => {
-            let first = matches!(aggregate, ReduceAggregate::First);
-            let idx = if first {
-                (0..col.len()).find(|&i| col.is_valid(i))
-            } else {
-                (0..col.len()).rev().find(|&i| col.is_valid(i))
-            };
-            let take_idx = UInt32Array::from(vec![idx.map(|i| i as u32)]);
-            take(col.as_ref(), &take_idx, None)
-                .map_err(|e| SaciError::generic(format!("WindowedSystem: first/last take: {e}")))
-        }
+        ReduceAggregate::Variance => evaluate_column_aggregate(&AggregateOp::Variance, col, field),
+        ReduceAggregate::StdDev => evaluate_column_aggregate(&AggregateOp::StdDev, col, field),
+        ReduceAggregate::First => evaluate_column_aggregate(&AggregateOp::First, col, field),
+        ReduceAggregate::Last => evaluate_column_aggregate(&AggregateOp::Last, col, field),
         ReduceAggregate::Sum
         | ReduceAggregate::Min
         | ReduceAggregate::Max
-        | ReduceAggregate::Mean
-        | ReduceAggregate::Variance
-        | ReduceAggregate::StdDev => {
+        | ReduceAggregate::Mean => {
             let arr = downcast_float64(col)?;
             let result = match aggregate {
                 ReduceAggregate::Sum => sum(arr).unwrap_or(0.0),
@@ -149,8 +145,6 @@ pub(super) fn apply_reduce_aggregate(
                         sum(arr).unwrap_or(0.0) / non_null as f64
                     }
                 }
-                ReduceAggregate::Variance => welford_variance(arr),
-                ReduceAggregate::StdDev => welford_variance(arr).sqrt(),
                 _ => unreachable!(),
             };
             Ok(Arc::new(Float64Array::from(vec![result])) as ArrayRef)
@@ -298,5 +292,29 @@ mod tests {
 
         let results = pipeline.get_resource::<WindowResults>().unwrap();
         assert!(results.on_time.is_empty());
+    }
+
+    /// A sample variance over one row is undefined: `Reduce` and `Multi` both
+    /// publish NULL, as `GroupBySystem` does.
+    #[tokio::test]
+    async fn variance_of_one_row_is_null() {
+        use crate::operators::AggregateSpec;
+
+        for function in [
+            WindowFunction::variance("price"),
+            WindowFunction::stddev("price"),
+            WindowFunction::multi(vec![AggregateSpec::variance("price")]),
+            WindowFunction::multi(vec![AggregateSpec::stddev("price")]),
+        ] {
+            let mut pipeline = trades(&[(100, 10.0)]);
+            WindowedSystem::new(Trade::TIMESTAMP_MS, WindowSpec::tumbling(1000), function)
+                .unwrap()
+                .run(&mut pipeline)
+                .await
+                .unwrap();
+            let results = pipeline.get_resource::<WindowResults>().unwrap();
+            assert_eq!(results.on_time.len(), 1);
+            assert!(results.on_time[0].column(2).is_null(0));
+        }
     }
 }

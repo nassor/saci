@@ -271,6 +271,19 @@ async fn receive(
                 if had_corrupt && let Ok(mut guard) = corrupt.lock() {
                     guard.extend(drained);
                 }
+                // The runner drains `corrupt` only after `next_batch` returns,
+                // so a datagram that yielded isolated records and no batch
+                // wakes it with an empty one, or they would pile up until the
+                // next valid datagram. Runners skip a batch of no rows.
+                if had_corrupt
+                    && !matches!(decoded, Ok(Some(_)))
+                    && tx
+                        .send(RecordBatch::new_empty(Arc::clone(&schema)))
+                        .await
+                        .is_err()
+                {
+                    return SaciError::generic("UdpSource: dropped");
+                }
                 let spent = match decoded {
                     Ok(Some(batch)) => {
                         // Bounded send, so a full channel stalls the receive
@@ -726,6 +739,33 @@ mod tests {
             .expect("receive")
             .expect("one batch");
         assert_eq!(values(&received), vec![6]);
+    }
+
+    /// The runner drains corrupt records only after `next_batch` returns, so a
+    /// datagram that isolates a record and yields no rows must still wake it,
+    /// with a batch of no rows, or the record waits for the next valid
+    /// datagram.
+    #[tokio::test]
+    async fn a_datagram_isolated_as_corrupt_wakes_the_runner_with_an_empty_batch() {
+        let mut source = source_at("127.0.0.1:0", None, 4, ndjson()).expect("bind");
+        source.set_skip_corrupt(true);
+        let addr = source.local_addr();
+
+        let sender = sender().await;
+        sender
+            .send_to(b"{not json}", addr)
+            .await
+            .expect("send a malformed datagram");
+
+        let woken = tokio::time::timeout(Duration::from_secs(5), source.next_batch())
+            .await
+            .expect("a corrupt-only datagram must wake next_batch")
+            .expect("receive")
+            .expect("a wake batch");
+        assert_eq!(woken.num_rows(), 0);
+        let corrupt = source.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, b"{not json}");
     }
 
     /// One receive loop serves every producer: two sockets each sending once

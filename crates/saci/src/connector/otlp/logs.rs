@@ -1,16 +1,18 @@
 //! The OTLP logs connector (`otlp-logs`): OpenTelemetry logs over OTLP/HTTP
 //! (`POST /v1/logs` in Protobuf or JSON).
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::types::{Int32Type, UInt32Type, UInt64Type};
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message as _;
@@ -20,10 +22,12 @@ use serde_json::{Map, Value as Json};
 use crate::connector::otlp::config::Encoding;
 pub use crate::connector::otlp::config::{OtlpLogsSinkConfig, OtlpLogsSourceConfig};
 use crate::connector::otlp::schema::{
-    Cell, any_value_to_json, attributes_key, attributes_to_json, attributes_to_json_from,
-    build_column, cell_at, cell_to_json, empty_to_none, json_into_attributes, json_to_any_value,
-    json_to_cell, nonzero, normalize_int64_strings, now_unix_nanos, object_cell, optional_text,
-    parse_object, scope_key, u64_of,
+    Cell, ColumnReader, Grouped, ResourceView, ScopeView, any_value_to_json,
+    attributes_to_json_from, build_column, cell_into_json, finite_any_value_at,
+    finite_attributes_at, id_hex, json_into_any_value, json_into_attribute_list, json_to_cell,
+    non_empty, nonzero, normalize_int64_strings, now_unix_nanos, number_column, object_cell,
+    object_text, parse_hex_id, parse_object_at, primitive_column, service_name_attribute,
+    take_scope, text_at, text_column, utf8_column,
 };
 use crate::connector::otlp::sink::HttpExporter;
 use crate::connector::otlp::source::{DecodeSignalFn, OtlpHttpSource};
@@ -50,8 +54,13 @@ pub mod column {
     pub const SEVERITY_NUMBER: &str = "severity_number";
     /// Severity text such as `"INFO"` or `"ERROR"` (`Utf8`, nullable).
     pub const SEVERITY_TEXT: &str = "severity_text";
-    /// Log body string or JSON-serialized structured value (`Utf8`, nullable).
+    /// Log body: the string itself, or the JSON text of a structured body
+    /// when [`BODY_TYPE`] says so (`Utf8`, nullable).
     pub const BODY: &str = "body";
+    /// Kind of the body: `"json"` when [`BODY`] holds the JSON text of a
+    /// non-string body, null or `"string"` when it is the string body itself
+    /// (`Utf8`, nullable).
+    pub const BODY_TYPE: &str = "body_type";
     /// 32-char lowercase hex W3C trace ID (`Utf8`, nullable).
     pub const TRACE_ID: &str = "trace_id";
     /// 16-char lowercase hex W3C span ID (`Utf8`, nullable).
@@ -78,6 +87,7 @@ pub fn logs_schema() -> Arc<Schema> {
         Field::new(column::SEVERITY_NUMBER, DataType::Int32, false),
         Field::new(column::SEVERITY_TEXT, DataType::Utf8, true),
         Field::new(column::BODY, DataType::Utf8, true),
+        Field::new(column::BODY_TYPE, DataType::Utf8, true),
         Field::new(column::TRACE_ID, DataType::Utf8, true),
         Field::new(column::SPAN_ID, DataType::Utf8, true),
         Field::new(column::FLAGS, DataType::UInt32, true),
@@ -89,75 +99,151 @@ pub fn logs_schema() -> Arc<Schema> {
     ]))
 }
 
-struct LogRow {
+/// One log record, read into the fields of the canonical columns. It borrows
+/// the request it came from, so a string the request already holds is copied
+/// once, into the column that carries it.
+struct LogRow<'a> {
     timestamp: u64,
     observed_timestamp: Option<u64>,
     severity_number: i32,
-    severity_text: Option<String>,
-    body: Option<String>,
+    severity_text: Option<&'a str>,
+    body: Option<Cow<'a, str>>,
+    body_type: Option<&'static str>,
     trace_id: Option<String>,
     span_id: Option<String>,
     flags: Option<u32>,
-    event_name: Option<String>,
+    event_name: Option<&'a str>,
     attributes: Map<String, Json>,
-    resource_attributes: Arc<Map<String, Json>>,
-    scope_name: Option<String>,
-    scope_version: Option<String>,
+    /// The text of `attributes`, built only when the schema has that column.
+    attributes_json: Option<String>,
+    resource: &'a ResourceView,
+    scope_name: Option<&'a str>,
+    scope_version: Option<&'a str>,
 }
 
-fn canonical_log_cell(row: &LogRow, name: &str) -> Option<Cell> {
+fn text_cell(text: Option<&str>) -> Cell {
+    text.map_or(Cell::Null, |text| Cell::Text(text.to_string()))
+}
+
+fn canonical_log_cell(row: &LogRow<'_>, name: &str) -> Option<Cell> {
     Some(match name {
         column::TIMESTAMP => Cell::U64(row.timestamp),
         column::OBSERVED_TIMESTAMP => row.observed_timestamp.map_or(Cell::Null, Cell::U64),
         column::SEVERITY_NUMBER => Cell::I64(i64::from(row.severity_number)),
-        column::SEVERITY_TEXT => optional_text(&row.severity_text),
-        column::BODY => optional_text(&row.body),
-        column::TRACE_ID => optional_text(&row.trace_id),
-        column::SPAN_ID => optional_text(&row.span_id),
+        column::SEVERITY_TEXT => text_cell(row.severity_text),
+        column::BODY => text_cell(row.body.as_deref()),
+        column::BODY_TYPE => text_cell(row.body_type),
+        column::TRACE_ID => text_cell(row.trace_id.as_deref()),
+        column::SPAN_ID => text_cell(row.span_id.as_deref()),
         column::FLAGS => row.flags.map_or(Cell::Null, |v| Cell::U64(u64::from(v))),
-        column::EVENT_NAME => optional_text(&row.event_name),
+        column::EVENT_NAME => text_cell(row.event_name),
         column::ATTRIBUTES => object_cell(&row.attributes),
-        column::RESOURCE_ATTRIBUTES => object_cell(&row.resource_attributes),
-        column::SCOPE_NAME => optional_text(&row.scope_name),
-        column::SCOPE_VERSION => optional_text(&row.scope_version),
+        column::RESOURCE_ATTRIBUTES => object_cell(&row.resource.attributes),
+        column::SCOPE_NAME => text_cell(row.scope_name),
+        column::SCOPE_VERSION => text_cell(row.scope_version),
         _ => return None,
     })
 }
 
-fn body_to_string(body: Option<&AnyValue>) -> Option<String> {
-    let v = body?;
-    let json = any_value_to_json(&Some(v.clone()));
-    match json {
-        Json::Null => None,
-        Json::String(s) => Some(s),
-        other => Some(other.to_string()),
+/// A body as the text its column holds and the kind that says how to read it
+/// back: a string is the text itself, and any other value is its JSON.
+fn body_of(body: Option<&AnyValue>) -> (Option<Cow<'_, str>>, Option<&'static str>) {
+    let Some(value) = body else {
+        return (None, None);
+    };
+    match value.value.as_ref() {
+        None => (None, None),
+        Some(any_value::Value::StringValue(text)) => (Some(Cow::Borrowed(text.as_str())), None),
+        Some(_) => match any_value_to_json(Some(value)) {
+            Json::Null => (None, None),
+            json => (Some(Cow::Owned(json.to_string())), Some("json")),
+        },
     }
 }
 
-fn hex_opt(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| hex::encode(bytes))
+fn log_row<'a>(
+    record: &'a LogRecord,
+    resource: &'a ResourceView,
+    scope: &ScopeView<'a>,
+    wants_attributes_json: bool,
+) -> LogRow<'a> {
+    let (body, body_type) = body_of(record.body.as_ref());
+    let mut attributes = attributes_to_json_from(&record.attributes);
+    scope.embed_into(&mut attributes);
+    let attributes_json =
+        (wants_attributes_json && !attributes.is_empty()).then(|| object_text(&attributes));
+    LogRow {
+        timestamp: if record.time_unix_nano != 0 {
+            record.time_unix_nano
+        } else {
+            record.observed_time_unix_nano
+        },
+        observed_timestamp: nonzero(record.observed_time_unix_nano),
+        severity_number: record.severity_number,
+        severity_text: non_empty(&record.severity_text),
+        body,
+        body_type,
+        trace_id: id_hex(&record.trace_id, 16),
+        span_id: id_hex(&record.span_id, 8),
+        flags: (record.flags != 0).then_some(record.flags),
+        event_name: non_empty(&record.event_name),
+        attributes,
+        attributes_json,
+        resource,
+        scope_name: scope.name,
+        scope_version: scope.version,
+    }
 }
 
-fn parse_hex_id(
-    what: &str,
-    col: &str,
-    row: usize,
-    s: &str,
-    expected_len: usize,
-) -> Result<Vec<u8>, SaciError> {
-    if s.is_empty() {
-        return Ok(Vec::new());
+/// One column of the batch: built straight from the rows when the field has
+/// the type its canonical name carries, and through cells, which convert,
+/// when a declared field names another.
+fn log_column(field: &Field, rows: &[LogRow<'_>]) -> Result<ArrayRef, SaciError> {
+    let name = field.name().as_str();
+    let text = |get: for<'r, 'a> fn(&'r LogRow<'a>) -> Option<&'r str>| {
+        utf8_column(SOURCE_WHAT, field, rows, get)
+    };
+    match (name, field.data_type()) {
+        (column::TIMESTAMP, DataType::UInt64) => {
+            primitive_column::<_, UInt64Type>(SOURCE_WHAT, field, rows, |r| Some(r.timestamp))
+        }
+        (column::OBSERVED_TIMESTAMP, DataType::UInt64) => {
+            primitive_column::<_, UInt64Type>(SOURCE_WHAT, field, rows, |r| r.observed_timestamp)
+        }
+        (column::SEVERITY_NUMBER, DataType::Int32) => {
+            primitive_column::<_, Int32Type>(SOURCE_WHAT, field, rows, |r| Some(r.severity_number))
+        }
+        (column::FLAGS, DataType::UInt32) => {
+            primitive_column::<_, UInt32Type>(SOURCE_WHAT, field, rows, |r| r.flags)
+        }
+        (column::SEVERITY_TEXT, DataType::Utf8) => text(|r| r.severity_text),
+        (column::BODY, DataType::Utf8) => text(|r| r.body.as_deref()),
+        (column::BODY_TYPE, DataType::Utf8) => text(|r| r.body_type),
+        (column::TRACE_ID, DataType::Utf8) => text(|r| r.trace_id.as_deref()),
+        (column::SPAN_ID, DataType::Utf8) => text(|r| r.span_id.as_deref()),
+        (column::EVENT_NAME, DataType::Utf8) => text(|r| r.event_name),
+        (column::ATTRIBUTES, DataType::Utf8) => text(|r| r.attributes_json.as_deref()),
+        (column::RESOURCE_ATTRIBUTES, DataType::Utf8) => text(|r| r.resource.json.as_deref()),
+        (column::SCOPE_NAME, DataType::Utf8) => text(|r| r.scope_name),
+        (column::SCOPE_VERSION, DataType::Utf8) => text(|r| r.scope_version),
+        _ => {
+            let cells: Vec<Cell> = rows
+                .iter()
+                .map(|r| {
+                    if let Some(c) = canonical_log_cell(r, name) {
+                        c
+                    } else if let Some(val) = r.attributes.get(name) {
+                        json_to_cell(val)
+                    } else if let Some(val) = r.resource.attributes.get(name) {
+                        json_to_cell(val)
+                    } else {
+                        Cell::Null
+                    }
+                })
+                .collect();
+            build_column(SOURCE_WHAT, field, cells)
+        }
     }
-    let decoded = hex::decode(s.trim()).map_err(|e| {
-        SaciError::generic(format!("{what}: row {row} '{col}' is not valid hex: {e}"))
-    })?;
-    if decoded.len() != expected_len {
-        return Err(SaciError::generic(format!(
-            "{what}: row {row} '{col}' decoded to {} bytes, expected {expected_len}",
-            decoded.len()
-        )));
-    }
-    Ok(decoded)
 }
 
 /// Convert an [`ExportLogsServiceRequest`] into a [`RecordBatch`] projected to
@@ -171,79 +257,133 @@ pub fn logs_request_to_record_batch(
     request: &ExportLogsServiceRequest,
     target: Option<&Schema>,
 ) -> Result<RecordBatch, SaciError> {
-    let mut rows = Vec::new();
-    for resource_logs in &request.resource_logs {
-        let resource = Arc::new(attributes_to_json(resource_logs.resource.as_ref()));
+    let schema = target.map_or_else(logs_schema, |s| Arc::new(s.clone()));
+    logs_onto(request, &schema)
+}
+
+/// [`logs_request_to_record_batch`] onto a schema the caller resolved once and
+/// shares across requests.
+pub(crate) fn logs_onto(
+    request: &ExportLogsServiceRequest,
+    schema: &Arc<Schema>,
+) -> Result<RecordBatch, SaciError> {
+    let resources: Vec<ResourceView> = request
+        .resource_logs
+        .iter()
+        .map(|resource_logs| ResourceView::new(resource_logs.resource.as_ref()))
+        .collect();
+    let wants_attributes_json = schema
+        .field_with_name(column::ATTRIBUTES)
+        .is_ok_and(|field| field.data_type() == &DataType::Utf8);
+    let count = request
+        .resource_logs
+        .iter()
+        .flat_map(|resource_logs| &resource_logs.scope_logs)
+        .map(|scope_logs| scope_logs.log_records.len())
+        .sum();
+    let mut rows = Vec::with_capacity(count);
+    for (resource_logs, resource) in request.resource_logs.iter().zip(&resources) {
         for scope_logs in &resource_logs.scope_logs {
-            let scope = scope_logs.scope.as_ref();
-            let scope_name = scope.and_then(|s| empty_to_none(&s.name));
-            let scope_version = scope.and_then(|s| empty_to_none(&s.version));
-            for rec in &scope_logs.log_records {
-                let ts = if rec.time_unix_nano != 0 {
-                    rec.time_unix_nano
-                } else {
-                    rec.observed_time_unix_nano
-                };
-                rows.push(LogRow {
-                    timestamp: ts,
-                    observed_timestamp: nonzero(rec.observed_time_unix_nano),
-                    severity_number: rec.severity_number,
-                    severity_text: empty_to_none(&rec.severity_text),
-                    body: body_to_string(rec.body.as_ref()),
-                    trace_id: hex_opt(&rec.trace_id),
-                    span_id: hex_opt(&rec.span_id),
-                    flags: (rec.flags != 0).then_some(rec.flags),
-                    event_name: empty_to_none(&rec.event_name),
-                    attributes: attributes_to_json_from(&rec.attributes),
-                    resource_attributes: Arc::clone(&resource),
-                    scope_name: scope_name.clone(),
-                    scope_version: scope_version.clone(),
-                });
+            let scope = ScopeView::new(scope_logs.scope.as_ref());
+            for record in &scope_logs.log_records {
+                rows.push(log_row(record, resource, &scope, wants_attributes_json));
             }
         }
     }
 
-    let schema = target.map_or_else(logs_schema, |s| Arc::new(s.clone()));
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let name = field.name();
-        let cells: Vec<Cell> = rows
-            .iter()
-            .map(|r| {
-                if let Some(c) = canonical_log_cell(r, name) {
-                    c
-                } else if let Some(val) = r.attributes.get(name) {
-                    json_to_cell(val)
-                } else if let Some(val) = r.resource_attributes.get(name) {
-                    json_to_cell(val)
-                } else {
-                    Cell::Null
-                }
-            })
-            .collect();
-        columns.push(build_column(field, cells)?);
-    }
-    RecordBatch::try_new(schema, columns)
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| log_column(field, &rows))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(Arc::clone(schema), columns)
         .map_err(|e| SaciError::generic(format!("{SOURCE_WHAT}: cannot build batch: {e}")))
 }
 
-fn is_canonical_log_col(name: &str) -> bool {
-    matches!(
-        name,
-        column::TIMESTAMP
-            | column::OBSERVED_TIMESTAMP
-            | column::SEVERITY_NUMBER
-            | column::SEVERITY_TEXT
-            | column::BODY
-            | column::TRACE_ID
-            | column::SPAN_ID
-            | column::FLAGS
-            | column::EVENT_NAME
-            | column::ATTRIBUTES
-            | column::RESOURCE_ATTRIBUTES
-            | column::SCOPE_NAME
-            | column::SCOPE_VERSION
-    )
+/// Where each canonical column of a batch sits, resolved once for the whole
+/// batch rather than looked up and downcast for every cell.
+#[derive(Default)]
+struct LogColumns<'a> {
+    timestamp: Option<ColumnReader<'a>>,
+    observed_timestamp: Option<ColumnReader<'a>>,
+    severity_number: Option<ColumnReader<'a>>,
+    flags: Option<ColumnReader<'a>>,
+    severity_text: Option<&'a StringArray>,
+    body: Option<&'a StringArray>,
+    body_type: Option<&'a StringArray>,
+    trace_id: Option<&'a StringArray>,
+    span_id: Option<&'a StringArray>,
+    event_name: Option<&'a StringArray>,
+    attributes: Option<&'a StringArray>,
+    resource_attributes: Option<&'a StringArray>,
+    scope_name: Option<&'a StringArray>,
+    scope_version: Option<&'a StringArray>,
+    /// Every other column the mapping can read, which becomes an attribute
+    /// named for it.
+    rest: Vec<(&'a str, ColumnReader<'a>)>,
+}
+
+impl<'a> LogColumns<'a> {
+    /// Find every canonical column of `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when a canonical column holds a
+    /// type its meaning cannot be read from: a text column that is not Utf8,
+    /// or a time, severity or flags column that is not a number or a timestamp.
+    fn read(batch: &'a RecordBatch) -> Result<Self, SaciError> {
+        let mut columns = Self::default();
+        for (index, field) in batch.schema_ref().fields().iter().enumerate() {
+            let name = field.name().as_str();
+            let text = || text_column(SINK_WHAT, batch, index);
+            let number = || number_column(SINK_WHAT, batch, index);
+            match name {
+                column::TIMESTAMP => columns.timestamp = Some(number()?),
+                column::OBSERVED_TIMESTAMP => columns.observed_timestamp = Some(number()?),
+                column::SEVERITY_NUMBER => columns.severity_number = Some(number()?),
+                column::FLAGS => columns.flags = Some(number()?),
+                column::SEVERITY_TEXT => columns.severity_text = Some(text()?),
+                column::BODY => columns.body = Some(text()?),
+                column::BODY_TYPE => columns.body_type = Some(text()?),
+                column::TRACE_ID => columns.trace_id = Some(text()?),
+                column::SPAN_ID => columns.span_id = Some(text()?),
+                column::EVENT_NAME => columns.event_name = Some(text()?),
+                column::ATTRIBUTES => columns.attributes = Some(text()?),
+                column::RESOURCE_ATTRIBUTES => columns.resource_attributes = Some(text()?),
+                column::SCOPE_NAME => columns.scope_name = Some(text()?),
+                column::SCOPE_VERSION => columns.scope_version = Some(text()?),
+                _ => {
+                    if let Some(reader) = ColumnReader::new(batch.column(index).as_ref()) {
+                        columns.rest.push((name, reader));
+                    }
+                }
+            }
+        }
+        Ok(columns)
+    }
+}
+
+/// The OTLP body a `body` cell stands for.
+fn body_value(row: usize, text: &str, body_type: Option<&str>) -> Result<AnyValue, SaciError> {
+    match body_type {
+        None | Some("string") => Ok(AnyValue {
+            value: Some(any_value::Value::StringValue(text.to_string())),
+        }),
+        Some("json") => {
+            let json: Json = serde_json::from_str(text).map_err(|e| {
+                SaciError::generic(format!(
+                    "{SINK_WHAT}: row {row}'s body is marked json and is not JSON: {e}"
+                ))
+            })?;
+            let value = json_into_any_value(json);
+            finite_any_value_at(row, column::BODY, &value)?;
+            Ok(value)
+        }
+        Some(other) => Err(SaciError::generic(format!(
+            "{SINK_WHAT}: row {row}'s {} is '{other}', and the values are string and json",
+            column::BODY_TYPE
+        ))),
+    }
 }
 
 /// Convert a [`RecordBatch`] into an [`ExportLogsServiceRequest`].
@@ -253,222 +393,148 @@ fn is_canonical_log_col(name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`SaciError::Generic`] if `attributes`, `resource_attributes`,
-/// `trace_id`, or `span_id` holds an invalid value.
+/// Returns [`SaciError::Configuration`] if a canonical column has a type its
+/// meaning cannot be read from, and [`SaciError::Generic`] if `attributes`,
+/// `resource_attributes`, `body`, `trace_id`, or `span_id` holds an invalid
+/// value.
 pub fn record_batch_to_logs_request(
     batch: &RecordBatch,
     service_name: Option<&str>,
 ) -> Result<ExportLogsServiceRequest, SaciError> {
     let fallback_ts = now_unix_nanos();
-    let schema = batch.schema();
-    type LogGroup = (
-        String,
-        Vec<KeyValue>,
-        String,
-        Option<InstrumentationScope>,
-        Vec<LogRecord>,
-    );
-    let mut grouped: Vec<LogGroup> = Vec::new();
+    let columns = LogColumns::read(batch)?;
+    let mut grouped: Grouped<LogRecord> = Grouped::new();
 
     for row in 0..batch.num_rows() {
-        let mut timestamp = fallback_ts;
-        let mut observed_timestamp = 0u64;
-        let mut severity_number = 0i32;
-        let mut severity_text = String::new();
-        let mut body: Option<AnyValue> = None;
-        let mut trace_id = Vec::new();
-        let mut span_id = Vec::new();
-        let mut flags = 0u32;
-        let mut event_name = String::new();
-        let mut attr_map = Map::new();
-        let mut extra_attrs: Vec<KeyValue> = Vec::new();
-        let mut res_attrs: Vec<KeyValue> = Vec::new();
-        let mut scope_name = String::new();
-        let mut scope_version = String::new();
+        let timestamp = columns
+            .timestamp
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(fallback_ts);
+        let observed_timestamp = columns
+            .observed_timestamp
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(0);
+        let severity_number = match columns.severity_number.as_ref().map(|r| r.cell(row)) {
+            Some(Cell::I64(v)) => v as i32,
+            Some(Cell::U64(v)) => v as i32,
+            _ => 0,
+        };
+        let flags = columns
+            .flags
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(0) as u32;
+        let body = match text_at(columns.body, row) {
+            Some(text) => Some(body_value(row, text, text_at(columns.body_type, row))?),
+            None => None,
+        };
+        let trace_id = match text_at(columns.trace_id, row) {
+            Some(text) => parse_hex_id(SINK_WHAT, column::TRACE_ID, row, text, 16)?,
+            None => Vec::new(),
+        };
+        let span_id = match text_at(columns.span_id, row) {
+            Some(text) => parse_hex_id(SINK_WHAT, column::SPAN_ID, row, text, 8)?,
+            None => Vec::new(),
+        };
 
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let name = field.name().as_str();
-            let Some(cell) = cell_at(batch, col_idx, row) else {
-                continue;
-            };
-            if matches!(cell, Cell::Null) {
-                continue;
-            }
-            if is_canonical_log_col(name) {
-                match name {
-                    column::TIMESTAMP => {
-                        if let Some(ts) = u64_of(&cell) {
-                            timestamp = ts;
-                        }
-                    }
-                    column::OBSERVED_TIMESTAMP => {
-                        if let Some(ts) = u64_of(&cell) {
-                            observed_timestamp = ts;
-                        }
-                    }
-                    column::SEVERITY_NUMBER => {
-                        severity_number = match cell {
-                            Cell::I64(v) => v as i32,
-                            Cell::U64(v) => v as i32,
-                            _ => 0,
-                        };
-                    }
-                    column::SEVERITY_TEXT => {
-                        if let Cell::Text(s) = cell {
-                            severity_text = s;
-                        }
-                    }
-                    column::BODY => {
-                        let s = match cell {
-                            Cell::Text(s) => s,
-                            other => cell_to_json(&other).to_string(),
-                        };
-                        body = Some(AnyValue {
-                            value: Some(any_value::Value::StringValue(s)),
-                        });
-                    }
-                    column::TRACE_ID => {
-                        if let Cell::Text(s) = cell {
-                            trace_id = parse_hex_id(SINK_WHAT, name, row, &s, 16)?;
-                        }
-                    }
-                    column::SPAN_ID => {
-                        if let Cell::Text(s) = cell {
-                            span_id = parse_hex_id(SINK_WHAT, name, row, &s, 8)?;
-                        }
-                    }
-                    column::FLAGS => {
-                        flags = u64_of(&cell).unwrap_or(0) as u32;
-                    }
-                    column::EVENT_NAME => {
-                        if let Cell::Text(s) = cell {
-                            event_name = s;
-                        }
-                    }
-                    column::ATTRIBUTES => {
-                        if let Cell::Text(s) = cell {
-                            let parsed = parse_object(SINK_WHAT, name, &s)?;
-                            for (k, v) in parsed {
-                                attr_map.insert(k, v);
-                            }
-                        }
-                    }
-                    column::RESOURCE_ATTRIBUTES => {
-                        if let Cell::Text(s) = cell {
-                            let parsed = parse_object(SINK_WHAT, name, &s)?;
-                            res_attrs = json_into_attributes(&parsed);
-                        }
-                    }
-                    column::SCOPE_NAME => {
-                        if let Cell::Text(s) = cell {
-                            scope_name = s;
-                        }
-                    }
-                    column::SCOPE_VERSION => {
-                        if let Cell::Text(s) = cell {
-                            scope_version = s;
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                extra_attrs.push(KeyValue {
-                    key: name.to_string(),
-                    value: Some(json_to_any_value(&cell_to_json(&cell))),
+        let mut attr_map = match text_at(columns.attributes, row) {
+            Some(text) => parse_object_at(SINK_WHAT, row, column::ATTRIBUTES, text)?,
+            None => Map::new(),
+        };
+        let embedded_scope = take_scope(SINK_WHAT, row, &mut attr_map)?;
+        let mut attributes = json_into_attribute_list(attr_map);
+        for (name, reader) in &columns.rest {
+            let cell = reader.cell(row);
+            if cell != Cell::Null && !attributes.iter().any(|existing| existing.key == *name) {
+                attributes.push(KeyValue {
+                    key: (*name).to_string(),
+                    value: Some(json_into_any_value(cell_into_json(cell))),
                     key_strindex: 0,
                 });
             }
         }
+        finite_attributes_at(row, column::ATTRIBUTES, &attributes)?;
 
-        let mut attributes = json_into_attributes(&attr_map);
-        for kv in extra_attrs {
-            if !attributes.iter().any(|existing| existing.key == kv.key) {
-                attributes.push(kv);
+        let raw_resource = text_at(columns.resource_attributes, row);
+        let resource = grouped.resource(raw_resource, || {
+            let mut attributes = match raw_resource {
+                Some(text) => json_into_attribute_list(parse_object_at(
+                    SINK_WHAT,
+                    row,
+                    column::RESOURCE_ATTRIBUTES,
+                    text,
+                )?),
+                None => Vec::new(),
+            };
+            if let Some(service) = service_name
+                && !attributes.iter().any(|kv| kv.key == "service.name")
+            {
+                attributes.push(service_name_attribute(service));
             }
-        }
-        if let Some(svc) = service_name
-            && !res_attrs.iter().any(|kv| kv.key == "service.name")
-        {
-            res_attrs.push(KeyValue {
-                key: "service.name".to_string(),
-                value: Some(AnyValue {
-                    value: Some(any_value::Value::StringValue(svc.to_string())),
-                }),
-                key_strindex: 0,
-            });
-        }
-        crate::connector::otlp::schema::finite_attributes(
-            &format!("row {row}'s attributes"),
-            &attributes,
-        )?;
-        crate::connector::otlp::schema::finite_attributes(
-            &format!("row {row}'s resource_attributes"),
-            &res_attrs,
-        )?;
-        let scope = if scope_name.is_empty() && scope_version.is_empty() {
-            None
-        } else {
-            Some(InstrumentationScope {
-                name: scope_name,
-                version: scope_version,
-                attributes: Vec::new(),
-                dropped_attributes_count: 0,
-            })
-        };
-        let r_key = attributes_key(&res_attrs);
-        let s_key = scope_key(&scope);
-        let rec = LogRecord {
-            time_unix_nano: timestamp,
-            observed_time_unix_nano: observed_timestamp,
-            severity_number,
-            severity_text,
-            body,
-            attributes,
-            dropped_attributes_count: 0,
-            flags,
-            trace_id,
-            span_id,
-            event_name,
-        };
-        if let Some(entry) = grouped
-            .iter_mut()
-            .find(|(rk, _, sk, _, _)| rk == &r_key && sk == &s_key)
-        {
-            entry.4.push(rec);
-        } else {
-            grouped.push((r_key, res_attrs, s_key, scope, vec![rec]));
-        }
-    }
+            finite_attributes_at(row, column::RESOURCE_ATTRIBUTES, &attributes)?;
+            Ok(attributes)
+        })?;
 
-    let mut resource_logs: Vec<ResourceLogs> = Vec::new();
-    for (r_key, res_attrs, _, scope, recs) in grouped {
-        let scope_entry = ScopeLogs {
+        // The columns say what a scope is called; the attributes the source
+        // carried under `otel.scope` fill in what they leave out.
+        let (embedded_name, embedded_version, scope_attributes) = match embedded_scope {
+            Some(scope) => (scope.name, scope.version, scope.attributes),
+            None => (String::new(), String::new(), Vec::new()),
+        };
+        let scope_name = text_at(columns.scope_name, row)
+            .and_then(non_empty)
+            .unwrap_or(&embedded_name);
+        let scope_version = text_at(columns.scope_version, row)
+            .and_then(non_empty)
+            .unwrap_or(&embedded_version);
+        let scope = grouped.scope(resource, scope_name, scope_version, scope_attributes);
+
+        grouped.push(
+            resource,
             scope,
-            log_records: recs,
-            schema_url: String::new(),
-        };
-        if let Some(rl) = resource_logs.iter_mut().find(|rl| {
-            let attrs = rl
-                .resource
-                .as_ref()
-                .map(|r| r.attributes.as_slice())
-                .unwrap_or(&[]);
-            attributes_key(attrs) == r_key
-        }) {
-            rl.scope_logs.push(scope_entry);
-        } else {
-            resource_logs.push(ResourceLogs {
-                resource: Some(Resource {
-                    attributes: res_attrs,
-                    dropped_attributes_count: 0,
-                    entity_refs: Vec::new(),
-                }),
-                scope_logs: vec![scope_entry],
-                schema_url: String::new(),
-            });
-        }
+            LogRecord {
+                time_unix_nano: timestamp,
+                observed_time_unix_nano: observed_timestamp,
+                severity_number,
+                severity_text: text_at(columns.severity_text, row)
+                    .unwrap_or_default()
+                    .to_string(),
+                body,
+                attributes,
+                dropped_attributes_count: 0,
+                flags,
+                trace_id,
+                span_id,
+                event_name: text_at(columns.event_name, row)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+        );
     }
 
+    let resource_logs = grouped
+        .into_resources()
+        .into_iter()
+        .map(|resource| ResourceLogs {
+            resource: Some(Resource {
+                attributes: resource.attributes,
+                dropped_attributes_count: 0,
+                entity_refs: Vec::new(),
+            }),
+            scope_logs: resource
+                .scopes
+                .into_iter()
+                .map(|scope| ScopeLogs {
+                    scope: scope.scope,
+                    log_records: scope.records,
+                    schema_url: String::new(),
+                })
+                .collect(),
+            schema_url: String::new(),
+        })
+        .collect();
     Ok(ExportLogsServiceRequest { resource_logs })
 }
 
@@ -537,9 +603,9 @@ pub fn encode_logs_response(
 }
 
 fn logs_decoder() -> Arc<DecodeSignalFn> {
-    Arc::new(|what, encoding, body, target| {
+    Arc::new(|what, encoding, body, schema| {
         let request = decode_logs(encoding, what, body)?;
-        let batch = logs_request_to_record_batch(&request, target)?;
+        let batch = logs_onto(&request, schema)?;
         let encoded = encode_logs_response(
             encoding,
             &ExportLogsServiceResponse {
@@ -704,7 +770,8 @@ impl Connector for OtlpLogsConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int64Array, StringArray};
+    use arrow_array::{Array as _, Int64Array, StringArray};
+    use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 
     #[test]
     fn canonical_logs_round_trip_protobuf_and_json() {
@@ -721,6 +788,7 @@ mod tests {
                 Arc::new(arrow_array::Int32Array::from(vec![9])),
                 Arc::new(StringArray::from(vec![Some("INFO")])),
                 Arc::new(StringArray::from(vec![Some("user signed in")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
                 Arc::new(StringArray::from(vec![Some(
                     "0123456789abcdef0123456789abcdef",
                 )])),
@@ -843,5 +911,242 @@ mod tests {
         )
         .expect("nan batch");
         assert!(record_batch_to_logs_request(&nan_attr, None).is_err());
+    }
+
+    fn string_value(text: &str) -> AnyValue {
+        AnyValue {
+            value: Some(any_value::Value::StringValue(text.to_string())),
+        }
+    }
+
+    fn log_request(
+        record: LogRecord,
+        scope: Option<InstrumentationScope>,
+    ) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: None,
+                scope_logs: vec![ScopeLogs {
+                    scope,
+                    log_records: vec![record],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+    }
+
+    fn text<'a>(batch: &'a RecordBatch, name: &str) -> &'a StringArray {
+        batch
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("the batch has a '{name}' column"))
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("a Utf8 column")
+    }
+
+    /// The OTLP contract tells a receiver to treat an id that is not 16 or 8
+    /// bytes as absent. The source used to hex-encode any length, and the sink
+    /// then refused the whole forwarded batch for it.
+    #[test]
+    fn an_id_of_the_wrong_length_reads_as_null_and_the_batch_forwards() {
+        let record = LogRecord {
+            time_unix_nano: 1,
+            severity_number: 9,
+            body: Some(string_value("kept")),
+            trace_id: vec![1; 8],
+            span_id: vec![2; 4],
+            ..Default::default()
+        };
+        let batch =
+            logs_request_to_record_batch(&log_request(record, None), None).expect("to batch");
+        assert!(text(&batch, column::TRACE_ID).is_null(0));
+        assert!(text(&batch, column::SPAN_ID).is_null(0));
+        let forwarded = record_batch_to_logs_request(&batch, None).expect("the batch forwards");
+        let record = &forwarded.resource_logs[0].scope_logs[0].log_records[0];
+        assert!(record.trace_id.is_empty() && record.span_id.is_empty());
+    }
+
+    #[test]
+    fn a_structured_body_keeps_its_kind_across_the_round_trip() {
+        let kvlist = AnyValue {
+            value: Some(any_value::Value::KvlistValue(
+                opentelemetry_proto::tonic::common::v1::KeyValueList {
+                    values: vec![
+                        KeyValue {
+                            key: "ms".to_string(),
+                            value: Some(AnyValue {
+                                value: Some(any_value::Value::IntValue(12)),
+                            }),
+                            key_strindex: 0,
+                        },
+                        KeyValue {
+                            key: "user".to_string(),
+                            value: Some(string_value("a")),
+                            key_strindex: 0,
+                        },
+                    ],
+                },
+            )),
+        };
+        let record = LogRecord {
+            time_unix_nano: 1,
+            body: Some(kvlist.clone()),
+            ..Default::default()
+        };
+        let batch =
+            logs_request_to_record_batch(&log_request(record, None), None).expect("to batch");
+        assert_eq!(text(&batch, "body_type").value(0), "json");
+
+        let forwarded = record_batch_to_logs_request(&batch, None).expect("forwards");
+        let record = &forwarded.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(record.body, Some(kvlist), "the body is still a kvlist");
+    }
+
+    #[test]
+    fn a_string_body_stays_a_string_and_carries_no_body_type() {
+        let record = LogRecord {
+            time_unix_nano: 1,
+            body: Some(string_value("{\"looks\":\"like json\"}")),
+            ..Default::default()
+        };
+        let batch =
+            logs_request_to_record_batch(&log_request(record, None), None).expect("to batch");
+        assert!(text(&batch, "body_type").is_null(0));
+        let forwarded = record_batch_to_logs_request(&batch, None).expect("forwards");
+        let record = &forwarded.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(record.body, Some(string_value("{\"looks\":\"like json\"}")));
+    }
+
+    #[test]
+    fn a_scope_keeps_its_attributes_across_the_round_trip() {
+        let scope = InstrumentationScope {
+            name: "auth-lib".to_string(),
+            version: "1.2.3".to_string(),
+            attributes: vec![KeyValue {
+                key: "lib.flavor".to_string(),
+                value: Some(string_value("strict")),
+                key_strindex: 0,
+            }],
+            dropped_attributes_count: 0,
+        };
+        let record = LogRecord {
+            time_unix_nano: 1,
+            body: Some(string_value("x")),
+            attributes: vec![KeyValue {
+                key: "user".to_string(),
+                value: Some(string_value("a")),
+                key_strindex: 0,
+            }],
+            ..Default::default()
+        };
+        let batch = logs_request_to_record_batch(&log_request(record, Some(scope.clone())), None)
+            .expect("to batch");
+        let forwarded = record_batch_to_logs_request(&batch, None).expect("forwards");
+        let scope_logs = &forwarded.resource_logs[0].scope_logs[0];
+        assert_eq!(scope_logs.scope.as_ref(), Some(&scope));
+        assert_eq!(
+            scope_logs.log_records[0].attributes.len(),
+            1,
+            "the scope key is not left behind as a record attribute"
+        );
+    }
+
+    /// A canonical column of a type the mapping cannot read used to export as
+    /// if the column were absent, with no error.
+    #[test]
+    fn a_canonical_column_of_the_wrong_type_is_refused() {
+        let body_as_large = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                column::BODY,
+                DataType::LargeUtf8,
+                true,
+            )])),
+            vec![Arc::new(arrow_array::LargeStringArray::from(vec!["lost"]))],
+        )
+        .expect("batch");
+        let error = record_batch_to_logs_request(&body_as_large, None)
+            .expect_err("a body the sink cannot read must not vanish");
+        assert_eq!(error.category(), "configuration", "{error}");
+        assert!(error.to_string().contains("body"), "{error}");
+
+        let severity_as_text = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                column::SEVERITY_NUMBER,
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec!["9"]))],
+        )
+        .expect("batch");
+        let error = record_batch_to_logs_request(&severity_as_text, None)
+            .expect_err("a severity that is not a number is refused");
+        assert_eq!(error.category(), "configuration", "{error}");
+    }
+
+    #[test]
+    fn a_declared_column_a_request_leaves_empty_names_the_logs_connector() {
+        let declared = Schema::new(vec![Field::new("required_tag", DataType::Utf8, false)]);
+        let record = LogRecord {
+            time_unix_nano: 1,
+            body: Some(string_value("x")),
+            ..Default::default()
+        };
+        let error = logs_request_to_record_batch(&log_request(record, None), Some(&declared))
+            .expect_err("the declared column has no value");
+        let message = error.to_string();
+        assert!(message.contains("OtlpLogsSource"), "{message}");
+        assert!(!message.contains("OtlpMetricsSource"), "{message}");
+    }
+
+    /// Rows from several resources, interleaved, come out grouped under one
+    /// resource each, in the order the resources first appeared.
+    #[test]
+    fn interleaved_resources_and_scopes_are_grouped_once_each() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(column::BODY, DataType::Utf8, true),
+            Field::new(column::RESOURCE_ATTRIBUTES, DataType::Utf8, true),
+            Field::new(column::SCOPE_NAME, DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a1", "b1", "a2", "b2", "a3"])),
+                Arc::new(StringArray::from(vec![
+                    "{\"pod\":\"a\"}",
+                    "{\"pod\":\"b\"}",
+                    "{\"pod\":\"a\"}",
+                    "{\"pod\":\"b\"}",
+                    "{\"pod\":\"a\"}",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("x"),
+                    Some("x"),
+                    Some("y"),
+                    Some("x"),
+                    Some("x"),
+                ])),
+            ],
+        )
+        .expect("batch");
+        let request = record_batch_to_logs_request(&batch, None).expect("forwards");
+        let bodies = |scope: &ScopeLogs| -> Vec<String> {
+            scope
+                .log_records
+                .iter()
+                .map(|r| match r.body.as_ref().and_then(|b| b.value.as_ref()) {
+                    Some(any_value::Value::StringValue(s)) => s.clone(),
+                    other => panic!("a string body, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(request.resource_logs.len(), 2, "one resource per pod");
+        let pod_a = &request.resource_logs[0];
+        assert_eq!(pod_a.scope_logs.len(), 2, "scopes x and y under pod a");
+        assert_eq!(bodies(&pod_a.scope_logs[0]), vec!["a1", "a3"]);
+        assert_eq!(bodies(&pod_a.scope_logs[1]), vec!["a2"]);
+        let pod_b = &request.resource_logs[1];
+        assert_eq!(pod_b.scope_logs.len(), 1);
+        assert_eq!(bodies(&pod_b.scope_logs[0]), vec!["b1", "b2"]);
     }
 }

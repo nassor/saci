@@ -26,8 +26,9 @@ use openraft::Snapshot;
 use super::wire::{read_frame, write_frame};
 #[cfg(feature = "distributed-raft")]
 use super::{
-    IDLE_READ_TIMEOUT, MAX_ACCEPTED_CONNECTIONS, RpcEnvelope, RpcResponse,
-    SNAPSHOT_MAX_CONCURRENT_TRANSFERS, SNAPSHOT_MAX_TRANSFER_BYTES, SNAPSHOT_TRANSFER_IDLE_TIMEOUT,
+    IDLE_READ_TIMEOUT, MAX_ACCEPTED_CONNECTIONS, PROPOSAL_TIMEOUT_REFUSAL, RpcEnvelope,
+    RpcResponse, SNAPSHOT_MAX_CONCURRENT_TRANSFERS, SNAPSHOT_MAX_TRANSFER_BYTES,
+    SNAPSHOT_TRANSFER_IDLE_TIMEOUT,
 };
 #[cfg(feature = "distributed-raft")]
 use crate::distributed::consensus::driver::raft_impl::MembershipCtx;
@@ -377,7 +378,7 @@ async fn handle_envelope(
             let write_result = tokio::time::timeout(
                 SERVER_WRITE_TIMEOUT,
                 crate::distributed::consensus::driver::raft_impl::client_write_with_lease_retry(
-                    raft, command,
+                    raft, &command,
                 ),
             )
             .await;
@@ -399,7 +400,7 @@ async fn handle_envelope(
                 },
                 Err(_elapsed) => RpcResponse::ProposalResult {
                     ok: None,
-                    err: Some("server-side client_write timeout".to_string()),
+                    err: Some(PROPOSAL_TIMEOUT_REFUSAL.to_string()),
                 },
             }
         }
@@ -613,7 +614,6 @@ mod tests {
             source_node_id: 2,
             sender_epoch: 1,
             ring_hash: 0,
-            target_ordinal: 0,
             sequence: 1,
             ipc_bytes: Arc::new(vec![1, 2, 3]),
         };

@@ -212,25 +212,34 @@ impl ParquetCodec {
         self
     }
 
-    /// Enable or disable bloom filter writing for all columns.
+    /// Enable or disable bloom filter writing for all columns. Next to a
+    /// [`bloom_filter_columns`](Self::bloom_filter_columns) list, `true` means
+    /// those columns and `false` is a configuration error.
     pub fn bloom_filter_enabled(mut self, enabled: bool) -> Self {
         self.bloom_filter_enabled = Some(enabled);
         self
     }
 
-    /// Set the default false-positive probability for bloom filters.
+    /// Set the false-positive probability for bloom filters: of the listed
+    /// columns when there are any, of every column otherwise. With no list, it
+    /// switches filters on for every column unless
+    /// [`bloom_filter_enabled`](Self::bloom_filter_enabled) is `false`.
     pub fn bloom_filter_fpp(mut self, fpp: f64) -> Self {
         self.bloom_filter_fpp = Some(fpp);
         self
     }
 
-    /// Set the expected number of distinct values for bloom filters.
+    /// Set the expected number of distinct values for bloom filters: of the
+    /// listed columns when there are any, of every column otherwise. With no
+    /// list, it switches filters on for every column unless
+    /// [`bloom_filter_enabled`](Self::bloom_filter_enabled) is `false`.
     pub fn bloom_filter_ndv(mut self, ndv: u64) -> Self {
         self.bloom_filter_ndv = Some(ndv);
         self
     }
 
-    /// Enable bloom filters for specific column names.
+    /// Write bloom filters for these columns only. The false-positive and
+    /// distinct-value settings then tune them, and every other column gets none.
     pub fn bloom_filter_columns(mut self, columns: Vec<String>) -> Self {
         self.bloom_filter_columns = columns;
         self
@@ -269,39 +278,65 @@ impl ParquetCodec {
         if let Some(stats) = self.statistics_enabled {
             builder = builder.set_statistics_enabled(stats.to_parquet());
         }
-        if let Some(enabled) = self.bloom_filter_enabled {
-            builder = builder.set_bloom_filter_enabled(enabled);
-        }
-        if let Some(fpp) = self.bloom_filter_fpp {
-            if !fpp.is_finite() || fpp <= 0.0 || fpp >= 1.0 {
+        let fpp = match self.bloom_filter_fpp {
+            Some(fpp) if !fpp.is_finite() || fpp <= 0.0 || fpp >= 1.0 => {
                 return Err(SaciError::configuration(
                     "parquet: 'bloom_filter_fpp' must be strictly between 0.0 and 1.0",
                 ));
             }
-            builder = builder.set_bloom_filter_fpp(fpp);
+            other => other,
+        };
+        if self.bloom_filter_ndv == Some(0) {
+            return Err(SaciError::configuration(
+                "parquet: 'bloom_filter_ndv' must be at least 1",
+            ));
         }
-        if let Some(ndv) = self.bloom_filter_ndv {
-            if ndv == 0 {
+        let ndv = self.bloom_filter_ndv;
+        if self.bloom_filter_columns.is_empty() {
+            // File-wide. The false-positive and distinct-value settings switch bloom
+            // filters on for every column by themselves, so an explicit `false` keeps
+            // them out.
+            if let Some(enabled) = self.bloom_filter_enabled {
+                builder = builder.set_bloom_filter_enabled(enabled);
+            }
+            if self.bloom_filter_enabled != Some(false) {
+                if let Some(fpp) = fpp {
+                    builder = builder.set_bloom_filter_fpp(fpp);
+                }
+                if let Some(ndv) = ndv {
+                    builder = builder.set_bloom_filter_max_ndv(ndv);
+                }
+            }
+        } else {
+            if self.bloom_filter_enabled == Some(false) {
                 return Err(SaciError::configuration(
-                    "parquet: 'bloom_filter_ndv' must be at least 1",
+                    "parquet: bloom_filter_enabled=#false contradicts bloom_filter_columns",
                 ));
             }
-            builder = builder.set_bloom_filter_max_ndv(ndv);
-        }
-        for col in &self.bloom_filter_columns {
-            if col.trim().is_empty() {
-                return Err(SaciError::configuration(
-                    "parquet: 'bloom_filter_columns' entries must not be empty",
-                ));
+            // The listed columns alone get filters, each with its own settings; the
+            // file-wide defaults stay untouched so no other column inherits one.
+            for col in &self.bloom_filter_columns {
+                if col.trim().is_empty() {
+                    return Err(SaciError::configuration(
+                        "parquet: 'bloom_filter_columns' entries must not be empty",
+                    ));
+                }
+                if let Some(s) = schema
+                    && s.index_of(col).is_err()
+                {
+                    return Err(SaciError::configuration(format!(
+                        "parquet: bloom_filter_columns column '{col}' is not in schema"
+                    )));
+                }
+                let path = ColumnPath::from(col.as_str());
+                builder = builder.set_column_bloom_filter_enabled(path.clone(), true);
+                if let Some(fpp) = fpp {
+                    builder = builder.set_column_bloom_filter_fpp(path.clone(), fpp);
+                }
+                if let Some(ndv) = ndv {
+                    builder = builder.set_column_bloom_filter_max_ndv(path, ndv);
+                }
             }
-            if let Some(s) = schema
-                && s.index_of(col).is_err()
-            {
-                return Err(SaciError::configuration(format!(
-                    "parquet: bloom_filter_columns column '{col}' is not in schema"
-                )));
-            }
-            builder = builder.set_column_bloom_filter_enabled(ColumnPath::from(col.as_str()), true);
         }
         Ok(builder.build())
     }
@@ -445,7 +480,8 @@ fn open_parquet<T: ChunkReader + 'static>(
 /// - `bloom_filter_enabled`: boolean
 /// - `bloom_filter_fpp`: float in `(0.0, 1.0)`
 /// - `bloom_filter_ndv`: positive integer
-/// - `bloom_filter_columns`: string or array of column names
+/// - `bloom_filter_columns`: string or array of column names; with it, only those
+///   columns get filters and `bloom_filter_enabled=#false` is an error
 /// - `statistics_enabled`: `"none"`, `"chunk"`, or `"page"`
 pub struct ParquetCodecFactory;
 
@@ -920,6 +956,7 @@ mod tests {
             "data_page_size_limit 0",
             "bloom_filter_fpp 1.5",
             "bloom_filter_ndv 0",
+            "bloom_filter_enabled #false\nbloom_filter_columns \"id\"",
             "statistics_enabled \"bogus\"",
         ] {
             let options = crate::codec::from_kdl_str(bad_kdl).expect("parse kdl");
@@ -1097,5 +1134,75 @@ mod tests {
         };
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("no_such_col"), "got: {err}");
+    }
+
+    /// Which columns of a file written through `codec` carry a bloom filter.
+    fn bloom_filtered(codec: &ParquetCodec) -> Vec<bool> {
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer = codec
+            .open_writer(Box::new(file.reopen().expect("reopen for write")), schema())
+            .expect("writer opens");
+        writer.write_batch(&batch(25)).expect("write");
+        writer.finish().expect("finish");
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(file.reopen().expect("reopen for meta"))
+                .expect("reader builder");
+        builder
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(|column| column.bloom_filter_offset().is_some())
+            .collect()
+    }
+
+    #[test]
+    fn bloom_filters_go_to_the_listed_columns_only() {
+        let listed = || ParquetCodec::new().bloom_filter_columns(vec!["id".to_string()]);
+        // The settings tune the listed column; they do not switch the others on.
+        assert_eq!(
+            bloom_filtered(&listed().bloom_filter_fpp(0.01).bloom_filter_ndv(100)),
+            [true, false]
+        );
+        // Enabling filters beside a column list means those columns.
+        assert_eq!(
+            bloom_filtered(&listed().bloom_filter_enabled(true)),
+            [true, false]
+        );
+        assert_eq!(bloom_filtered(&listed()), [true, false]);
+    }
+
+    #[test]
+    fn file_wide_bloom_settings_follow_the_enabled_switch() {
+        // No column list: a tuning setting alone enables every column.
+        assert_eq!(
+            bloom_filtered(&ParquetCodec::new().bloom_filter_fpp(0.01)),
+            [true, true]
+        );
+        // An explicit `false` is not overridden by the tuning settings.
+        assert_eq!(
+            bloom_filtered(
+                &ParquetCodec::new()
+                    .bloom_filter_enabled(false)
+                    .bloom_filter_fpp(0.01)
+                    .bloom_filter_ndv(100)
+            ),
+            [false, false]
+        );
+    }
+
+    #[test]
+    fn disabling_bloom_filters_while_listing_columns_is_a_configuration_error() {
+        let codec = ParquetCodec::new()
+            .bloom_filter_enabled(false)
+            .bloom_filter_columns(vec!["id".to_string()]);
+        let Err(err) = codec.open_writer(Box::new(Vec::new()), schema()) else {
+            panic!("the switch and the list contradict each other");
+        };
+        assert_eq!(err.category(), "configuration");
+        assert_eq!(
+            err.message(),
+            "parquet: bloom_filter_enabled=#false contradicts bloom_filter_columns"
+        );
     }
 }

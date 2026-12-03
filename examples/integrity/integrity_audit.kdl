@@ -49,8 +49,8 @@
 //
 // This workflow holds no Channel node and its wasm node names a module, so
 // `rebuild_blocker` returns `None` and `stop`, `start` and `restart` all
-// succeed. That is the contrast the verifier asserts against `ingest` and
-// `settle` in `integrity.kdl`, which answer 409.
+// succeed. The verifier stops and starts it while rows are still being
+// inserted.
 //
 // Build the processor first, from the repository root:
 //   cargo build --release -p integrity-audit-wasm --target wasm32-wasip3

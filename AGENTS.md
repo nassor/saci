@@ -108,10 +108,13 @@ alone; which to reach for depends on why you're running tests:
   cluster tests in `raft_consensus_chaos` (its `unit` and `idempotency` modules are Docker-free
   and stay), the two Docker-backed tests each in `kafka_service` and `nats_service` (a source to
   sink round trip and the dead letter store's record, replay and consume cycle), one apiece in
-  `postgres_service` and `s3_service`, and two in `mariadb_service`. The one non-Docker
-  exclusion is `saci::turso_synced_roundtrip`, which drives a synced replica against whatever
-  remote endpoint `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table there. Run this
-  constantly; it should stay fast regardless of how large the Docker-backed suites grow. The
+  `postgres_service` and `s3_service`, and two in `mariadb_service`. Two non-Docker exclusions
+  remain. `saci::turso_synced_roundtrip` drives a synced replica against whatever remote endpoint
+  `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table there. `saci::iceberg_interop`
+  reads and writes Iceberg tables with pyiceberg and duckdb, which `python3 -m pip install --user
+  -r crates/saci/tests/fixtures/iceberg/requirements.txt` installs; `ci.yml` installs them and the
+  `ci` profile runs it. Run this constantly; it should stay fast regardless of how large the
+  Docker-backed suites grow. The
   embedded store suite (`redb_store`) and the other distributed suites (`distributed_scheduler`,
   `runner_chaos`, `checkpoint_chaos`, `wasm_chaos`, `distributed_processor_state`) need no daemon
   either: the first drives a local redb file, the rest the in-memory store fixture in
@@ -163,7 +166,7 @@ is off that line entirely: both processor hosts with no `windows`, the only conf
 `window` block sits on a node the build can host and finds no engine, which is what the three
 window-block refusal tests need. A unit test that drives a connector or a byte format through a
 module other than its own is gated on that feature, so each rung compiles. Current scale at the
-four `--lib` rungs, in the order above, is 391, 1013, 1697 and 2987 tests, and 1105 at the fifth.
+four `--lib` rungs, in the order above, is 458, 1204, 2018 and 3454 tests, and 1297 at the fifth.
 Every count here is what nextest runs under the `default` profile, which `cargo nextest list`
 reports too; the profile's excluded tests are in neither.
 
@@ -239,9 +242,16 @@ crates/
 │                             #                 BatchWriter, MessageDecoder, ReadInput, and one
 │                             #                 child module per byte format. skill saci-codecs
 │                             #   operators     Tokio-free Arrow relational, analytical & stream
-│                             #                 operators (Filter, Project, GroupBy, Sort/TopN,
-│                             #                 Unnest, Join, IntervalJoin, LookupJoin,
-│                             #                 Deduplicate, Expr, SqlSystem)
+│                             #                 operators (Filter, Project, GroupBy, Route,
+│                             #                 DataQuality, Sort/TopN, Unnest, Join,
+│                             #                 IntervalJoin, LookupJoin, Deduplicate, Exchange,
+│                             #                 Expr, SqlSystem, plus WindowAggregate with
+│                             #                 `windows`)
+│                             #   tls           Shared rustls client and server helpers
+│                             #                 (ClientTlsConfig, ServerTlsConfig)
+│                             #   crypto        AEAD payload and field encryption (Cipher,
+│                             #                 KeyProvider, EncryptedCodec, EncryptingSink,
+│                             #                 DecryptingSource)
 │                             #   processor     Processor SDK; `wit/` holds the canonical WIT
 │                             #                 package. skill saci-processors
 │                             #   plugin, plugin_abi
@@ -301,6 +311,10 @@ Engine:
   the events and the three nested spans `pipeline/execution.rs` opens (`pipeline.run`,
   `pipeline.stage`, `system.execute`).
 - `metrics`: the OpenTelemetry instruments of the host and the connectors.
+- `tls`: `saci::tls`, the shared rustls helper (`ClientTlsConfig`, `ServerTlsConfig`), turned on by
+  `connector-http`, `connector-peer`, `connector-tcp`, `connector-otlp`, `connector-postgresql`
+  and `codec-avro`.
+- `crypto`: `saci::crypto`, AEAD payload and field encryption. Implies `engine`, and is in `server`.
 
 Authoring SDKs, each for a different artifact:
 
@@ -319,7 +333,7 @@ Connectors and formats: `connector-<name>` compiles `saci::connector::<name>`,
 that need nothing installed or already running (`channel`, `file`, `redb`, `http`, `tcp`, `udp`,
 `peer`); `codecs` enables all five formats. `connector-kafka`, `connector-nats` and
 `connector-udp` imply `codec-ndjson`, `connector-tcp` implies `codec-arrow-ipc`.
-TLS is always compiled into the PostgreSQL, MariaDB and ClickHouse connectors.
+`connector-mariadb` and `connector-clickhouse` compile rustls themselves.
 `connector-kafka` needs `cmake` and a C toolchain for vendored librdkafka.
 
 Host: `service` (KDL config, Registry, runners, HTTP control plane, the `saci-service` binary),
@@ -331,7 +345,7 @@ its connector only when `service` is on too. The full table and what each implie
 `saci-service`.
 
 Bundles: `server` is what `cargo install saci --features server` builds: `service`, `wasm-host`,
-`windows`, `parquet-checkpoint`, `mimalloc`, the seven self-contained connectors and every
+`windows`, `parquet-checkpoint`, `crypto`, `mimalloc`, the seven self-contained connectors and every
 format. `all` turns on every capability, including the eight opt-in connectors, the plugin
 host and a Raft cluster node, but excludes `conformance`, the corpus generator's own switch.
 `crates/saci/tests/feature_bundles.rs` holds both bundles to those rules.
@@ -360,10 +374,13 @@ owns its startup calls `saci::service::serve(config, builder, ServeOptions { .. 
 - **`Source`/`Sink` traits** (`src/io/`, `engine` feature): `Source::finish`, like `Sink::finish`, is
   called once after the last `next_batch`, and defaults to nothing. It is where a source whose
   delivery is a commitment makes it durable, so a caller that dropped the source instead sees the
-  same data again; every wrapper (`Box`, `RetryingSource`, `HealingSource`)
-  forwards it, and the service's runners call it per exit path after the sinks are finished,
+  same data again; the service's runners call it per exit path after the sinks are finished,
   except the cluster DAG runner, which drops a source unfinished when its drain did not
-  complete, so that input is read again.
+  complete, so that input is read again. `Source::position` returns an opaque replay token
+  (default `None`), which a `redb` checkpoint stores, and `Source::seek(&SeekTarget)` (default
+  `SeekOutcome::Unsupported`) is what a cursor reset calls before the first `next_batch`. Every
+  wrapper (`Box`, `RetryingSource`, `HealingSource`, `DecryptingSource`, `TimeWindowSource`)
+  forwards `finish`, `seek` and `position`.
 - **`System` trait** (`src/system.rs`): `meta()` declares field-level read/write access,
   `async fn run(&self, data: &mut Dataset)` does the work, `run_sync` is an optional sync fast path,
   and `retry()` returns the `RetryMode` for the system (default `RetryMode::None`).
@@ -436,7 +453,13 @@ beyond `name()`. `RuntimeDescriptorInfo::name` is not `name()`: the latter is wh
 passed at construction, and what that is differs per runtime kind. A config-loaded `wasm` node gets
 its own declared node id (`ServiceBuilder` calls `loader.load(&spec.id, &spec)`, forwarded into
 `WasmPipelineRuntime::from_bytes`), a `plugin` node gets the plugin manifest's name, and a
-`ServiceBuilder::runtime` native pipeline gets the pipeline's own name.
+`ServiceBuilder::runtime` native pipeline gets the pipeline's own name. Four provided methods
+serve a runtime that keeps its state in memory: `keeps_live_state` (default `false`),
+`restore_live_state(blob)`, `run_live(data)` and `encode_live_state()`. `Pipeline` overrides them
+when it was built with `Pipeline::live_state::<C>()`, which declares the state component like
+`state::<C>()` but leaves it decoded between batches and encodes it only to persist it; every
+other runtime keeps the defaults and runs through `run_batch` with a prior. A stateful operator's
+`state_id` names its own row of that component.
 
 #### System & SystemMeta (`src/system.rs`)
 
@@ -490,13 +513,14 @@ core and take `&RetryMode`: `run_with_retries` (async, `tokio::time::sleep`) and
 
 Tokio-free vectorized Arrow operators compiled in every feature configuration (including
 `wasm32-wasip3` `--features processor`): `FilterSystem`, `ProjectSystem`, `GroupBySystem`,
-`SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem` (`Inner`, `Left`, `Right`, `Full`,
-`Semi`, `Anti`), stateful event-time `IntervalJoinSystem` (`sdk::State<IntervalJoinState>`),
-stateful `LookupJoinSystem` (`sdk::State<LookupJoinState>`), `DeduplicateSystem`
-(`sdk::State<DeduplicateState>` with TTL and `max_keys` bounds), `Expr` parser/evaluator, and
-`SqlSystem` / `SqlQuery`. Re-exported at `saci::operators` and in `saci::prelude`. Operators whose
-output row count differs from the input dataset row count write via `Dataset::set_batch` /
-`Dataset::set_batch_named`.
+`RouteSystem`, `DataQualitySystem`, `SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem`
+(`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`), stateful event-time `IntervalJoinSystem`
+(`sdk::State<IntervalJoinState>`), stateful `LookupJoinSystem` (`sdk::State<LookupJoinState>`),
+`DeduplicateSystem` (`sdk::State<DeduplicateState>` with TTL and `max_keys` bounds),
+`ExchangeSystem`, `Expr` parser/evaluator, and `SqlSystem` / `SqlQuery`, plus `WindowAggregateSystem`
+with `windows` and `DistributedExchangeResource` with `distributed`. Re-exported at
+`saci::operators` and in `saci::prelude`. Operators whose output row count differs from the input
+dataset row count write via `Dataset::set_batch` / `Dataset::set_batch_named`.
 
 #### Windowed aggregation (`src/windows/`, `windows` feature)
 

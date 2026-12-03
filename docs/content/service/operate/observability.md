@@ -328,6 +328,18 @@ lineage {
 }
 ```
 
+The keys:
+
+| Key | Default | What it does |
+|---|---|---|
+| `enabled` | `#false` | serves the lineage API |
+| `endpoint` | none | the OpenLineage collector; omit it to serve the API only |
+| `namespace` | `"saci"` | the namespace of every job and dataset |
+| `job_prefix` | none | prepended to job names as `<prefix>.<workflow_id>` |
+| `api_key` | none | sent to the collector as `Authorization: Bearer` |
+| `emit_on` | `"lifecycle"` | `"lifecycle"` sends `START`, then `COMPLETE`, `FAIL` or `ABORT`; `"pass"` adds a `RUNNING` event per pass |
+| `timeout_ms` | `5000` | the timeout of each request to the collector |
+
 ## 6. Outbound alerting
 
 Add a top-level `alerts` block in standalone mode to send non-blocking
@@ -350,11 +362,27 @@ alerts cooldown_ms=60000 timeout_ms=5000 {
 }
 ```
 
+The keys, by block:
+
+| Block | Keys |
+|---|---|
+| `alerts` | `cooldown_ms` (`0`, off), `timeout_ms` (`5000`) |
+| `webhook "<id>"` | `url`, `header`, `events`, `cooldown_ms` |
+| `slack "<id>"` | `webhook_url`, `channel`, `username`, `events`, `cooldown_ms` |
+| `pagerduty "<id>"` | `routing_key`, `url` (`https://events.pagerduty.com/v2/enqueue`), `severity` (`"error"`; also `"critical"`, `"warning"`, `"info"`), `events`, `cooldown_ms` |
+
 `cooldown_ms` deduplicates repeated notifications per `(target, event, workflow,
-node)` key (`0` disables cooldown deduplication); omitted `events` delivers all
-four event kinds (`dlq_recorded` carries `warning` severity by default, and the
-other three carry `critical`). Reloading the configuration via
-`POST /api/reload` or `SIGHUP` updates alert targets and cooldowns live.
+node)` key (`0` disables cooldown deduplication); a target's own `cooldown_ms`
+overrides the block's. Omitted `events` delivers all four event kinds. Webhook
+payloads carry `severity` `warning` for `dlq_recorded` and `critical` for the
+others, and Slack colors its attachment by the same rule. PagerDuty sends the
+target's `severity`.
+
+A `workflow_failed` alert is sent with `http { control #false }` too, and alerts
+queued when the service exits are delivered first, for up to 5 seconds.
+Delivery failures are logged by target id, never by URL. Reloading the
+configuration via `POST /api/reload` or `SIGHUP` updates alert targets and
+cooldowns live.
 
 ## 7. Stop it cleanly
 

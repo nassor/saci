@@ -123,11 +123,38 @@ pub async fn save_accumulator_state(
     supersedes: Option<Uuid>,
     consumed_shard: Option<ConsumedShard>,
 ) -> SaciResult<()> {
+    let Some(buf) = encode_accumulator_state(store, data)? else {
+        return Ok(());
+    };
+    store
+        .save_accumulator_checkpoint(
+            claim_id,
+            buf,
+            CURRENT_ACCUMULATOR_VERSION,
+            supersedes,
+            consumed_shard,
+        )
+        .await
+}
+
+/// Serialise the `WindowAccumulator` component of `data` for
+/// [`CheckpointStore::save_accumulator_checkpoint`], refusing a payload that
+/// reaches the store's cap before anything is written. `Ok(None)` when the
+/// component is not registered in `data`: there is nothing to checkpoint.
+///
+/// # Errors
+///
+/// Returns a configuration error when the payload reaches the store cap, and
+/// the dataset's own error when it cannot be serialised.
+#[cfg(feature = "windows")]
+pub(crate) fn encode_accumulator_state(
+    store: &(impl CheckpointStore + ?Sized),
+    data: &Dataset,
+) -> SaciResult<Option<Vec<u8>>> {
     use crate::SaciError;
 
-    // If the component isn't in this dataset there's nothing to checkpoint.
     if data.batch_named(WindowAccumulator::name()).is_err() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut buf = Vec::new();
@@ -141,16 +168,7 @@ pub async fn save_accumulator_state(
             buf.len(),
         )));
     }
-
-    store
-        .save_accumulator_checkpoint(
-            claim_id,
-            buf,
-            CURRENT_ACCUMULATOR_VERSION,
-            supersedes,
-            consumed_shard,
-        )
-        .await
+    Ok(Some(buf))
 }
 
 /// Deterministic synthetic claim identifier associated with a partition

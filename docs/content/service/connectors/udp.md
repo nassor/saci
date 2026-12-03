@@ -244,7 +244,9 @@ every `udp` source answers a zero-length datagram from its sender and never deco
 gets a real answer out of the peer's own receive loop. A peer that is not a `udp` source never
 answers, so it needs `kind="icmp"` instead, which reads only what the OS reports: a closed port on a
 reachable host answers with an ICMP port-unreachable, and silence is the only "alive" it has.
-Neither kind can tell a live peer from a host whose firewall drops the report.
+Neither kind can tell a live peer from a host whose firewall drops the report. An `icmp` round can
+also read a dead peer as up when its host rate-limits the ICMP errors it sends, as Windows does
+machine-wide at about 200 a second; a later round finds it down once the limit clears.
 
 Each round clears what the socket already holds before it asks, so its verdict is about that round
 and not an answer left over from the last one. Every peer is probed at once, so a round costs one

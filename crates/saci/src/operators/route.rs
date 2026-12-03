@@ -21,7 +21,6 @@ use crate::sdk::RouteDecision;
 use crate::system::{System, SystemMeta};
 
 use super::expr::Expr;
-use super::time::concat_non_empty;
 
 /// A named predicate rule that routes matching rows/batches to `branch`.
 #[derive(Debug, Clone)]
@@ -251,8 +250,7 @@ impl RouteSystem {
         &self,
         batch: &RecordBatch,
     ) -> SaciResult<(Vec<String>, Option<BranchPayloads>)> {
-        let mut selected = Vec::new();
-        let mut batches: HashMap<String, RecordBatch> = HashMap::new();
+        let mut masks: Vec<(String, BooleanArray)> = Vec::new();
         let mut unclaimed: Option<BooleanArray> = None;
         let mut any_matched: Option<BooleanArray> = None;
 
@@ -287,17 +285,7 @@ impl RouteSystem {
             }
 
             if effective.true_count() > 0 {
-                let slice = filter_record_batch(batch, &effective)
-                    .map_err(|e| SaciError::generic(format!("RouteSystem filter: {e}")))?;
-                if !selected.contains(&rule.branch) {
-                    selected.push(rule.branch.clone());
-                }
-                if let Some(existing) = batches.get(&rule.branch) {
-                    let merged = concat_non_empty(&batch.schema(), &[existing.clone(), slice])?;
-                    batches.insert(rule.branch.clone(), merged);
-                } else {
-                    batches.insert(rule.branch.clone(), slice);
-                }
+                add_branch_mask(&mut masks, &rule.branch, effective)?;
             }
         }
 
@@ -307,18 +295,19 @@ impl RouteSystem {
             let unmatched = not(matched)
                 .map_err(|e| SaciError::generic(format!("RouteSystem default mask: {e}")))?;
             if unmatched.true_count() > 0 {
-                let slice = filter_record_batch(batch, &unmatched)
-                    .map_err(|e| SaciError::generic(format!("RouteSystem default filter: {e}")))?;
-                if !selected.contains(def) {
-                    selected.push(def.clone());
-                }
-                if let Some(existing) = batches.get(def) {
-                    let merged = concat_non_empty(&batch.schema(), &[existing.clone(), slice])?;
-                    batches.insert(def.clone(), merged);
-                } else {
-                    batches.insert(def.clone(), slice);
-                }
+                add_branch_mask(&mut masks, def, unmatched)?;
             }
+        }
+
+        // One filter per branch, after every rule has merged into its mask: rows
+        // that match several rules of one branch appear once, in input order.
+        let mut selected = Vec::with_capacity(masks.len());
+        let mut batches: HashMap<String, RecordBatch> = HashMap::with_capacity(masks.len());
+        for (branch, mask) in masks {
+            let slice = filter_record_batch(batch, &mask)
+                .map_err(|e| SaciError::generic(format!("RouteSystem filter: {e}")))?;
+            selected.push(branch.clone());
+            batches.insert(branch, slice);
         }
 
         Ok((
@@ -355,6 +344,23 @@ fn clean_bool_mask(arr: &BooleanArray) -> BooleanArray {
     BooleanArray::from_iter((0..arr.len()).map(|i| Some(arr.is_valid(i) && arr.value(i))))
 }
 
+/// Add `mask` to `branch`'s mask in `masks`, keeping branches in the order their
+/// first rule matched: a row several rules of one branch select stays one row.
+fn add_branch_mask(
+    masks: &mut Vec<(String, BooleanArray)>,
+    branch: &str,
+    mask: BooleanArray,
+) -> SaciResult<()> {
+    match masks.iter_mut().find(|(name, _)| name == branch) {
+        Some((_, existing)) => {
+            *existing = or_kleene(existing, &mask)
+                .map_err(|e| SaciError::generic(format!("RouteSystem branch mask: {e}")))?;
+        }
+        None => masks.push((branch.to_owned(), mask)),
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl System for RouteSystem {
     fn meta(&self) -> SystemMeta {
@@ -389,7 +395,9 @@ mod tests {
     use arrow_schema::{DataType, Field};
 
     use super::*;
+    #[cfg(feature = "engine")]
     use crate::pipeline::Pipeline;
+    #[cfg(feature = "engine")]
     use crate::runtime::PipelineRuntime;
 
     fn order_schema() -> Arc<Schema> {
@@ -412,6 +420,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "engine")]
     #[tokio::test]
     async fn row_mode_exclusive_splits_and_uses_default() {
         let sys = RouteSystem::new(
@@ -521,5 +530,29 @@ mod tests {
             .default_branch("mixed");
         let (r_all, _) = all.route_batch(&sample_orders()).unwrap();
         assert_eq!(r_all, vec!["mixed"]);
+    }
+
+    #[test]
+    fn non_exclusive_rules_on_one_branch_emit_each_row_once() {
+        let sys = RouteSystem::new(
+            "Order",
+            vec![
+                BranchRule::parse("alerts", "amount >= 10000.0").unwrap(),
+                BranchRule::parse("alerts", "priority = 'high'").unwrap(),
+            ],
+        )
+        .unwrap()
+        .exclusive(false);
+
+        let (routes, payloads) = sys.route_batch(&sample_orders()).unwrap();
+        assert_eq!(routes, vec!["alerts"]);
+        // Row 1 matches both rules and row 2 only the second: each row appears
+        // once, in input order.
+        let payloads = payloads.unwrap();
+        let alerts = &payloads.batches["alerts"];
+        assert_eq!(
+            alerts.column(0).as_primitive::<Int64Type>().values(),
+            &[1, 2]
+        );
     }
 }

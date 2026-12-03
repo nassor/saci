@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::error::SaciError;
-use crate::io::{Source, cast_batch};
+use crate::io::{SeekOutcome, SeekTarget, Source, cast_batch};
 use arrow_array::temporal_conversions::{
     date32_to_datetime, date64_to_datetime, timestamp_ms_to_datetime, timestamp_us_to_datetime,
 };
@@ -330,6 +330,68 @@ impl Source for ClickhouseSource {
         Ok(batch)
     }
 
+    /// A `polling` source moves its in-memory cursor. Its position is not
+    /// stored anywhere, so the origin is `initial_cursor` again. `dump` and
+    /// `query` re-run the whole read every cycle and hold no position.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        let SourceMode::Polling(poll) = &self.config.mode else {
+            return Ok(SeekOutcome::Unsupported(
+                "a dump or query re-reads everything every cycle, so it holds no position",
+            ));
+        };
+        let SourceState::Polling {
+            current_cursor,
+            current_tiebreak,
+            exhausted,
+        } = &mut self.state
+        else {
+            return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+        };
+        let position = if let Some(token) = &target.position {
+            let (cursor, tiebreak): (String, Option<String>) = serde_json::from_slice(token)
+                .map_err(|e| {
+                    SaciError::generic(format!(
+                        "ClickhouseSource: the stored position is not a cursor position: {e}"
+                    ))
+                })?;
+            let position = format!("cursor {cursor}");
+            *current_cursor = Some(cursor);
+            *current_tiebreak = tiebreak;
+            position
+        } else if target.is_origin() {
+            *current_cursor = poll.initial_cursor.clone();
+            *current_tiebreak = None;
+            current_cursor.as_ref().map_or_else(
+                || "the start of the table".to_string(),
+                |c| format!("cursor {c}"),
+            )
+        } else {
+            return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+        };
+        *exhausted = false;
+        self.buffered_batches.clear();
+        self.emitted_batches_this_cycle = 0;
+        Ok(SeekOutcome::Rewound { position })
+    }
+
+    /// The cursor and tiebreak of the last row fetched, as JSON. `None` while
+    /// fetched batches are still queued, because the cursor then runs ahead of
+    /// what was handed out.
+    fn position(&self) -> Option<Vec<u8>> {
+        let SourceState::Polling {
+            current_cursor: Some(cursor),
+            current_tiebreak,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        if !self.buffered_batches.is_empty() {
+            return None;
+        }
+        serde_json::to_vec(&(cursor, current_tiebreak)).ok()
+    }
+
     fn request_batch_rows(&mut self, rows: usize) {
         if rows > 0 {
             self.batch_rows = rows;
@@ -340,6 +402,10 @@ impl Source for ClickhouseSource {
         Ok(())
     }
 }
+
+/// Why a database source cannot seek to a time it holds no position for.
+const NO_STORED_POSITION: &str =
+    "no stored position at or before the target; only a reset to origin can seek this source";
 
 /// Decodes Arrow IPC stream bytes and casts them to `schema`.
 fn decode_arrow_stream(bytes: &[u8], schema: &Arc<Schema>) -> Result<Vec<RecordBatch>, SaciError> {
@@ -759,6 +825,97 @@ mod tests {
         // 0 is ignored
         source.request_batch_rows(0);
         assert_eq!(source.batch_rows, 250);
+    }
+
+    #[tokio::test]
+    async fn seek_moves_and_origin_restores_the_initial_cursor() {
+        use crate::connector::clickhouse::config::{
+            CompressionConfig, ConnectionConfig, PollingMode,
+        };
+        use crate::connector::schema::{FieldSpec, FieldType};
+        use std::collections::HashMap;
+
+        let config = ClickhouseSourceConfig {
+            name: "src".to_string(),
+            connection: ConnectionConfig {
+                url: "http://localhost:8123".to_string(),
+                user: None,
+                password: None,
+                database: "default".to_string(),
+                query_timeout_ms: 30000,
+                compression: CompressionConfig::None,
+                settings: HashMap::new(),
+            },
+            mode: SourceMode::Polling(PollingMode {
+                table: "events".to_string(),
+                cursor_column: "id".to_string(),
+                initial_cursor: Some("5".to_string()),
+                tiebreak_column: None,
+            }),
+            fields: vec![FieldSpec {
+                name: "id".to_string(),
+                ty: FieldType::Int64,
+                nullable: false,
+                precision: None,
+                scale: None,
+                item: None,
+                native_type: None,
+            }],
+            batch_rows: 100,
+            max_batches_per_cycle: 0,
+        };
+        let mut source = ClickhouseSource::new(config).expect("creates source");
+        let position = |source: &ClickhouseSource| -> (String, Option<String>) {
+            serde_json::from_slice(&source.position().expect("a polling source has a position"))
+                .expect("the token is JSON")
+        };
+        async fn run(source: &mut ClickhouseSource, target: SeekTarget) -> SeekOutcome {
+            source.seek(&target).await.expect("seek succeeds")
+        }
+        assert_eq!(position(&source), ("5".to_string(), None));
+
+        let token = serde_json::to_vec(&("9", Some("t"))).expect("token");
+        let outcome = run(
+            &mut source,
+            SeekTarget {
+                unix_ms: 0,
+                position: Some(token),
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, SeekOutcome::Rewound { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(position(&source), ("9".to_string(), Some("t".to_string())));
+
+        let outcome = run(
+            &mut source,
+            SeekTarget {
+                unix_ms: 0,
+                position: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, SeekOutcome::Rewound { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(position(&source), ("5".to_string(), None));
+
+        let outcome = run(
+            &mut source,
+            SeekTarget {
+                unix_ms: 1_700_000_000_000,
+                position: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(outcome, SeekOutcome::Unsupported(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(position(&source), ("5".to_string(), None));
     }
 
     #[test]

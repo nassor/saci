@@ -143,7 +143,7 @@ Kafka's offset commit, JetStream's acknowledgements and the replication slot's c
 - `pause` and `resume` lose nothing. The runner keeps every source object alive, so the acknowledging call still happens on resume. The verifier pauses `settle`, keeps publishing, resumes, and asserts every payment from the pause lands in a window.
 - `stop` and `start`, or a crash, redeliver. Stopping drops the workflow and its connectors, so the broker or the slot replays the last in-flight batch. The verifier stops and starts `audit`, then asserts nothing is missing and any repeated row is byte-identical to its first delivery.
 
-`ingest` and `settle` each hold a Channel node. A channel is one mpsc pair created once per process, so the workflow cannot be rebuilt, and `stop`, `start` and `restart` answer **409 Conflict**. `pause` and `resume` still work. `audit` has no Channel node and its wasm node names a module on disk, so all five verbs work. The verifier asserts both halves of that contrast. [`docs/content/service/operate/workflows.md`](../../docs/content/service/operate/workflows.md) documents the lifecycle verbs.
+`ingest` and `settle` each hold a Channel node. A workflow with a channel half is rebuildable, so `GET /api/workflows` lists `ingest` and `settle` with `restartable: true` and all five verbs are available on every workflow. The verifier asserts that flag for `ingest` and `settle` instead of stopping them, because a stop redelivers the last in-flight batch and the data checks count rows exactly. It stops and starts `audit`. [`docs/content/service/operate/workflows.md`](../../docs/content/service/operate/workflows.md) documents the lifecycle verbs.
 
 ## Reading the result
 
@@ -168,7 +168,6 @@ A failure names the component, the key of the row, and the expected and received
 | `/sink/window` empty while both order sinks are complete | `aggregate` saw its whole merged stream as late. Read `aggregate.late_rows` and `saci_window_late_arrivals_total`; the one healthy-run cause is a watermark restored from a previous run, which is why the config has no `store "redb"` block. |
 | `stream not found: INTEGRITY` | `settle` provisions the JetStream stream and has not started. The publisher waits; if it never appears, check that NATS runs with `-js`. |
 | `Address already in use` on 8088, 8089 or 9099 | Change `http bind` in the config, or the publisher's `--bind`. |
-| `stop` on `ingest` or `settle` returns 409 | By design, both hold a Channel node. Use `pause` and `resume`. |
 | the verifier reports orders "never published" | A previous run's Kafka messages were replayed. Deleting the topic keeps committed offsets, so the consumer group `saci-integrity` must go too; the publisher deletes both. |
 | the publisher exits `2` naming a control plane that answered `/health` | A service is running. Stop both services and re-run. |
 | `consumer group saci-integrity still has members 75s after the delete` | A service was killed instead of stopped, and the broker has not yet evicted the member. Re-run and let the publisher wait, or delete the group with `kafka-consumer-groups.sh --delete --group saci-integrity`. |

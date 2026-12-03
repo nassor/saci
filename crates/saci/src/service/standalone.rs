@@ -133,7 +133,8 @@ use tracing::Instrument as _;
 
 use crate::error::SaciError;
 
-use super::builder::{BuiltWorkflow, RunOptions};
+use super::builder::{BuiltWorkflow, RunOptions, WallClock};
+use super::checkpoint::{Checkpointer, apply_seeks};
 use super::config::RunMode;
 use super::dlq::ReplayCtx;
 use super::flow::{Carry, FlowAdjustment, FlowController, FlowOutcome, FlowSample};
@@ -141,10 +142,17 @@ use super::lifecycle::RunControl;
 #[cfg(feature = "windows")]
 use super::runner::advance_watermark;
 use super::runner::{
-    self, FlowEpisode, NodeRunKind, Nodes, PassLog, deliver_outbound, fan_out_source,
+    self, FlowEpisode, NodeRunKind, NodeState, Nodes, PassLog, deliver_outbound, fan_out_source,
     finish_all_sinks, finish_all_sources, flush_and_finish_all, log_flow_finish, log_flow_start,
     record_flow_decision, report_sink_backlog, write_staged,
 };
+
+/// The system clock as Unix milliseconds, 0 before the epoch.
+fn system_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// Serialize a shared node id as a plain string; serde's `Arc` support sits
 /// behind its `rc` feature, which this crate does not otherwise need.
@@ -253,6 +261,7 @@ pub(crate) async fn run(
         control: RunControl { cancel, pause },
         live_stats,
         state,
+        wall_clock,
     } = options;
     let BuiltWorkflow {
         workflow_id,
@@ -265,7 +274,7 @@ pub(crate) async fn run(
         lineage,
         ..
     } = built;
-    let lineage_run_id = format!("{workflow_id}-{:016x}", rand::random::<u64>());
+    let lineage_run_id = uuid::Uuid::now_v7().to_string();
     if let Some(l) = &lineage {
         l.emit_start(&workflow_id, &lineage_run_id);
     }
@@ -339,15 +348,15 @@ pub(crate) async fn run(
     #[cfg(not(feature = "tracing"))]
     let _ = &workflow_id;
     // Interval/one-shot processor state carry, opt-in per store: with
-    // `store "redb" { batch_resume #true }` the runner threads the processor
-    // state blob as `prior` and persists it, so a restarted service resumes
+    // `store "redb" { batch_resume #true }` the runner carries each node's
+    // state across passes and persists it, so a restarted service resumes
     // from its last save point. Default (no store or no flag): per-call
     // fresh-Store behaviour. The workflow carries the decision.
-    let mut prior: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut states: Vec<NodeState> = (0..n).map(|_| NodeState::default()).collect();
     if batch_resume && let Some(client) = &state {
         for i in 0..n {
             if matches!(kinds[i], NodeRunKind::Processor) {
-                prior[i] = match client.load_prior(&workflow_id, &ids[i]).await {
+                let loaded = match client.load_prior(&workflow_id, &ids[i]).await {
                     Ok(p) => p,
                     Err(e) => {
                         if let Some(l) = &lineage {
@@ -357,9 +366,40 @@ pub(crate) async fn run(
                         return Err(e);
                     }
                 };
+                if let Some(runtime) = runtimes[i].as_deref()
+                    && let Err(e) = states[i].seed(runtime, loaded)
+                {
+                    if let Some(l) = &lineage {
+                        l.emit_fail(&workflow_id, &lineage_run_id, &e.message());
+                        l.flush().await;
+                    }
+                    return Err(e);
+                }
             }
         }
     }
+    // A cursor reset queued a seek for every source it touched, whatever `batch_resume`
+    // says: a consumer group offset or a database offset row rewinds without any prior.
+    let source_indices: Vec<usize> = (0..n)
+        .filter(|&i| kinds[i] == NodeRunKind::Source)
+        .collect();
+    if let Some(client) = &state
+        && let Err(e) = apply_seeks(client, &workflow_id, &ids, &source_indices, &mut sources).await
+    {
+        if let Some(l) = &lineage {
+            l.emit_fail(&workflow_id, &lineage_run_id, &e.message());
+            l.flush().await;
+        }
+        return Err(e);
+    }
+    // Checkpoints only exist where processor state is persisted.
+    let processor_indices: Vec<usize> = (0..n)
+        .filter(|&i| kinds[i] == NodeRunKind::Processor)
+        .collect();
+    let mut checkpointer = state
+        .as_ref()
+        .filter(|_| batch_resume)
+        .map(|client| Checkpointer::new(Arc::clone(client), &workflow_id, Instant::now()));
     // A windowed processor node carries its state across passes whatever the
     // store says. A `window` block is the declaration that this node
     // accumulates event-time state over more than one pass, and a backlog
@@ -428,8 +468,8 @@ pub(crate) async fn run(
         ),
         _ => None,
     };
-    let anchor_wall = std::time::SystemTime::now();
-    let anchor_instant = tokio::time::Instant::now();
+    let wall_ms: WallClock = wall_clock.unwrap_or_else(|| Arc::new(system_unix_ms));
+    let mut cron_failure: Option<SaciError> = None;
     let mut await_cron_tick = cron_schedule.is_some();
 
     // Labelled for the interval pacing arm, which sits inside a second loop
@@ -445,38 +485,78 @@ pub(crate) async fn run(
         pause.park_while_paused(&cancel).await;
 
         if await_cron_tick && let Some(schedule) = &cron_schedule {
-            let now_wall =
-                anchor_wall + tokio::time::Instant::now().saturating_duration_since(anchor_instant);
-            if let Some(delay) = schedule.delay_from(now_wall) {
-                let deadline = tokio::time::Instant::now() + delay;
-                loop {
+            // The target is fixed once per wait and compared with the wall clock on every
+            // slice: a step forward past it fires at once, a step back waits it out.
+            let Some(target_ms) = schedule.next_after_ms(wall_ms()) else {
+                #[cfg(feature = "tracing")]
+                tracing::error!(
+                    workflow = %workflow_id,
+                    "cron schedule has no fire time within 9 years; stopping"
+                );
+                cron_failure = Some(SaciError::configuration(
+                    "run \"cron\": schedule has no fire time within 9 years",
+                ));
+                break 'passes;
+            };
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if pause.is_paused() {
+                    pause.park_while_paused(&cancel).await;
                     if cancel.is_cancelled() {
                         break;
                     }
-                    if pause.is_paused() {
-                        pause.park_while_paused(&cancel).await;
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        // Recompute delay from current wall-clock after unpausing.
-                        continue 'passes;
-                    }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let slice = remaining.min(tokio::time::Duration::from_millis(100));
-                    tokio::select! {
-                        _ = tokio::time::sleep(slice) => {}
-                        _ = cancel.cancelled() => {
-                            #[cfg(feature = "tracing")]
-                            tracing::info!("standalone runner cancelled during cron wait");
-                            break 'passes;
-                        }
+                    // Recompute the target from the current wall clock after unpausing.
+                    continue 'passes;
+                }
+                let now = wall_ms();
+                if now >= target_ms {
+                    break;
+                }
+                let slice = Duration::from_millis(target_ms - now).min(Duration::from_millis(100));
+                tokio::select! {
+                    _ = tokio::time::sleep(slice) => {}
+                    _ = cancel.cancelled() => {
+                        #[cfg(feature = "tracing")]
+                        tracing::info!("standalone runner cancelled during cron wait");
+                        break 'passes;
                     }
                 }
             }
             await_cron_tick = false;
+        }
+
+        // Between passes, with no carried tail: the positions and the state blobs describe one
+        // point, which a later cursor reset restores.
+        if let Some(cp) = checkpointer.as_mut()
+            && cp.due(Instant::now())
+            && carry.iter().all(Option::is_none)
+        {
+            match runner::carried_blobs(&states, &runtimes, &processor_indices, &state_carry) {
+                Ok(blobs) => {
+                    cp.take(
+                        Instant::now(),
+                        &ids,
+                        &source_indices,
+                        &sources,
+                        |si| node_stats[si].batches,
+                        &processor_indices,
+                        &blobs,
+                    )
+                    .await;
+                }
+                Err(_e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        workflow = %workflow_id,
+                        error = %_e,
+                        "checkpoint skipped: processor state did not encode"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = _e;
+                }
+            }
         }
 
         // One root span per iteration, which is the trace the dashboard draws.
@@ -818,17 +898,12 @@ pub(crate) async fn run(
                         )
                     });
                     let runtime = runtimes[i]
-                        .as_ref()
+                        .as_deref()
                         .expect("processor node keeps its runtime");
                     let dataset = datasets[i]
                         .as_mut()
                         .expect("processor node keeps its dataset");
-                    let prior_blob = if state_carry[i] {
-                        prior[i].as_deref()
-                    } else {
-                        None
-                    };
-                    let run = runtime.run_batch(dataset, prior_blob);
+                    let run = states[i].run(runtime, dataset, state_carry[i]);
                     #[cfg(feature = "tracing")]
                     let run = run.instrument(run_span.clone());
                     let run_result = tokio::select! {
@@ -855,38 +930,36 @@ pub(crate) async fn run(
                             let _ = rows_out;
                             node_stats[i].rows += rows_out;
                             node_stats[i].batches += 1;
-                            // `out.state` is threaded whenever this node
-                            // carries state across passes: a windowed node
-                            // always, any other only under
-                            // `store "redb" { batch_resume true }`, which is
-                            // also the only thing that persists it. Otherwise
-                            // it is discarded, keeping today's per-call
-                            // fresh-Store behaviour.
-                            if state_carry[i] {
-                                prior[i] = out.state;
-                                if batch_resume && let Some(client) = &state {
-                                    let result = match &prior[i] {
-                                        Some(blob) => {
-                                            client.save_prior(&workflow_id, &ids[i], blob).await
-                                        }
-                                        None => client.delete_prior(&workflow_id, &ids[i]).await,
-                                    };
-                                    if let Err(_e) = result {
-                                        #[cfg(feature = "tracing")]
-                                        tracing::warn!(
-                                            parent: &batch_span,
-                                            workflow = %workflow_id,
-                                            iteration = stats.iterations + 1,
-                                            processor = %ids[i],
-                                            error = %_e,
-                                            "persisting processor state failed (continuing)"
-                                        );
-                                        #[cfg(not(feature = "tracing"))]
-                                        let _ = _e;
+                            // A node carries state across passes when it is
+                            // windowed, an operator that keeps state, or
+                            // `store "redb" { batch_resume true }` is set.
+                            // Only `batch_resume` persists it, and only here:
+                            // a live state is encoded for the save and at no
+                            // other time.
+                            if state_carry[i]
+                                && batch_resume
+                                && let Some(client) = &state
+                            {
+                                let saved = match states[i].persistable(runtime) {
+                                    Ok(Some(blob)) => {
+                                        client.save_prior(&workflow_id, &ids[i], &blob).await
                                     }
+                                    Ok(None) => client.delete_prior(&workflow_id, &ids[i]).await,
+                                    Err(e) => Err(e),
+                                };
+                                if let Err(_e) = saved {
+                                    #[cfg(feature = "tracing")]
+                                    tracing::warn!(
+                                        parent: &batch_span,
+                                        workflow = %workflow_id,
+                                        iteration = stats.iterations + 1,
+                                        processor = %ids[i],
+                                        error = %_e,
+                                        "persisting processor state failed (continuing)"
+                                    );
+                                    #[cfg(not(feature = "tracing"))]
+                                    let _ = _e;
                                 }
-                            } else {
-                                let _ = out.state;
                             }
 
                             deliver_outbound(
@@ -1167,7 +1240,7 @@ pub(crate) async fn run(
         #[cfg(feature = "tracing")]
         drop(batch_span);
 
-        if let Some(l) = &lineage {
+        if let Some(l) = lineage.as_ref().filter(|l| l.wants_pass_events()) {
             let sink_rows_out: u64 = kinds
                 .iter()
                 .zip(node_stats.iter())
@@ -1316,7 +1389,7 @@ pub(crate) async fn run(
     log_flow_finish(&workflow_id, &ids, &controllers, &flow_episodes);
 
     if let Some(l) = &lineage {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || cron_failure.is_some() {
             l.emit_abort(&workflow_id, &lineage_run_id);
         } else {
             let sink_rows_out: u64 = kinds
@@ -1341,7 +1414,7 @@ pub(crate) async fn run(
         l.flush().await;
     }
 
-    Ok(stats)
+    cron_failure.map_or(Ok(stats), Err)
 }
 
 #[cfg(all(test, feature = "service", feature = "connector-channel"))]
@@ -3065,40 +3138,41 @@ mod tests {
         assert_eq!(src_stats.errors, 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn cron_schedule_executes_on_virtual_ticks_under_paused_clock() {
-        struct PerPassSource {
-            served_this_pass: bool,
-            passes: Arc<std::sync::atomic::AtomicUsize>,
+    /// A source that serves one batch per pass and counts the passes.
+    struct PerPassSource {
+        served_this_pass: bool,
+        passes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::io::Source for PerPassSource {
+        fn schema(&self) -> Arc<Schema> {
+            schema()
         }
 
-        #[async_trait]
-        impl crate::io::Source for PerPassSource {
-            fn schema(&self) -> Arc<Schema> {
-                schema()
-            }
-
-            async fn next_batch(&mut self) -> crate::SaciResult<Option<RecordBatch>> {
-                if self.served_this_pass {
-                    self.served_this_pass = false;
-                    return Ok(None);
-                }
-                self.served_this_pass = true;
-                self.passes
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let batch = RecordBatch::try_new(
-                    schema(),
-                    vec![Arc::new(arrow_array::Int32Array::from(vec![42]))],
-                )?;
-                Ok(Some(batch))
-            }
-
-            async fn finish(&mut self) -> crate::SaciResult<()> {
+        async fn next_batch(&mut self) -> crate::SaciResult<Option<RecordBatch>> {
+            if self.served_this_pass {
                 self.served_this_pass = false;
-                Ok(())
+                return Ok(None);
             }
+            self.served_this_pass = true;
+            self.passes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let batch = RecordBatch::try_new(
+                schema(),
+                vec![Arc::new(arrow_array::Int32Array::from(vec![42]))],
+            )?;
+            Ok(Some(batch))
         }
 
+        async fn finish(&mut self) -> crate::SaciResult<()> {
+            self.served_this_pass = false;
+            Ok(())
+        }
+    }
+
+    /// A cron workflow over a [`PerPassSource`], and the counter of its passes.
+    fn cron_workflow(expr: &str) -> (BuiltWorkflow, Arc<std::sync::atomic::AtomicUsize>) {
         let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sink, _delivered) = ProbeSink::new(SinkBehaviour::Quiet);
         let built = BuiltWorkflow::builder("cron-w")
@@ -3113,14 +3187,34 @@ mod tests {
             .sink("out", "V", sink)
             .link("src", "out")
             .run_mode(RunMode::Cron {
-                expr: "0 * * * * *".to_string(),
+                expr: expr.to_string(),
                 timezone: Some("UTC".to_string()),
             })
             .build()
             .unwrap();
+        (built, passes)
+    }
 
+    /// Unix milliseconds of 2026-05-01T`h`:`m`:`s`Z.
+    fn may_first_ms(h: u32, m: u32, s: u32) -> u64 {
+        chrono::NaiveDate::from_ymd_opt(2026, 5, 1)
+            .unwrap()
+            .and_hms_opt(h, m, s)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis() as u64
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cron_schedule_executes_on_virtual_ticks_under_paused_clock() {
+        let (built, passes) = cron_workflow("0 * * * * *");
         let cancel = CancellationToken::new();
         let driver_cancel = cancel.clone();
+        // The wall clock follows the paused tokio clock, so the test needs no real time.
+        let anchor = tokio::time::Instant::now();
+        let start_ms = may_first_ms(10, 0, 30);
+        let options = RunOptions::new(cancel)
+            .wall_clock(move || start_ms + anchor.elapsed().as_millis() as u64);
         let driver = async {
             for _ in 0..3 {
                 tokio::task::yield_now().await;
@@ -3130,7 +3224,7 @@ mod tests {
             driver_cancel.cancel();
         };
 
-        let (stats, ()) = tokio::join!(built.run(cancel), driver);
+        let (stats, ()) = tokio::join!(built.run(options), driver);
         let stats = stats.expect("cron run succeeds cleanly on cancel");
         assert!(
             stats.iterations >= 3,
@@ -3141,6 +3235,67 @@ mod tests {
             passes.load(std::sync::atomic::Ordering::SeqCst) >= 3,
             "source must be drained at least once per cron tick"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cron_wait_follows_wall_clock_steps() {
+        let (built, passes) = cron_workflow("0 * * * * *");
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(may_first_ms(10, 0, 30)));
+        let cancel = CancellationToken::new();
+        let driver_cancel = cancel.clone();
+        let options = RunOptions::new(cancel).wall_clock({
+            let clock = Arc::clone(&clock);
+            move || clock.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let seen = |passes: &Arc<std::sync::atomic::AtomicUsize>| {
+            passes.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let driver = async {
+            // Monotonic time passes but the wall clock does not reach 10:01:00.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(tokio::time::Duration::from_millis(200)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                seen(&passes),
+                0,
+                "fired before the wall clock reached the tick"
+            );
+            // A step forward onto the tick fires it within one slice.
+            clock.store(may_first_ms(10, 1, 0), std::sync::atomic::Ordering::SeqCst);
+            tokio::time::advance(tokio::time::Duration::from_millis(100)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                seen(&passes),
+                1,
+                "a clock step onto the tick must fire it once"
+            );
+            driver_cancel.cancel();
+        };
+
+        let (stats, ()) = tokio::join!(built.run(options), driver);
+        stats.expect("cron run succeeds cleanly on cancel");
+    }
+
+    #[tokio::test]
+    async fn cron_with_no_future_fire_errors_instead_of_spinning() {
+        let (built, passes) = cron_workflow("* * * * *");
+        // Far past chrono's last representable year: no fire time exists.
+        let options =
+            RunOptions::new(CancellationToken::new()).wall_clock(|| 9_000_000_000_000_000);
+
+        let err = built
+            .run(options)
+            .await
+            .expect_err("a schedule with no fire time must stop the workflow");
+        assert!(matches!(err, SaciError::Configuration(_)), "{err:?}");
+        assert!(!err.is_retryable());
+        assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[cfg(all(feature = "connector-file", feature = "codec-csv"))]
@@ -3416,7 +3571,7 @@ workflow "filtered_wf" {{
             .expect("COMPLETE event emitted");
         assert_eq!(
             complete.inputs[0]
-                .facets
+                .input_facets
                 .input_statistics
                 .as_ref()
                 .unwrap()
@@ -3425,7 +3580,7 @@ workflow "filtered_wf" {{
         );
         assert_eq!(
             complete.outputs[0]
-                .facets
+                .output_facets
                 .output_statistics
                 .as_ref()
                 .unwrap()

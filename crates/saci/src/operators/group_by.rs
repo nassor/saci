@@ -1,6 +1,5 @@
 //! Non-windowed relational `GROUP BY` aggregation operator.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
@@ -13,10 +12,10 @@ use crate::error::{SaciError, SaciResult};
 use crate::system::{System, SystemMeta};
 
 use super::aggregate::{
-    AggregateSpec, aggregate_output_field, evaluate_aggregate_spec,
+    AggregateSpec, GroupRows, aggregate_output_field, evaluate_aggregate_spec,
     evaluate_aggregate_spec_for_groups,
 };
-use super::hash::compute_row_keys;
+use super::hash::intern_row_keys;
 
 /// Groups rows of `source_component` by `key_fields`, evaluates one or more
 /// [`AggregateSpec`]s per group, and writes the aggregated rows to
@@ -124,11 +123,13 @@ impl GroupBySystem {
                 .map_err(|e| SaciError::generic(format!("GroupBySystem global empty batch: {e}")));
         }
 
-        let groups = build_groups(batch, &self.key_fields)?;
         let mut cols: Vec<ArrayRef> =
             Vec::with_capacity(self.key_fields.len() + self.aggregates.len());
 
-        if !self.key_fields.is_empty() {
+        let group_rows = if self.key_fields.is_empty() {
+            GroupRows::all(batch.num_rows())
+        } else {
+            let groups = build_groups(batch, &self.key_fields)?;
             let first_rows = UInt32Array::from_iter_values(groups.iter().map(|g| g[0]));
             for key in &self.key_fields {
                 let col_idx = batch
@@ -139,10 +140,15 @@ impl GroupBySystem {
                     .map_err(|e| SaciError::generic(format!("GroupBySystem key take: {e}")))?;
                 cols.push(taken);
             }
-        }
+            GroupRows::new(&groups)
+        };
 
         for spec in &self.aggregates {
-            cols.push(evaluate_aggregate_spec_for_groups(spec, batch, &groups)?);
+            cols.push(evaluate_aggregate_spec_for_groups(
+                spec,
+                batch,
+                &group_rows,
+            )?);
         }
 
         RecordBatch::try_new(out_schema, cols)
@@ -156,12 +162,9 @@ impl GroupBySystem {
     }
 }
 
+/// Row indices of each group of the non-empty `key_fields`, in first-appearance
+/// order of the group's key.
 fn build_groups(batch: &RecordBatch, key_fields: &[String]) -> SaciResult<Vec<Vec<u32>>> {
-    let n = batch.num_rows();
-    if key_fields.is_empty() {
-        return Ok(vec![(0..n as u32).collect()]);
-    }
-
     let key_cols: SaciResult<Vec<&ArrayRef>> = key_fields
         .iter()
         .map(|k| {
@@ -172,20 +175,11 @@ fn build_groups(batch: &RecordBatch, key_fields: &[String]) -> SaciResult<Vec<Ve
             Ok(batch.column(idx))
         })
         .collect();
-    let key_cols = key_cols?;
-    let row_keys = compute_row_keys(&key_cols)?;
+    let row_keys = intern_row_keys(&key_cols?, None)?;
 
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut map: HashMap<String, usize> = HashMap::new();
-
-    for (row_idx, (_hash, key)) in row_keys.into_iter().enumerate() {
-        if let Some(&group_idx) = map.get(&key) {
-            groups[group_idx].push(row_idx as u32);
-        } else {
-            let group_idx = groups.len();
-            map.insert(key, group_idx);
-            groups.push(vec![row_idx as u32]);
-        }
+    let mut groups: Vec<Vec<u32>> = vec![Vec::new(); row_keys.keys.len()];
+    for (row_idx, &id) in row_keys.ids.iter().enumerate() {
+        groups[id as usize].push(row_idx as u32);
     }
     Ok(groups)
 }
@@ -334,5 +328,43 @@ mod tests {
             .unwrap();
         keyed_sys.run(&mut ds_keyed).await.unwrap();
         assert_eq!(ds_keyed.batch_named("KeyedOut").unwrap().num_rows(), 0);
+    }
+
+    #[test]
+    fn group_by_list_agg_on_non_nullable_column_builds_batch() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "b"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let sys = GroupBySystem::in_place("T", ["k"], vec![AggregateSpec::list_agg("id")]).unwrap();
+        let out = sys.execute_batch(&batch).unwrap();
+        let DataType::List(item) = out.schema().field(1).data_type().clone() else {
+            panic!("list_agg must produce a List column");
+        };
+        assert!(item.is_nullable());
+        let lists = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .unwrap();
+        let values = |i: usize| -> Vec<i64> {
+            lists
+                .value(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        assert_eq!(values(0), vec![1, 2]);
+        assert_eq!(values(1), vec![3]);
     }
 }

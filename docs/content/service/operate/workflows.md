@@ -95,7 +95,8 @@ Invoke-RestMethod http://localhost:8080/api/workflows | ConvertTo-Json -Depth 5
 `GET /api/workflows/orders` returns that one entry, and `404` for an id no
 config declares. `runs` counts the runners started for this workflow, so a
 restart takes it to `2`. `saci_workflow_passes_total` counts passes instead and a
-restart leaves it where it was.
+restart leaves it where it was. `backfill` appears only while a backfill of that
+workflow runs.
 
 ## 2. Pause and resume one workflow
 
@@ -236,17 +237,34 @@ Invoke-RestMethod -Method Post http://localhost:8080/api/reload
 
 If the request body is empty (or omitted), the service re-reads the `--config`
 file it started with. A non-empty `POST /api/reload` (or `POST /api/service/reload`)
-body is parsed as replacement KDL text. Every new or changed workflow is
-validated and pre-built before any running workflow is stopped, so a bad config
-or failing processor build returns `400 Bad Request` and leaves running workflows
-untouched. Unchanged workflows keep running uninterrupted.
+body is parsed as replacement KDL text. Unchanged workflows keep running
+uninterrupted.
+
+Every new or changed workflow is built before any running workflow is stopped,
+for an API reload and for `SIGHUP` alike. A bad config or a failing build
+returns `400 Bad Request` and leaves running workflows untouched.
+
+A changed workflow that holds an exclusive resource cannot be built beside its
+running instance. The exclusive resources are a `channel`, a listening `tcp`,
+`udp`, `http-listen`, `otlp` or `peer` source, a `redb` source or sink, a `file`
+sink, a `dlq` whose store is one of these, a native plugin library, and any
+connector you registered yourself. Such a workflow is stopped, built, and
+restarted from its previous definition if the build fails; the answer is still
+`400`.
+
+A reload leaves a `stopped` workflow stopped, and the new definition runs at its
+next `start`. A reload that removes a workflow and gives its port to a changed
+workflow is refused, because the removed workflow still holds the port while the
+build runs. Reload twice.
 
 ## 6. Historical backfills and cursor time-travel
 
 Run a parameterized ad-hoc backfill (`RunMode::Once`) for any declared workflow
-without disturbing the live schedule, substituting `${start_date}`, `${end_date}`,
+while the live workflow keeps running, substituting `${start_date}`, `${end_date}`,
 and arbitrary `${KEY}` variables into source, codec, sink, operator, and
-processor configs:
+processor configs. The backfill is a second instance: it has no dead letter
+queue, emits no lineage events, reports its metrics under `backfill/<id>` and
+`<node>#backfill`, and keeps its processor state apart from the live workflow's.
 
 Linux/macOS:
 
@@ -273,11 +291,28 @@ When `--start` or `--end` is given alongside `--time-field` (or inherited from a
 downstream processor's `window.time_field`), SACI wraps matching sources in a
 `TimeWindowSource` that retains records inside `[start_date, end_date]` inclusive.
 Pass `--local` to execute a single backfill pass directly from `--config` without
-a running daemon, and `--reset-state` to start with empty processor state instead
-of persisted priors.
+a running daemon. A local pass does not check for conflicts with a running
+service.
 
-When `store "redb"` is configured, SACI keeps bounded historical cursor and
-prior snapshots so you can inspect positions or rewind to an earlier timestamp:
+Pass `--reset-state` to clear the backfill's own processor state first. Without
+it a backfill continues from the previous backfill's state, which is persisted
+only with `store "redb" { batch_resume #true }`. The live cursors and priors are
+never read or written. A backfill uses the top-level `flow_control`, not a
+per-source block.
+
+A source or sink whose connector holds an exclusive resource must differ from
+the live node in at least one parameter, for example `path "out_${RUN}.csv"`
+with `--param RUN=january`. Otherwise the request answers `409` naming the node.
+One backfill runs per workflow at a time. Stopping, pausing or reloading the
+workflow does not stop its backfill; a service shutdown or removing the workflow
+does.
+
+When `store "redb"` is configured, a `stream` workflow, and a standalone one with
+`batch_resume #true`, takes a checkpoint at most every five minutes, between
+items or passes. A checkpoint holds every processor's state and every source's
+position. SACI keeps the newest 24, two hours of activity. A reset restores the
+newest checkpoint at or before the target and makes each source re-deliver what
+it delivered after it:
 
 ```bash,name=Runs the same on Linux, macOS and Windows (PowerShell)
 saci-service cursor list orders
@@ -286,21 +321,48 @@ saci-service cursor reset orders --to 2026-01-15T00:00:00Z
 
 The same operations are exposed on `GET /api/workflows/{id}/cursors` and
 `POST /api/workflows/{id}/cursors/reset` (accepting `source`, `timestamp`,
-`to_unix_ms`, `items_processed`, and `reset_priors`).
+`to_unix_ms`, `items_processed`, and `reset_priors`). `--items-processed N`
+restores the newest checkpoint whose per-source count is at most N. `--source`
+limits the reset to one source, and `--keep-priors` leaves processor state alone.
 
-## 7. What cannot be rebuilt
+A cursor reset stops the runner, applies the reset, then restarts it, from
+`running`, `pausing` and `paused`. A `stopped` or `failed` workflow stays as it
+is, and the reset takes effect at its next start.
 
-In config-driven standalone services, every workflow—including workflows wired
-with in-process `channel` sources and sinks—is `"restartable": true` because
-the channel bridge swaps fresh sender/receiver pairs across rebuilds. The one
-shape that cannot be rebuilt is a `wasm` or `plugin` node without a `path`
-whose runtime was injected programmatically via `ServiceBuilder::runtime` and
-consumed once on build: such a workflow reports `"restartable": false` with a
-`restart_blocked_reason`, answers `409` to `start`, `stop` and `restart`, and
-still pauses and resumes.
+A reset with no target returns each source to its origin. PostgreSQL, MariaDB,
+Turso and ClickHouse polling re-apply `initial`, and Kafka and NATS replay from
+the oldest retained message. A target older than the oldest checkpoint clears
+processor state and seeks by time where the connector supports it: Kafka, NATS
+JetStream, and a `file` source with `watch` and `state_path`. Other connectors
+report `unsupported`.
 
-`stop` is refused too, deliberately, because stopping a workflow that cannot
-be started again would leave no way to bring it back.
+The reply and `GET /cursors` list one `seeks` entry per source: `pending`,
+`rewound` or `unsupported`, with `position` and `reason`. `pending` becomes final
+when the restarted workflow starts.
+
+Which connectors rewind:
+
+| Source | Rewinds | How |
+|---|---|---|
+| `kafka` | yes | commits the consumer group's offsets back. The group must have no other active member. A `compacted` source is `unsupported` |
+| `nats` JetStream | yes | recreates the consumer at the checkpoint's stream sequence, at the target time, or at the oldest retained message. Core NATS is `unsupported` |
+| `postgresql` `polling`, `cdc_trigger` | yes | rewrites the stored offset. `cdc_logical` is `unsupported`, because a logical slot cannot move backwards |
+| `mariadb` `polling`, `cdc_trigger`, `cdc_binlog` | yes | rewrites the stored offset or binlog position |
+| `turso` `polling`, `cdc` | yes | rewrites the offset row |
+| `clickhouse` `polling` | until restart | moves the in-memory cursor, so a process restart returns to `initial` |
+| `file` with `watch` and `state_path` | yes | forgets the files modified at or after the target, so they are read again |
+| every other source | no | reports `unsupported` |
+
+A rewind cannot re-read what the source has already deleted. A `cdc_trigger`
+changelog or outbox with `retention "delete_acked"` has pruned the rows a rewind
+would read again.
+
+## 7. Channels and injected runtimes
+
+Every workflow reports `"restartable": true`, including one wired with `channel`
+sources and sinks and one whose `wasm` or `plugin` node takes its runtime from
+`ServiceBuilder::runtime`. The channel bridge installs fresh halves on each
+rebuild, and an injected runtime is shared across rebuilds.
 
 ## 8. Status codes
 
@@ -310,8 +372,8 @@ be started again would leave no way to bring it back.
 | `202` | Accepted, still in progress after 5 seconds; poll `GET /api/workflows` |
 | `400` | Invalid backfill, cursor reset, or reload request; running workflows stay intact |
 | `404` | No workflow with that id, or the control plane is not mounted |
-| `409` | The verb is illegal from the current state, or the workflow cannot be rebuilt. For `/api/service/`, that no workflow at all accepted it |
-| `503` | The workflow's supervisor is gone, which a completed workflow leaves behind |
+| `409` | The verb is illegal from the current state. For a backfill, one is already running or a node would share an exclusive resource with the live workflow; for a cursor reset, one is already in progress. For `/api/service/`, that no workflow at all accepted it |
+| `503` | The workflow's supervisor is gone, which a completed workflow leaves behind, or a backfill was interrupted by shutdown |
 
 A verb that is already satisfied is `200` with the status unchanged: `pause` on
 a paused workflow, `stop` on a stopped one.

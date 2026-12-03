@@ -22,14 +22,18 @@
 //! A batch whose state cannot be persisted is never acked. On a checkpoint or state-save
 //! failure the runner calls [`PartitionSource::release_claim`] so the next runner retries
 //! it, and a dataset at or above the store's checkpoint cap fails with
-//! [`SaciError::configuration`] rather than being acked with partial state. Each release
-//! is followed by a backoff (100 ms, doubling to 5 s). Every release counts toward
-//! [`RunnerConfig::max_claim_releases`], a processor error's included, except two: state
-//! over the store's checkpoint cap, which is logged once per batch and retried, and an
-//! accumulator save the store refused after a rebalance, which restarts the chain from
-//! the shard. Once one batch's consecutive count reaches the limit the runner calls
-//! [`PartitionSource::poison_batch`], so a batch no runner can process does not hold
-//! the loop.
+//! [`SaciError::configuration`] rather than being acked with partial state. The stage
+//! checkpoint, the processor state and the accumulator are encoded and size-checked before
+//! the first write, then written in that order, the accumulator last, so a release never
+//! follows a save that already added the batch to the window chain. Each release is
+//! followed by a backoff (100 ms, doubling to 5 s). Every release counts toward
+//! [`RunnerConfig::max_claim_releases`], a processor error's and a stage checkpoint over
+//! the cap included (its size is the batch's own rows, so retrying cannot help), except
+//! two: processor state or accumulator over the store's checkpoint cap, which is logged
+//! once per batch and retried, and an accumulator save the store refused after a
+//! rebalance, which restarts the chain from the shard. Once one batch's consecutive count
+//! reaches the limit the runner calls [`PartitionSource::poison_batch`], so a batch no
+//! runner can process does not hold the loop.
 //!
 //! Each claimed batch opens a `workflow.batch` root span holding one
 //! `runtime.run`, so one claim is one trace in the dashboard. `runtime.run` is
@@ -452,6 +456,16 @@ where
             let admitted_rows = partition_data.rows() as u64;
             let lease = Lease::of(&claim);
 
+            // Only a world that registers a window accumulator has a chain to
+            // resume, a shard to load and an accumulator to save.
+            #[cfg(all(feature = "windows", feature = "distributed"))]
+            let windowed = {
+                use crate::component::Component as _;
+                partition_data
+                    .batch_named(crate::windows::WindowAccumulator::name())
+                    .is_ok()
+            };
+
             #[cfg(all(feature = "windows", feature = "distributed"))]
             let mut consumed_shard: Option<
                 crate::distributed::checkpoint::ConsumedShard,
@@ -475,21 +489,22 @@ where
                 // A runner that has saved nothing yet resumes the chain a
                 // previous process with this instance id left, once: its
                 // head is the newest accumulator checkpoint of this instance.
-                let resumed = if progress.accumulator.is_none() && !progress.chain_resumed {
-                    progress.chain_resumed = true;
-                    match self.resume_chain().await {
-                        Ok(head) => {
-                            progress.accumulator = head;
-                            Ok(())
+                let resumed =
+                    if windowed && progress.accumulator.is_none() && !progress.chain_resumed {
+                        progress.chain_resumed = true;
+                        match self.resume_chain().await {
+                            Ok(head) => {
+                                progress.accumulator = head;
+                                Ok(())
+                            }
+                            Err(e) => {
+                                progress.chain_resumed = false;
+                                Err(e)
+                            }
                         }
-                        Err(e) => {
-                            progress.chain_resumed = false;
-                            Err(e)
-                        }
-                    }
-                } else {
-                    Ok(())
-                };
+                    } else {
+                        Ok(())
+                    };
 
                 // The chain continues from the accumulator this runner last
                 // saved, kept in memory: a save forwarded by a follower returns
@@ -504,20 +519,19 @@ where
                 let loaded_acc = match (resumed, prior) {
                     (Err(e), _) => Err(e),
                     (Ok(()), Some(batch)) => Ok(Some(batch)),
-                    (Ok(()), None) => match self.load_partition_shard(shard_ordinal).await {
-                        Ok((batch, shard)) => {
-                            consumed_shard = shard;
-                            Ok(batch)
+                    (Ok(()), None) if windowed => {
+                        match self.load_partition_shard(shard_ordinal).await {
+                            Ok((batch, shard)) => {
+                                consumed_shard = shard;
+                                Ok(batch)
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    },
+                    }
+                    (Ok(()), None) => Ok(None),
                 };
                 let restored = loaded_acc.and_then(|acc| match acc {
-                    Some(batch)
-                        if partition_data
-                            .batch_named(WindowAccumulator::name())
-                            .is_ok() =>
-                    {
+                    Some(batch) if windowed => {
                         let rows = WindowAccumulator::from_record_batch(&batch).map_err(|e| {
                             SaciError::generic(format!(
                                 "DistributedRunner: failed to decode accumulator: {e}"
@@ -676,13 +690,38 @@ where
             // A failed persist releases the claim once, below, instead of
             // acking it.
             let mut persist_failed = false;
+            // Whether that failure came from what the runner carries from
+            // batch to batch (the processor state or the window accumulator),
+            // not from this batch's own stage checkpoint.
+            let mut chain_failed = false;
 
+            // Everything the store can refuse for its size is encoded and
+            // checked before the first write, so a refused attempt leaves no
+            // checkpoint behind to pile up across retries. The stage
+            // checkpoint goes first: its size depends on this batch's own rows,
+            // which retrying cannot change.
+            let mut stage_ipc = None;
+            if run_error.is_none() && self.config.checkpoint_strategy.should_checkpoint(0) {
+                match self.encode_checkpoint(&partition_data) {
+                    Ok(ipc) => stage_ipc = Some(ipc),
+                    Err(e) => {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!(
+                            parent: &batch_span,
+                            workflow = %self.config.workflow_id,
+                            claim_id = %claim.claim_id,
+                            error = %e,
+                            "checkpoint save failed; releasing claim for retry"
+                        );
+                        persist_failed = true;
+                        run_error = Some(e);
+                    }
+                }
+            }
             if run_error.is_none()
-                && self.config.checkpoint_strategy.should_checkpoint(0)
-                && let Err(e) = retry_leaderless(&lease, &shutdown, || {
-                    self.write_checkpoint(&claim.claim_id, 0, &partition_data)
-                })
-                .await
+                && let Some(blob) = next_state.as_deref()
+                && let Err(e) =
+                    crate::distributed::processor_state_store::check_state_size(&self.store, blob)
             {
                 #[cfg(feature = "tracing")]
                 tracing::error!(
@@ -690,40 +729,21 @@ where
                     workflow = %self.config.workflow_id,
                     claim_id = %claim.claim_id,
                     error = %e,
-                    "checkpoint save failed; releasing claim for retry"
+                    "processor state save failed; releasing claim for retry"
                 );
                 persist_failed = true;
+                chain_failed = true;
                 run_error = Some(e);
             }
-
             #[cfg(all(feature = "windows", feature = "distributed"))]
-            if run_error.is_none() && !persist_failed {
-                use crate::component::Component as _;
-                use crate::distributed::accumulator_store::save_accumulator_state;
-                use crate::windows::WindowAccumulator;
-                // One store write replaces the chain's previous checkpoint and
-                // the shard this claim loaded, so neither outlives the save.
-                let supersedes = progress.accumulator.as_ref().map(|(id, _)| *id);
-                match retry_leaderless(&lease, &shutdown, || {
-                    save_accumulator_state(
-                        &self.store,
-                        claim.claim_id,
-                        &partition_data,
-                        supersedes,
-                        consumed_shard,
-                    )
-                })
-                .await
-                {
-                    // Advance the chain only once the save is durable, same
-                    // contract as the processor state below.
-                    Ok(()) => {
-                        progress.accumulator = partition_data
-                            .batch_named(WindowAccumulator::name())
-                            .ok()
-                            .cloned()
-                            .map(|batch| (claim.claim_id, batch));
-                    }
+            let mut accumulator_ipc = None;
+            #[cfg(all(feature = "windows", feature = "distributed"))]
+            if run_error.is_none() && windowed {
+                match crate::distributed::accumulator_store::encode_accumulator_state(
+                    &self.store,
+                    &partition_data,
+                ) {
+                    Ok(ipc) => accumulator_ipc = ipc,
                     Err(e) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
@@ -734,41 +754,134 @@ where
                             "accumulator save failed; releasing claim for retry"
                         );
                         persist_failed = true;
+                        chain_failed = true;
                         run_error = Some(e);
                     }
                 }
             }
 
             if run_error.is_none()
-                && !persist_failed
-                && let Some(blob) = next_state
+                && let Some(ipc) = stage_ipc
+            {
+                let schema_id = partition_data.schemas().fingerprint();
+                // The first attempt writes what was checked above; a retry
+                // after an election encodes the dataset again.
+                let mut prepared = Some(ipc);
+                if let Err(e) = retry_leaderless(&lease, &shutdown, || {
+                    let ipc = prepared
+                        .take()
+                        .map_or_else(|| self.encode_checkpoint(&partition_data), Ok);
+                    async move {
+                        self.store
+                            .save_checkpoint(claim.claim_id, 0, ipc?, schema_id)
+                            .await
+                    }
+                })
+                .await
+                {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        parent: &batch_span,
+                        workflow = %self.config.workflow_id,
+                        claim_id = %claim.claim_id,
+                        error = %e,
+                        "checkpoint save failed; releasing claim for retry"
+                    );
+                    persist_failed = true;
+                    run_error = Some(e);
+                }
+            }
+
+            // The processor state is saved before the window accumulator, and
+            // the accumulator is the last write before the ack: a release after
+            // the accumulator save would hand the same batch to the chain
+            // again. Neither in-memory chain moves until both writes landed.
+            if run_error.is_none()
+                && let Some(blob) = next_state.as_deref()
             {
                 let fingerprint = partition_data.schemas().fingerprint();
-                match retry_leaderless(&lease, &shutdown, || {
+                if let Err(e) = retry_leaderless(&lease, &shutdown, || {
                     crate::distributed::processor_state_store::save_processor_state(
                         &self.store,
                         claim.claim_id,
-                        &blob,
+                        blob,
                         fingerprint,
                     )
                 })
                 .await
                 {
-                    // Advance the chain only once the blob is durable: a failed save
-                    // leaves the previous state in place.
-                    Ok(()) => progress.state = (!blob.is_empty()).then_some(blob),
-                    Err(e) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!(
-                            parent: &batch_span,
-                            workflow = %self.config.workflow_id,
-                            claim_id = %claim.claim_id,
-                            error = %e,
-                            "processor state save failed; releasing claim for retry"
-                        );
-                        persist_failed = true;
-                        run_error = Some(e);
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        parent: &batch_span,
+                        workflow = %self.config.workflow_id,
+                        claim_id = %claim.claim_id,
+                        error = %e,
+                        "processor state save failed; releasing claim for retry"
+                    );
+                    persist_failed = true;
+                    chain_failed = true;
+                    run_error = Some(e);
+                }
+            }
+
+            #[cfg(all(feature = "windows", feature = "distributed"))]
+            if run_error.is_none() && windowed {
+                use crate::distributed::accumulator_store::encode_accumulator_state;
+                // One store write replaces the chain's previous checkpoint and
+                // the shard this claim loaded, so neither outlives the save.
+                let supersedes = progress.accumulator.as_ref().map(|(id, _)| *id);
+                let mut prepared = accumulator_ipc;
+                if let Err(e) = retry_leaderless(&lease, &shutdown, || {
+                    let ipc = prepared.take().map_or_else(
+                        || encode_accumulator_state(&self.store, &partition_data),
+                        |ipc| Ok(Some(ipc)),
+                    );
+                    async move {
+                        match ipc? {
+                            Some(ipc) => {
+                                self.store
+                                    .save_accumulator_checkpoint(
+                                        claim.claim_id,
+                                        ipc,
+                                        crate::windows::CURRENT_ACCUMULATOR_VERSION,
+                                        supersedes,
+                                        consumed_shard,
+                                    )
+                                    .await
+                            }
+                            None => Ok(()),
+                        }
                     }
+                })
+                .await
+                {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(
+                        parent: &batch_span,
+                        workflow = %self.config.workflow_id,
+                        claim_id = %claim.claim_id,
+                        error = %e,
+                        "accumulator save failed; releasing claim for retry"
+                    );
+                    persist_failed = true;
+                    chain_failed = true;
+                    run_error = Some(e);
+                }
+            }
+
+            // Both chains advance only once everything is durable.
+            if run_error.is_none() {
+                #[cfg(all(feature = "windows", feature = "distributed"))]
+                if windowed {
+                    use crate::component::Component as _;
+                    progress.accumulator = partition_data
+                        .batch_named(crate::windows::WindowAccumulator::name())
+                        .ok()
+                        .cloned()
+                        .map(|batch| (claim.claim_id, batch));
+                }
+                if let Some(blob) = next_state {
+                    progress.state = (!blob.is_empty()).then_some(blob);
                 }
             }
 
@@ -783,9 +896,12 @@ where
                         "skipping ack: releasing the claim after a post-run persist failure"
                     );
                     self.workflow_metrics.pass_error();
-                    if matches!(e, SaciError::Configuration(_)) {
-                        // State over the store's cap: retrying cannot poison the
-                        // batch, and the operator hears about it once per batch.
+                    if chain_failed && matches!(e, SaciError::Configuration(_)) {
+                        // The processor state or the window accumulator is over
+                        // the store's cap. Retrying cannot poison the batch, and
+                        // the operator hears about it once per batch. A stage
+                        // checkpoint over the cap is counted below instead: its
+                        // size is this batch's own.
                         Self::release_with_log(&self.store, &claim).await;
                         if progress.cap_reported != Some(claim.batch_id) {
                             progress.cap_reported = Some(claim.batch_id);
@@ -990,17 +1106,12 @@ where
         ))
     }
 
-    /// Serialize `data` as Arrow IPC and write a checkpoint.
+    /// Serialize `data` as Arrow IPC for a stage checkpoint.
     ///
     /// The serialized dataset must fit strictly below
     /// [`CheckpointStore::max_checkpoint_bytes`]; anything larger is
     /// a [`SaciError::configuration`] error, never a truncated or empty checkpoint.
-    async fn write_checkpoint(
-        &self,
-        claim_id: &Uuid,
-        stage_idx: u32,
-        data: &Dataset,
-    ) -> SaciResult<()> {
+    fn encode_checkpoint(&self, data: &Dataset) -> SaciResult<Vec<u8>> {
         let mut buf = Vec::new();
         data.write_ipc(&mut buf)?;
 
@@ -1012,11 +1123,7 @@ where
                 buf.len(),
             )));
         }
-
-        let schema_id = data.schemas().fingerprint();
-        self.store
-            .save_checkpoint(*claim_id, stage_idx, buf, schema_id)
-            .await
+        Ok(buf)
     }
 
     fn now_millis() -> u64 {

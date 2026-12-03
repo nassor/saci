@@ -28,7 +28,7 @@
 //!   nothing, and no row is written twice.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -37,54 +37,24 @@ use chrono::{DateTime, Utc};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use crate::codec::{BatchWriter, Codec};
-use crate::connector::compression::{FileCompression, compress_bytes};
+use crate::connector::compression::{FileCompression, SharedBuffer, compress_bytes};
 use crate::connector::partition::split_batch_by_partitions;
 use crate::connector::s3::config::{Flush, S3SinkConfig};
 use crate::connector::table_format::{
-    ObjectTableStorage, TableFormatSinkConfig, TableWriteMode, commit_table_write,
+    ObjectTableStorage, StagedTableFile, TableFormatKind, TableFormatSinkConfig, TableSnapshot,
+    TableWriteMode, WritePlan, blocking, commit_table_write, compute_file_stats,
+    resolve_write_plan,
 };
 use crate::error::SaciError;
 use crate::io::Sink;
-
-/// A `std::io::Write` handle onto a shared byte buffer.
-///
-/// `Codec::open_writer` takes ownership of the handle and
-/// `BatchWriter::finish` consumes the writer, so the sink keeps a second handle
-/// on the same bytes to read the finished object back out — the same trick
-/// `FileSink` plays with `File::try_clone`.
-#[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuffer {
-    /// Encoded bytes accumulated so far.
-    fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
-    }
-
-    /// Drain the buffer, leaving it empty for the next object.
-    fn take(&self) -> Vec<u8> {
-        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *inner)
-    }
-}
-
-impl std::io::Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// Everything both `write_batch` and the ticker read. Immutable after
 /// construction, so it needs no lock.
 struct SinkShared {
     store: Arc<dyn ObjectStore>,
     prefix: String,
+    /// The table root as an absolute URI, for the table format's file paths.
+    table_uri: String,
     suffix: String,
     flush: Flush,
     codec: Arc<dyn Codec>,
@@ -95,24 +65,45 @@ struct SinkShared {
     table_format: Option<TableFormatSinkConfig>,
 }
 
+/// A writer holding exactly `batches`, encoded in order: the object's cache of
+/// what it holds, which a failed upload rebuilds from the batches.
+fn encode_batches(
+    codec: &Arc<dyn Codec>,
+    default_schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    plan: Option<&WritePlan>,
+) -> Result<Encoder, SaciError> {
+    let schema = batches
+        .first()
+        .map_or_else(|| Arc::clone(default_schema), |b| b.schema());
+    let schema = match plan {
+        Some(plan) => plan.file_schema(&schema)?,
+        None => schema,
+    };
+    let buffer = SharedBuffer::default();
+    let writer = codec.open_writer(Box::new(buffer.clone()), schema)?;
+    let mut encoder = Encoder { writer, buffer };
+    for batch in batches {
+        encoder.writer.write_batch(batch)?;
+    }
+    Ok(encoder)
+}
+
 impl SinkShared {
-    /// A writer over a fresh buffer, holding nothing yet.
-    fn open_encoder(&self, schema: Arc<Schema>) -> Result<Encoder, SaciError> {
-        let buffer = SharedBuffer::default();
-        let writer = self.codec.open_writer(Box::new(buffer.clone()), schema)?;
-        Ok(Encoder { writer, buffer })
+    fn encode(
+        &self,
+        batches: &[RecordBatch],
+        plan: Option<&WritePlan>,
+    ) -> Result<Encoder, SaciError> {
+        encode_batches(&self.codec, &self.schema, batches, plan)
     }
 
-    /// A writer holding exactly `batches`, encoded in order.
-    fn encode(&self, batches: &[RecordBatch]) -> Result<Encoder, SaciError> {
-        let schema = batches
-            .first()
-            .map_or_else(|| Arc::clone(&self.schema), |b| b.schema());
-        let mut encoder = self.open_encoder(schema)?;
-        for batch in batches {
-            encoder.writer.write_batch(batch)?;
-        }
-        Ok(encoder)
+    fn storage(&self) -> ObjectTableStorage {
+        ObjectTableStorage::new(
+            Arc::clone(&self.store),
+            object_store::path::Path::from(self.prefix.as_str()),
+            self.table_uri.clone(),
+        )
     }
 }
 
@@ -141,8 +132,16 @@ struct SinkState {
     /// call. Set before encoding/uploading and cleared on return so `take_back`
     /// can unwind a failed or dropped call atomically.
     in_flight: Vec<(String, usize)>,
+    /// An upload that failed after another partition of the same call had
+    /// landed: its rows stay pending and the call succeeded.
+    deferred: Option<SaciError>,
     /// Staged files/batches awaiting a lakehouse table commit on `finish`.
-    staged_table_files: Vec<crate::connector::table_format::StagedTableFile>,
+    staged_table_files: Vec<StagedTableFile>,
+    /// The table as the last commit left it, so the next one replays only what
+    /// came after.
+    table_cache: Option<TableSnapshot>,
+    /// An Iceberg sink's field ids, resolved on its first write.
+    plan: Option<WritePlan>,
     finished: bool,
 }
 
@@ -174,9 +173,11 @@ impl SinkState {
 
             let encoded = match &mut open.encoder {
                 Some(encoder) => encoder.writer.write_batch(&sub),
-                None => shared.encode(&open.batches).map(|encoder| {
-                    open.encoder = Some(encoder);
-                }),
+                None => shared
+                    .encode(&open.batches, self.plan.as_ref())
+                    .map(|encoder| {
+                        open.encoder = Some(encoder);
+                    }),
             };
             if let Err(e) = encoded {
                 self.take_back();
@@ -197,6 +198,7 @@ impl SinkState {
                 open.batches.pop();
                 open.rows = open.rows.saturating_sub(rows);
                 open.encoder = None;
+                open.sealed_bytes = 0;
                 open.batches.is_empty() && !open.attempted
             } else {
                 false
@@ -205,6 +207,15 @@ impl SinkState {
                 self.open.remove(&dir);
             }
         }
+    }
+
+    /// Whether a pending object has grown to twice a flush threshold: past that
+    /// a failing partition stops being deferred and fails the call.
+    fn part_over_cap(&self, flush: &Flush) -> bool {
+        self.open.values().any(|o| {
+            (flush.max_rows > 0 && o.rows >= flush.max_rows.saturating_mul(2))
+                || (flush.max_bytes > 0 && o.encoded_bytes() >= flush.max_bytes.saturating_mul(2))
+        })
     }
 }
 
@@ -218,6 +229,15 @@ struct Pending {
     opened_at: DateTime<Utc>,
     started_at: DateTime<Utc>,
     attempted: bool,
+    /// The encoded size when a flush last took the encoder: a failed upload
+    /// leaves no encoder, but the object is still that big, and `max_bytes`
+    /// backpressure must keep seeing it.
+    sealed_bytes: usize,
+    /// The sequence number the first upload attempt named the key with. An
+    /// upload that landed but reported failure is overwritten by the retry only
+    /// if the retry names the same key, however many other objects went up in
+    /// between.
+    attempt_seq: Option<u64>,
 }
 
 impl Pending {
@@ -231,7 +251,16 @@ impl Pending {
             opened_at: now,
             started_at: now,
             attempted: false,
+            sealed_bytes: 0,
+            attempt_seq: None,
         }
+    }
+
+    /// Encoded bytes held: the live encoder's, else what the last flush sealed.
+    fn encoded_bytes(&self) -> usize {
+        self.encoder
+            .as_ref()
+            .map_or(self.sealed_bytes, |e| e.buffer.len())
     }
 
     fn push(&mut self, batch: RecordBatch) {
@@ -318,7 +347,18 @@ impl S3Sink {
             }
         }
         if let Some(tf) = &config.table_format {
-            tf.validate("S3Sink")?;
+            let compression_active = config
+                .compression
+                .resolve(Some(&config.suffix), None)
+                .is_some();
+            tf.validate_for_sink(
+                "S3Sink",
+                codec.format(),
+                compression_active,
+                config.include_partition_columns,
+                &schema,
+                &config.partition_by,
+            )?;
         }
         let store = config.connection.build_store("S3Sink")?;
         Ok(Self::from_store(store, config, schema, codec))
@@ -332,10 +372,12 @@ impl S3Sink {
         schema: Arc<Schema>,
         codec: Arc<dyn Codec>,
     ) -> Self {
+        let table_uri = config.connection.table_uri(&config.prefix);
         Self {
             shared: Arc::new(SinkShared {
                 store,
                 prefix: config.prefix,
+                table_uri,
                 suffix: config.suffix,
                 flush: config.flush,
                 codec,
@@ -349,7 +391,10 @@ impl S3Sink {
                 open: BTreeMap::new(),
                 seq: 0,
                 in_flight: Vec::new(),
+                deferred: None,
                 staged_table_files: Vec::new(),
+                table_cache: None,
+                plan: None,
                 finished: false,
             })),
             ticker: None,
@@ -421,24 +466,65 @@ impl Sink for S3Sink {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let touched = state.accept(&self.shared, batch)?;
         let flush = &self.shared.flush;
-        let due_dirs: Vec<String> = touched
-            .into_iter()
-            .filter(|dir| {
-                state.open.get(dir).is_some_and(|o| {
-                    (flush.max_rows > 0 && o.rows >= flush.max_rows)
-                        || (flush.max_bytes > 0
-                            && o.encoder
-                                .as_ref()
-                                .is_some_and(|e| e.buffer.len() >= flush.max_bytes))
-                })
+        // A failure deferred by an earlier call is dropped now unless a pending
+        // object has grown to twice a flush threshold; the objects that failed
+        // are retried below either way.
+        if let Some(error) = state.deferred.take()
+            && state.part_over_cap(flush)
+        {
+            return Err(error);
+        }
+        if state.plan.is_none()
+            && let Some(tf) = &self.shared.table_format
+            && tf.kind == TableFormatKind::Iceberg
+        {
+            let storage = self.shared.storage();
+            state.plan =
+                resolve_write_plan(&storage, tf, &self.shared.schema, &self.shared.partition_by)
+                    .await?;
+        }
+        let touched = state.accept(&self.shared, batch)?;
+        // Every pending object that is due, not only the ones this batch
+        // touched: one that failed earlier is retried by the next write.
+        let mut due_dirs: Vec<String> = state
+            .open
+            .iter()
+            .filter(|(_, o)| {
+                o.rows > 0
+                    && ((flush.max_rows > 0 && o.rows >= flush.max_rows)
+                        || (flush.max_bytes > 0 && o.encoded_bytes() >= flush.max_bytes))
             })
+            .map(|(dir, _)| dir.clone())
             .collect();
+        // Healthy objects first, in the order this batch reached them; objects
+        // that already failed go last, so a persistently failing partition
+        // never stops the others from landing.
+        due_dirs.sort_by_key(|dir| {
+            (
+                state.open.get(dir).is_some_and(|o| o.attempted),
+                touched.iter().position(|t| t == dir).unwrap_or(usize::MAX),
+            )
+        });
+        let mut persisted = false;
         for dir in due_dirs {
-            if let Err(e) = flush_partition_locked(&self.shared, &mut state, &dir).await {
-                state.take_back();
-                return Err(e);
+            match flush_partition_locked(&self.shared, &mut state, &dir).await {
+                Ok(landed) => persisted |= landed,
+                // Nothing of this call is uploaded yet: take its slices back out
+                // and let the caller re-drive the whole batch.
+                Err(e) if !persisted => {
+                    state.take_back();
+                    return Err(e);
+                }
+                // Another partition of this batch landed. Failing the call would
+                // have the caller upload those rows again, so the failed
+                // partition stays pending and the next write, the ticker or
+                // `finish` retries it.
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(error = %e, partition = %dir, "S3Sink: upload failed; its rows stay pending");
+                    state.deferred = Some(e);
+                }
             }
         }
         state.in_flight.clear();
@@ -451,34 +537,35 @@ impl Sink for S3Sink {
         }
         let mut state = self.state.lock().await;
         state.take_back();
+        state.deferred = None;
         let dirs: Vec<String> = state.open.keys().cloned().collect();
+        let mut first_error = None;
         for dir in dirs {
-            flush_partition_locked(&self.shared, &mut state, &dir).await?;
+            if let Err(e) = flush_partition_locked(&self.shared, &mut state, &dir).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         if let Some(tf) = &self.shared.table_format
             && !state.staged_table_files.is_empty()
         {
-            let storage = ObjectTableStorage::new(
-                Arc::clone(&self.shared.store),
-                object_store::path::Path::from(self.shared.prefix.as_str()),
-            );
-            let effective_schema = crate::connector::partition::full_table_schema(
-                &state.staged_table_files[0].3[0].schema(),
-                &self.shared.schema,
-                &self.shared.partition_by,
-            );
+            let storage = self.shared.storage();
+            let state = &mut *state;
             commit_table_write(
                 &storage,
                 tf,
                 &self.shared.codec,
                 self.shared.compression,
-                &effective_schema,
+                &self.shared.schema,
                 &self.shared.partition_by,
-                state.staged_table_files.clone(),
+                &mut state.staged_table_files,
                 &self.shared.suffix,
+                &mut state.table_cache,
+                state.plan.as_ref(),
             )
             .await?;
-            state.staged_table_files.clear();
         }
         state.finished = true;
         Ok(())
@@ -488,24 +575,15 @@ impl Sink for S3Sink {
         match self.state.try_lock() {
             Ok(state) => {
                 let open_rows: usize = state.open.values().map(|o| o.rows).sum();
-                let staged_merge_rows: usize = if self
-                    .shared
-                    .table_format
-                    .as_ref()
-                    .is_some_and(|tf| tf.write_mode == TableWriteMode::Merge)
-                {
-                    state
-                        .staged_table_files
-                        .iter()
-                        .flat_map(|(_, _, _, batches)| batches.iter().map(RecordBatch::num_rows))
-                        .sum()
-                } else {
-                    0
-                };
-                if state.open.is_empty() && staged_merge_rows == 0 {
+                let staged_rows: usize = state
+                    .staged_table_files
+                    .iter()
+                    .map(StagedTableFile::buffered_rows)
+                    .sum();
+                if state.open.is_empty() && staged_rows == 0 {
                     None
                 } else {
-                    Some(open_rows + staged_merge_rows)
+                    Some(open_rows + staged_rows)
                 }
             }
             Err(_) => None,
@@ -513,79 +591,103 @@ impl Sink for S3Sink {
     }
 }
 
+/// Upload one pending object. `Ok(true)` when it is now an object (or staged
+/// merge rows); the object stays pending when this fails.
 async fn flush_partition_locked(
     shared: &SinkShared,
     state: &mut SinkState,
     dir: &str,
-) -> Result<(), SaciError> {
-    let Some(open) = state.open.get_mut(dir) else {
-        return Ok(());
-    };
-    if open.rows == 0 {
-        return Ok(());
-    }
-
+) -> Result<bool, SaciError> {
     let is_merge = shared
         .table_format
         .as_ref()
         .is_some_and(|tf| tf.write_mode == TableWriteMode::Merge);
+    let Some(open) = state.open.get_mut(dir) else {
+        return Ok(false);
+    };
+    if open.rows == 0 {
+        return Ok(false);
+    }
     if is_merge {
-        let taken = state.open.remove(dir).expect("present");
-        let part_map: BTreeMap<String, Option<String>> =
-            taken.partition_pairs.into_iter().collect();
-        state
-            .staged_table_files
-            .push((dir.to_string(), 0, part_map, taken.batches));
-        return Ok(());
+        // A merge applies its rows when the table commits.
+        let Some(taken) = state.open.remove(dir) else {
+            return Ok(false);
+        };
+        let Some(first) = taken.batches.first() else {
+            return Ok(false);
+        };
+        state.staged_table_files.push(StagedTableFile::Rows {
+            partition_values: taken.partition_pairs.into_iter().collect(),
+            schema: first.schema(),
+            batches: taken.batches,
+        });
+        return Ok(true);
     }
 
-    let raw_bytes = match open.encoder.take() {
-        Some(encoder) => encoder.finish()?,
-        None => shared.encode(&open.batches)?.finish()?,
-    };
-    let rows = open.rows;
+    // The key is pinned at the first attempt: an upload that landed but
+    // reported failure must be overwritten by the retry, not joined by a
+    // second object under the next sequence number.
+    let seq = *open.attempt_seq.get_or_insert(state.seq);
+    open.attempted = true;
     let key = crate::connector::s3::key::partitioned_object_key(
         &shared.prefix,
         dir,
         &shared.suffix,
         open.opened_at,
-        state.seq,
+        seq,
+    )?;
+    let stem = key.filename().unwrap_or_default();
+    let rel = if dir.is_empty() {
+        stem.to_string()
+    } else {
+        format!("{dir}/{stem}")
+    };
+    open.sealed_bytes = open.encoded_bytes();
+    let encoder = open.encoder.take();
+    let batches = open.batches.clone();
+    let batch_schema = batches[0].schema();
+    let rows = open.rows;
+    let partition_values: BTreeMap<String, Option<String>> =
+        open.partition_pairs.iter().cloned().collect();
+    let table = shared.table_format.is_some();
+    let (codec, default_schema, compression) = (
+        Arc::clone(&shared.codec),
+        Arc::clone(&shared.schema),
+        shared.compression,
     );
-    let bytes = compress_bytes(&raw_bytes, shared.compression, Some(key.as_ref()))?;
+    let plan = state.plan.clone();
+    let key_text = key.to_string();
+    let (bytes, entry) = blocking(move || {
+        let raw = match encoder {
+            Some(encoder) => encoder.finish()?,
+            None => encode_batches(&codec, &default_schema, &batches, plan.as_ref())?.finish()?,
+        };
+        let bytes = compress_bytes(raw, compression, Some(&key_text))?;
+        let entry =
+            table.then(|| compute_file_stats(&batches, rel, bytes.len() as u64, partition_values));
+        Ok((bytes, entry))
+    })
+    .await?;
     let byte_count = bytes.len();
-    open.attempted = true;
     shared
         .store
         .put(&key, PutPayload::from(bytes))
         .await
         .map_err(|e| SaciError::generic(format!("S3Sink: put {key}: {e}")))?;
 
-    let taken = state.open.remove(dir).expect("present");
-    if shared.table_format.is_some() {
-        let pfx = shared.prefix.trim_matches('/');
-        let full = key.as_ref();
-        let rel = if pfx.is_empty() {
-            full.to_string()
-        } else if full == pfx {
-            String::new()
-        } else if let Some(rest) = full.strip_prefix(pfx).and_then(|r| r.strip_prefix('/')) {
-            rest.to_string()
-        } else {
-            full.to_string()
-        };
-        let part_map: BTreeMap<String, Option<String>> =
-            taken.partition_pairs.into_iter().collect();
-        state
-            .staged_table_files
-            .push((rel, byte_count as u64, part_map, taken.batches));
+    state.open.remove(dir);
+    state.seq = state.seq.max(seq + 1);
+    if let Some(entry) = entry {
+        state.staged_table_files.push(StagedTableFile::Written {
+            entry,
+            schema: batch_schema,
+        });
     }
-
-    state.seq += 1;
     #[cfg(feature = "tracing")]
     tracing::info!(key = %key, rows, bytes = byte_count, "S3Sink: object uploaded");
     #[cfg(not(feature = "tracing"))]
     let _ = (key, rows, byte_count);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(all(test, feature = "codec-csv"))]
@@ -603,6 +705,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::fmt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     use crate::codec::{BatchWriter, Codec};
@@ -689,6 +792,8 @@ mod tests {
         LostAck,
         /// Never answer.
         Hang,
+        /// Store the object and answer.
+        Ok,
     }
 
     /// An in-memory store whose uploads follow a script, one step per `put`;
@@ -697,6 +802,8 @@ mod tests {
     struct FlakyStore {
         inner: InMemory,
         script: Mutex<VecDeque<Put>>,
+        /// Every upload whose key contains this text fails.
+        fail_containing: Mutex<Option<String>>,
         puts: AtomicUsize,
     }
 
@@ -705,12 +812,20 @@ mod tests {
             Arc::new(Self {
                 inner: InMemory::new(),
                 script: Mutex::new(script.iter().copied().collect()),
+                fail_containing: Mutex::new(None),
                 puts: AtomicUsize::new(0),
             })
         }
 
         fn puts(&self) -> usize {
             self.puts.load(Ordering::SeqCst)
+        }
+
+        fn fail_puts_containing(&self, needle: &str) {
+            *self
+                .fail_containing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(needle.to_string());
         }
 
         /// Every stored object, in key order, as `(key, body)`.
@@ -724,6 +839,18 @@ mod tests {
                     meta.location.to_string(),
                     String::from_utf8(bytes.unwrap().to_vec()).unwrap(),
                 ));
+            }
+            out
+        }
+
+        /// Every stored object, in key order, as `(key, body bytes)`.
+        async fn objects_raw(&self) -> Vec<(String, Vec<u8>)> {
+            let mut metas: Vec<ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
+            metas.sort_by(|a, b| a.location.cmp(&b.location));
+            let mut out = Vec::new();
+            for meta in metas {
+                let bytes = self.inner.get(&meta.location).await.unwrap().bytes().await;
+                out.push((meta.location.to_string(), bytes.unwrap().to_vec()));
             }
             out
         }
@@ -751,13 +878,22 @@ mod tests {
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
             self.puts.fetch_add(1, Ordering::SeqCst);
+            if let Some(needle) = self
+                .fail_containing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref()
+                && location.as_ref().contains(needle)
+            {
+                return Err(injected());
+            }
             let step = self
                 .script
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop_front();
             match step {
-                None => self.inner.put_opts(location, payload, opts).await,
+                None | Some(Put::Ok) => self.inner.put_opts(location, payload, opts).await,
                 Some(Put::Fail) => Err(injected()),
                 Some(Put::LostAck) => {
                     self.inner.put_opts(location, payload, opts).await?;
@@ -1038,8 +1174,10 @@ mod tests {
         assert_eq!(objects[0].1, "1\n2\n3\n");
     }
 
+    #[cfg(feature = "codec-parquet")]
     #[tokio::test]
-    async fn s3_hive_partitioning_compression_and_delta_round_trip() {
+    async fn s3_hive_partitioning_and_delta_round_trip() {
+        use crate::codec::parquet::ParquetCodec;
         use crate::connector::s3::{S3Source, S3SourceConfig};
         use crate::connector::table_format::{
             TableFormatKind, TableFormatSinkConfig, TableFormatSourceConfig,
@@ -1051,16 +1189,16 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             Field::new("region", DataType::Utf8, false),
         ]));
-        let codec: Arc<dyn Codec> = Arc::new(CsvCodec::new());
+        let codec: Arc<dyn Codec> = Arc::new(ParquetCodec::new());
         let sink_cfg = S3SinkConfig {
             connection: ConnectionConfig {
                 bucket: "test".to_string(),
                 ..Default::default()
             },
             prefix: "lake".to_string(),
-            suffix: ".csv.zst".to_string(),
+            suffix: ".parquet".to_string(),
             flush: Flush::default(),
-            compression: FileCompression::Zstd,
+            compression: FileCompression::None,
             partition_by: vec!["region".to_string()],
             include_partition_columns: false,
             table_format: Some(TableFormatSinkConfig {
@@ -1069,6 +1207,7 @@ mod tests {
                 merge_keys: Vec::new(),
                 schema_evolution: false,
                 compact_min_files: None,
+                compact_target_bytes: 134_217_728,
                 max_commit_retries: 5,
             }),
         };
@@ -1097,7 +1236,6 @@ mod tests {
             },
             prefix: "lake".to_string(),
             schema_from: crate::connector::SchemaFrom::Config,
-            compression: FileCompression::Auto,
             hive_partitioning: true,
             partition_filter: Some("region = 'us'".to_string()),
             table_format: Some(TableFormatSourceConfig {
@@ -1106,6 +1244,7 @@ mod tests {
                 timestamp_as_of: None,
                 schema_evolution: false,
             }),
+            ..Default::default()
         };
         let mut source = S3Source::from_store(store, src_cfg, part_schema, codec).expect("src");
         let mut rows = 0;
@@ -1124,10 +1263,12 @@ mod tests {
         assert_eq!(rows, 2);
     }
 
+    #[cfg(feature = "codec-parquet")]
     #[tokio::test]
     async fn failed_finish_preserves_staged_lakehouse_commit_for_retry() {
+        use crate::codec::parquet::ParquetCodec;
         use crate::connector::table_format::{
-            ObjectTableStorage, TableFormatKind, TableFormatSinkConfig, load_snapshot,
+            LoadScope, ObjectTableStorage, TableFormatKind, TableFormatSinkConfig, load_snapshot,
         };
 
         let store = FlakyStore::new(&[Put::Fail]);
@@ -1137,7 +1278,7 @@ mod tests {
                 ..Default::default()
             },
             prefix: "lake_retry".to_string(),
-            suffix: ".csv".to_string(),
+            suffix: ".parquet".to_string(),
             flush: Flush::default(),
             compression: FileCompression::None,
             partition_by: Vec::new(),
@@ -1148,11 +1289,16 @@ mod tests {
                 merge_keys: vec!["id".to_string()],
                 schema_evolution: false,
                 compact_min_files: None,
+                compact_target_bytes: 134_217_728,
                 max_commit_retries: 2,
             }),
         };
-        let mut sink =
-            S3Sink::from_store(store.clone(), sink_cfg, schema(), Arc::new(CsvCodec::new()));
+        let mut sink = S3Sink::from_store(
+            store.clone(),
+            sink_cfg,
+            schema(),
+            Arc::new(ParquetCodec::new()),
+        );
         sink.write_batch(&batch(2)).await.expect("staged in memory");
         assert_eq!(sink.pending_rows(), Some(2));
         sink.finish()
@@ -1162,12 +1308,23 @@ mod tests {
 
         // Retrying finish after the failure commits the preserved staged table files.
         sink.finish().await.expect("retry finish succeeds");
-        let storage = ObjectTableStorage::new(store, Path::from("lake_retry"));
-        let snap = load_snapshot(&storage, TableFormatKind::Delta, None, None)
-            .await
-            .expect("snapshot");
+        let storage = ObjectTableStorage::new(
+            store,
+            Path::from("lake_retry"),
+            "s3://test/lake_retry".to_string(),
+        );
+        let snap = load_snapshot(
+            &storage,
+            TableFormatKind::Delta,
+            None,
+            None,
+            LoadScope::Files(None),
+            None,
+        )
+        .await
+        .expect("snapshot");
         assert_eq!(snap.version, Some(0));
-        assert_eq!(snap.files.iter().map(|f| f.num_records).sum::<usize>(), 2);
+        assert_eq!(snap.files.iter().map(|f| f.num_records).sum::<u64>(), 2);
     }
 
     #[tokio::test]
@@ -1223,6 +1380,7 @@ mod tests {
             hive_partitioning: true,
             partition_filter: None,
             table_format: None,
+            ..Default::default()
         };
         let mut source = S3Source::from_store(store, src_cfg, part_schema, codec).unwrap();
         let out = source.next_batch().await.unwrap().expect("one batch");
@@ -1234,6 +1392,81 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(regs.value(0), "us");
+    }
+
+    #[tokio::test]
+    async fn zstd_compressed_hive_objects_round_trip_through_auto_decompression() {
+        use crate::connector::s3::{S3Source, S3SourceConfig};
+        use crate::io::Source;
+
+        let store = FlakyStore::new(&[]);
+        let part_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, false),
+        ]));
+        let codec: Arc<dyn Codec> = Arc::new(CsvCodec::new());
+        let sink_cfg = S3SinkConfig {
+            connection: ConnectionConfig {
+                bucket: "test".to_string(),
+                ..Default::default()
+            },
+            prefix: "lake".to_string(),
+            suffix: ".csv.zst".to_string(),
+            flush: Flush::default(),
+            compression: FileCompression::Zstd,
+            partition_by: vec!["region".to_string()],
+            include_partition_columns: false,
+            table_format: None,
+        };
+        let mut sink = S3Sink::from_store(
+            store.clone(),
+            sink_cfg,
+            Arc::clone(&part_schema),
+            Arc::clone(&codec),
+        );
+        let b = RecordBatch::try_new(
+            Arc::clone(&part_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["us", "eu", "us"])),
+            ],
+        )
+        .unwrap();
+        sink.write_batch(&b).await.unwrap();
+        sink.finish().await.unwrap();
+        for (key, body) in store.objects_raw().await {
+            assert!(key.ends_with(".csv.zst"), "{key}");
+            assert_eq!(
+                &body[..4],
+                [0x28, 0xb5, 0x2f, 0xfd],
+                "{key} is a zstd frame"
+            );
+        }
+
+        let src_cfg = S3SourceConfig {
+            connection: ConnectionConfig {
+                bucket: "test".to_string(),
+                ..Default::default()
+            },
+            prefix: "lake".to_string(),
+            schema_from: crate::connector::SchemaFrom::Config,
+            compression: FileCompression::Auto,
+            hive_partitioning: true,
+            partition_filter: Some("region = 'us'".to_string()),
+            ..Default::default()
+        };
+        let mut source = S3Source::from_store(store, src_cfg, part_schema, codec).unwrap();
+        let mut ids = Vec::new();
+        while let Some(rb) = source.next_batch().await.unwrap() {
+            let col = rb
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            ids.extend(col.iter().flatten());
+        }
+        assert_eq!(ids, [1, 3]);
     }
 
     #[tokio::test]
@@ -1288,6 +1521,7 @@ mod tests {
             hive_partitioning: true,
             partition_filter: Some("region = 'eu'".to_string()),
             table_format: None,
+            ..Default::default()
         };
         let mut source = S3Source::from_store(store, src_cfg, part_schema, codec).unwrap();
         let out = source.next_batch().await.unwrap().expect("one batch");
@@ -1301,5 +1535,321 @@ mod tests {
                 .value(0),
             8
         );
+    }
+
+    fn region_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, false),
+        ]))
+    }
+
+    fn regions(rows: &[(i64, &str)]) -> RecordBatch {
+        let id: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0)));
+        let region: ArrayRef = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1)));
+        RecordBatch::try_new(region_schema(), vec![id, region]).expect("batch builds")
+    }
+
+    fn partitioned_sink(store: &Arc<FlakyStore>, max_rows: usize) -> S3Sink {
+        let mut config = config();
+        config.flush = flush(max_rows);
+        config.partition_by = vec!["region".to_string()];
+        S3Sink::from_store(store.clone(), config, region_schema(), lines())
+    }
+
+    #[tokio::test]
+    async fn lost_ack_retry_overwrites_after_other_partition_uploads() {
+        let store = FlakyStore::new(&[Put::LostAck]);
+        let mut sink = partitioned_sink(&store, 1);
+        sink.write_batch(&regions(&[(1, "a")]))
+            .await
+            .expect_err("the answer for region a is lost");
+        sink.write_batch(&regions(&[(2, "b")]))
+            .await
+            .expect("region b uploads and advances the sequence");
+        sink.write_batch(&regions(&[(1, "a")]))
+            .await
+            .expect("region a is re-driven");
+        sink.finish().await.expect("finish");
+
+        let objects = store.objects().await;
+        let in_a: Vec<_> = objects
+            .iter()
+            .filter(|(key, _)| key.contains("region=a"))
+            .collect();
+        assert_eq!(
+            in_a.len(),
+            1,
+            "the retry overwrote the landed upload: {objects:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_spanning_two_partitions_is_not_duplicated_after_partial_failure() {
+        let store = FlakyStore::new(&[Put::Ok, Put::Fail]);
+        let mut sink = partitioned_sink(&store, 1);
+        sink.write_batch(&regions(&[(1, "a"), (2, "b")]))
+            .await
+            .expect("region a landed, so the batch is accepted");
+        sink.finish().await.expect("finish uploads region b");
+
+        let objects = store.objects().await;
+        let rows: usize = objects.iter().map(|(_, body)| body.lines().count()).sum();
+        assert_eq!(rows, 2, "each row is written once: {objects:?}");
+    }
+
+    #[tokio::test]
+    async fn persistent_partition_failure_surfaces_past_the_cap() {
+        let store = FlakyStore::new(&[]);
+        store.fail_puts_containing("region=a");
+        let mut sink = partitioned_sink(&store, 2);
+        let rows = [(1, "b"), (2, "b"), (3, "a"), (4, "a")];
+        sink.write_batch(&regions(&rows))
+            .await
+            .expect("one slice landed");
+        sink.write_batch(&regions(&rows))
+            .await
+            .expect("still under the cap");
+        let err = sink
+            .write_batch(&regions(&rows))
+            .await
+            .expect_err("region a is at twice max_rows");
+        assert!(err.message().contains("injected failure"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn max_bytes_backpressure_still_sees_an_object_whose_upload_failed() {
+        let store = FlakyStore::new(&[]);
+        store.fail_puts_containing("region=a");
+        let mut config = config();
+        config.flush = Flush {
+            max_rows: 0,
+            max_bytes: 4,
+            max_age_ms: 0,
+        };
+        config.partition_by = vec!["region".to_string()];
+        let mut sink = S3Sink::from_store(store.clone(), config, region_schema(), lines());
+        // Two ids of two bytes each ("3\n", "4\n") per partition and call.
+        let rows = [(1, "b"), (2, "b"), (3, "a"), (4, "a")];
+        sink.write_batch(&regions(&rows))
+            .await
+            .expect("region b landed");
+        sink.write_batch(&regions(&rows))
+            .await
+            .expect("under twice max_bytes");
+        // A failed upload leaves no encoder; the 8 bytes region a holds still count.
+        let err = sink
+            .write_batch(&regions(&rows))
+            .await
+            .expect_err("region a holds twice max_bytes");
+        assert!(err.message().contains("injected failure"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_partition_is_retried_after_the_healthy_ones_and_stays_quiet() {
+        // Call 1: a fails alone. Call 2: b lands, then a fails. Call 3: both land.
+        let store = FlakyStore::new(&[Put::Fail, Put::Ok, Put::Fail]);
+        let mut sink = partitioned_sink(&store, 1);
+        sink.write_batch(&regions(&[(1, "a")]))
+            .await
+            .expect_err("nothing of this call landed");
+        sink.write_batch(&regions(&[(1, "a"), (2, "b")]))
+            .await
+            .expect("b is retried before a, lands, and defers a's failure");
+        assert_eq!(sink.pending_rows(), Some(1), "a's row is still pending");
+        sink.write_batch(&regions(&[(3, "b")]))
+            .await
+            .expect("the deferred failure stays quiet below twice max_rows");
+        assert_eq!(sink.pending_rows(), None, "a was retried and landed");
+        sink.finish().await.expect("finish");
+
+        let objects = store.objects().await;
+        let body = |region: &str| -> Vec<String> {
+            objects
+                .iter()
+                .filter(|(key, _)| key.contains(&format!("region={region}")))
+                .map(|(_, body)| body.clone())
+                .collect()
+        };
+        assert_eq!(body("a"), ["1\n"], "{objects:?}");
+        assert_eq!(body("b"), ["2\n", "3\n"], "{objects:?}");
+    }
+
+    #[cfg(feature = "codec-parquet")]
+    #[tokio::test]
+    async fn table_round_trips_partition_value_with_slash_and_hash() {
+        use crate::codec::parquet::ParquetCodec;
+        use crate::connector::s3::{S3Source, S3SourceConfig};
+        use crate::connector::table_format::{TableFormatKind, TableFormatSourceConfig};
+        use crate::io::Source;
+
+        let store = FlakyStore::new(&[]);
+        let cat_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("cat", DataType::Utf8, false),
+        ]));
+        let codec: Arc<dyn Codec> = Arc::new(ParquetCodec::new());
+        let mut sink_cfg = config();
+        sink_cfg.prefix = "lake".to_string();
+        sink_cfg.suffix = ".parquet".to_string();
+        sink_cfg.partition_by = vec!["cat".to_string()];
+        sink_cfg.include_partition_columns = false;
+        sink_cfg.table_format = Some(TableFormatSinkConfig {
+            kind: crate::connector::table_format::TableFormatKind::Delta,
+            write_mode: TableWriteMode::Append,
+            merge_keys: Vec::new(),
+            schema_evolution: false,
+            compact_min_files: None,
+            compact_target_bytes: 134_217_728,
+            max_commit_retries: 3,
+        });
+        let mut sink = S3Sink::from_store(
+            store.clone(),
+            sink_cfg,
+            Arc::clone(&cat_schema),
+            codec.clone(),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&cat_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(StringArray::from(vec!["a/b#c"])),
+            ],
+        )
+        .expect("batch");
+        sink.write_batch(&batch).await.expect("write");
+        sink.finish().await.expect("finish");
+
+        for table_format in [
+            Some(TableFormatSourceConfig {
+                kind: TableFormatKind::Delta,
+                version: None,
+                timestamp_as_of: None,
+                schema_evolution: false,
+            }),
+            None,
+        ] {
+            let mut src_cfg = S3SourceConfig {
+                prefix: "lake".to_string(),
+                hive_partitioning: true,
+                table_format,
+                ..Default::default()
+            };
+            src_cfg.schema_from = crate::connector::SchemaFrom::Config;
+            let mut source = S3Source::from_store(
+                store.clone(),
+                src_cfg,
+                Arc::clone(&cat_schema),
+                codec.clone(),
+            )
+            .expect("source");
+            let out = source.next_batch().await.expect("read").expect("one batch");
+            assert_eq!(out.num_rows(), 1);
+            let cats = out
+                .column_by_name("cat")
+                .expect("cat")
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            assert_eq!(cats.value(0), "a/b#c");
+        }
+    }
+
+    #[cfg(feature = "codec-parquet")]
+    #[tokio::test]
+    async fn iceberg_table_round_trips_through_the_s3_sink_and_source() {
+        use crate::codec::parquet::ParquetCodec;
+        use crate::connector::s3::{S3Source, S3SourceConfig};
+        use crate::connector::table_format::{
+            TableFormatKind, TableFormatSinkConfig, TableFormatSourceConfig,
+        };
+        use crate::io::Source;
+
+        let store = FlakyStore::new(&[]);
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        let codec: Arc<dyn Codec> = Arc::new(ParquetCodec::new());
+        let mut sink_cfg = config();
+        sink_cfg.prefix = "ice".to_string();
+        sink_cfg.suffix = ".parquet".to_string();
+        sink_cfg.partition_by = vec!["region".to_string()];
+        sink_cfg.include_partition_columns = true;
+        sink_cfg.table_format = Some(TableFormatSinkConfig {
+            kind: TableFormatKind::Iceberg,
+            write_mode: TableWriteMode::Append,
+            merge_keys: Vec::new(),
+            schema_evolution: false,
+            compact_min_files: None,
+            compact_target_bytes: 134_217_728,
+            max_commit_retries: 3,
+        });
+        let mut sink = S3Sink::from_store(
+            store.clone(),
+            sink_cfg,
+            Arc::clone(&table_schema),
+            Arc::clone(&codec),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&table_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["us", "eu", "us"])),
+            ],
+        )
+        .expect("batch");
+        sink.write_batch(&batch).await.expect("write");
+        sink.finish().await.expect("finish");
+
+        let keys: Vec<String> = store
+            .objects_raw()
+            .await
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            keys.contains(&"ice/metadata/v1.metadata.json".to_string()),
+            "{keys:?}"
+        );
+        assert!(
+            keys.contains(&"ice/metadata/version-hint.text".to_string()),
+            "{keys:?}"
+        );
+        let meta: serde_json::Value = serde_json::from_slice(
+            &store
+                .objects_raw()
+                .await
+                .into_iter()
+                .find(|(k, _)| k == "ice/metadata/v1.metadata.json")
+                .expect("metadata")
+                .1,
+        )
+        .expect("json");
+        assert_eq!(meta["location"], "s3://test/ice");
+
+        let mut src_cfg = S3SourceConfig {
+            prefix: "ice".to_string(),
+            hive_partitioning: true,
+            partition_filter: Some("region = 'us'".to_string()),
+            ..Default::default()
+        };
+        src_cfg.table_format = Some(TableFormatSourceConfig {
+            kind: TableFormatKind::Iceberg,
+            version: None,
+            timestamp_as_of: None,
+            schema_evolution: false,
+        });
+        let mut source = S3Source::from_store(store, src_cfg, table_schema, codec).expect("source");
+        let mut ids = Vec::new();
+        while let Some(out) = source.next_batch().await.expect("next") {
+            let column = out
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                .expect("id");
+            ids.extend(column.values().iter().copied());
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 3]);
     }
 }

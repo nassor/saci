@@ -27,6 +27,37 @@ pub struct CorruptRecord {
     pub error: String,
 }
 
+/// Where a [`Source::seek`] moves a source to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekTarget {
+    /// Wall-clock time of the checkpoint the reset restored, or the requested
+    /// time when no checkpoint was retained; `0` for the origin.
+    pub unix_ms: u64,
+    /// The token [`Source::position`] reported at that checkpoint. `None`
+    /// means no checkpoint was retained: seek by time, or to the origin.
+    pub position: Option<Vec<u8>>,
+}
+
+impl SeekTarget {
+    /// Whether the source should behave as a fresh one: no time, no token.
+    #[must_use]
+    pub fn is_origin(&self) -> bool {
+        self.unix_ms == 0 && self.position.is_none()
+    }
+}
+
+/// What a [`Source::seek`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeekOutcome {
+    /// The source moved; `position` describes where it resumes.
+    Rewound {
+        /// Human-readable resume position.
+        position: String,
+    },
+    /// The source cannot move; the reason says why.
+    Unsupported(&'static str),
+}
+
 /// Pull-based batch source for Arrow data.
 ///
 /// Each call to [`next_batch`](Self::next_batch) yields the next
@@ -81,6 +112,30 @@ pub trait Source: Send + Sync {
     fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
         Vec::new()
     }
+
+    /// Move this source back so it delivers again what it delivered after `target`.
+    ///
+    /// Called before the first [`next_batch`](Self::next_batch), by a cursor
+    /// reset. A source with a durable position (a consumer group offset, an
+    /// offset row) rewrites it and reports [`SeekOutcome::Rewound`]. A source
+    /// that keeps no replayable position returns
+    /// [`SeekOutcome::Unsupported`], which is the default. An `Err` leaves the
+    /// seek pending for the next start.
+    async fn seek(&mut self, _target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        Ok(SeekOutcome::Unsupported(
+            "this connector keeps no replayable position",
+        ))
+    }
+
+    /// An opaque token for the source's current replay position, or `None`
+    /// when it keeps none.
+    ///
+    /// A checkpoint stores it, and a later reset hands it back through
+    /// [`SeekTarget::position`]. Called at most once per checkpoint, so it may
+    /// allocate.
+    fn position(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Delegating impl so a boxed source can be wrapped like a concrete one.
@@ -112,5 +167,70 @@ impl<S: Source + ?Sized> Source for Box<S> {
 
     fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
         (**self).drain_corrupt()
+    }
+
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        (**self).seek(target).await
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        (**self).position()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plain;
+
+    #[async_trait]
+    impl Source for Plain {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::new(Schema::empty())
+        }
+
+        async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn origin_is_time_zero_without_a_position() {
+        assert!(
+            SeekTarget {
+                unix_ms: 0,
+                position: None
+            }
+            .is_origin()
+        );
+        assert!(
+            !SeekTarget {
+                unix_ms: 0,
+                position: Some(vec![1])
+            }
+            .is_origin()
+        );
+        assert!(
+            !SeekTarget {
+                unix_ms: 5,
+                position: None
+            }
+            .is_origin()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_source_reports_unsupported() {
+        let mut source = Plain;
+        let target = SeekTarget {
+            unix_ms: 0,
+            position: None,
+        };
+        match source.seek(&target).await.unwrap() {
+            SeekOutcome::Unsupported(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert_eq!(source.position(), None);
     }
 }

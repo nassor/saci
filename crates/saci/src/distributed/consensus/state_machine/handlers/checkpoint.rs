@@ -7,6 +7,7 @@
 //! the checkpoint it supersedes and the rebalanced shard it consumed.
 
 use redb::{ReadableTable, WriteTransaction};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::SaciError;
@@ -79,7 +80,7 @@ fn write_checkpoint_in_txn(
             .map(|g| g.value().to_vec());
         match raw {
             Some(existing_bytes) => {
-                dec::<CheckpointRecord>(&existing_bytes)?.content_hash == content_hash
+                dec::<CheckpointHeader>(&existing_bytes)?.content_hash == content_hash
             }
             None => false,
         }
@@ -214,10 +215,15 @@ pub(crate) fn apply_save_accumulator(
             ),
         });
     }
-    if !accumulator_already_written(&txn, claim_id, &ipc_bytes)?
-        && let Some(refusal) = stale_load_refusal(&txn, claim_id, supersedes, consumed_shard)?
-    {
-        return Ok(refusal);
+    // The consumed shard's stored `created_at`, read once by the stale-load
+    // check and kept for the removal below. A replay of a written save skips
+    // the check, and the removal reads it then.
+    let mut checked_shard = None;
+    if !accumulator_already_written(&txn, claim_id, &ipc_bytes)? {
+        match stale_load_check(&txn, claim_id, supersedes, consumed_shard)? {
+            LoadCheck::Refused(refusal) => return Ok(refusal),
+            LoadCheck::Current { shard_created_at } => checked_shard = Some(shard_created_at),
+        }
     }
 
     let checkpoint_id = write_checkpoint_in_txn(
@@ -255,18 +261,19 @@ pub(crate) fn apply_save_accumulator(
         && let Some(loaded_at) = shard.created_at
     {
         let shard_id = partition_accumulator_claim_id(shard.ordinal);
-        let key = checkpoint_key(shard_id.as_bytes(), ACCUMULATOR_STAGE_SENTINEL);
-        let mut cp_table = txn
-            .open_table(CHECKPOINTS)
-            .map_err(|e| SaciError::generic(format!("open checkpoints: {e}")))?;
-        let created_at = cp_table
-            .get(key.as_slice())
-            .map_err(|e| SaciError::generic(format!("get shard checkpoint: {e}")))?
-            .map(|g| dec::<CheckpointRecord>(g.value()).map(|r| r.created_at))
-            .transpose()?;
-        if created_at == Some(loaded_at) {
+        // Neither write above touches the shard key: a claim id is never a
+        // partition shard id.
+        let stored = match checked_shard {
+            Some(stored) => stored,
+            None => checkpoint_header_in_txn(&txn, shard_id, ACCUMULATOR_STAGE_SENTINEL)?
+                .map(|cp| cp.created_at),
+        };
+        if stored == Some(loaded_at) {
+            let mut cp_table = txn
+                .open_table(CHECKPOINTS)
+                .map_err(|e| SaciError::generic(format!("open checkpoints: {e}")))?;
             cp_table
-                .remove(key.as_slice())
+                .remove(checkpoint_key(shard_id.as_bytes(), ACCUMULATOR_STAGE_SENTINEL).as_slice())
                 .map_err(|e| SaciError::generic(format!("remove consumed shard: {e}")))?;
         }
     }
@@ -285,37 +292,47 @@ fn accumulator_already_written(
 ) -> SaciResult<bool> {
     let hash = checkpoint_content_hash(claim_id.as_bytes(), ACCUMULATOR_STAGE_SENTINEL, ipc_bytes);
     Ok(
-        read_checkpoint_in_txn(txn, claim_id, ACCUMULATOR_STAGE_SENTINEL)?
+        checkpoint_header_in_txn(txn, claim_id, ACCUMULATOR_STAGE_SENTINEL)?
             .is_some_and(|cp| cp.content_hash == hash),
     )
 }
 
-/// The refusal for a save whose loaded state a rebalance replaced, or `None`
-/// when the state the save names is still in place.
-fn stale_load_refusal(
+/// What [`stale_load_check`] found.
+enum LoadCheck {
+    /// The save names state a rebalance replaced.
+    Refused(ConsensusResponse),
+    /// The state the save names is still in place; `shard_created_at` is the
+    /// stored `created_at` of the consumed shard, when the save names one.
+    Current { shard_created_at: Option<u64> },
+}
+
+/// Whether the state a save loaded is still in place.
+fn stale_load_check(
     txn: &WriteTransaction,
     claim_id: Uuid,
     supersedes: Option<Uuid>,
     consumed_shard: Option<ConsumedShard>,
-) -> SaciResult<Option<ConsensusResponse>> {
+) -> SaciResult<LoadCheck> {
     if let Some(prev) = supersedes
         && prev != claim_id
-        && read_checkpoint_in_txn(txn, prev, ACCUMULATOR_STAGE_SENTINEL)?.is_none()
+        && !checkpoint_exists_in_txn(txn, prev, ACCUMULATOR_STAGE_SENTINEL)?
     {
-        return Ok(Some(ConsensusResponse::Error {
+        return Ok(LoadCheck::Refused(ConsensusResponse::Error {
             message: format!(
                 "accumulator checkpoint refused: superseded checkpoint of claim {prev} was re-sharded by a partition rebalance"
             ),
         }));
     }
+    let mut shard_created_at = None;
     if let Some(shard) = consumed_shard {
-        let stored = read_checkpoint_in_txn(
+        shard_created_at = checkpoint_header_in_txn(
             txn,
             partition_accumulator_claim_id(shard.ordinal),
             ACCUMULATOR_STAGE_SENTINEL,
-        )?;
-        if stored.map(|cp| cp.created_at) != shard.created_at {
-            return Ok(Some(ConsensusResponse::Error {
+        )?
+        .map(|cp| cp.created_at);
+        if shard_created_at != shard.created_at {
+            return Ok(LoadCheck::Refused(ConsensusResponse::Error {
                 message: format!(
                     "accumulator checkpoint refused: shard {} changed since it was loaded",
                     shard.ordinal
@@ -323,14 +340,38 @@ fn stale_load_refusal(
             }));
         }
     }
-    Ok(None)
+    Ok(LoadCheck::Current { shard_created_at })
 }
 
-fn read_checkpoint_in_txn(
+/// The two fields of a stored checkpoint the apply path reads. Decoding only
+/// these skips the record's `ipc_bytes` rather than collecting them, which
+/// would allocate the whole checkpoint under the write lock.
+#[derive(Deserialize)]
+struct CheckpointHeader {
+    created_at: u64,
+    content_hash: u64,
+}
+
+/// Whether `(claim_id, stage_idx)` holds a checkpoint, without decoding it.
+fn checkpoint_exists_in_txn(
     txn: &WriteTransaction,
     claim_id: Uuid,
     stage_idx: u32,
-) -> SaciResult<Option<CheckpointRecord>> {
+) -> SaciResult<bool> {
+    let table = txn
+        .open_table(CHECKPOINTS)
+        .map_err(|e| SaciError::generic(format!("open checkpoints: {e}")))?;
+    Ok(table
+        .get(checkpoint_key(claim_id.as_bytes(), stage_idx).as_slice())
+        .map_err(|e| SaciError::generic(format!("get checkpoint: {e}")))?
+        .is_some())
+}
+
+fn checkpoint_header_in_txn(
+    txn: &WriteTransaction,
+    claim_id: Uuid,
+    stage_idx: u32,
+) -> SaciResult<Option<CheckpointHeader>> {
     let table = txn
         .open_table(CHECKPOINTS)
         .map_err(|e| SaciError::generic(format!("open checkpoints: {e}")))?;

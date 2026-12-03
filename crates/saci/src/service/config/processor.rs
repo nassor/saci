@@ -164,8 +164,8 @@ impl PluginSpec {
 /// - `"unnest"`: `field`, optional `alias`/`as`, optional `preserve_empty` (`component`, optional `into`)
 /// - `"join"`: `left`, `right`, `into`, `on` (key or list), optional `join_type` (`inner|left|right|full|semi|anti`)
 /// - `"interval_join"`: `left`, `right`, `into`, `on`, `left_time_field`, `right_time_field`, `lower_bound_ms`, `upper_bound_ms`
-/// - `"lookup_join"`: `left`, `right`, `into`, `on`, optional `join_type` (`inner|left`), optional `right_key_unique`
-/// - `"deduplicate"`: `keys` (`key_fields`), optional `keep` (`first|last`), `time_field`, `ttl_ms`, `max_keys`, `stateful` (`component`, optional `into`)
+/// - `"lookup_join"`: `left`, `right`, `into`, `on`, optional `join_type` (`inner|left`)
+/// - `"deduplicate"`: `keys`, optional `keep` (`first|last`), `time_field`, `ttl_ms`, `max_keys`, `stateful` (`component`, optional `into`)
 /// - `"exchange"` / `"repartition"` / `"shuffle"`: `mode` (`hash|round_robin|broadcast|gather`), `keys`, optional `partitions`, `target_ordinal` (`component`, optional `into`)
 /// - `"window"`: `aggregates` (`component`, optional `into`, `keys`, `window_id_field`, `window_start_field`, `window_end_field`, `emit_bounds`, plus required `window { ... }` child block)
 /// - `"route"` / `"branch"`: `branches` map/list, optional `mode` (`row|first_row|any|all`), `exclusive`, `default` (`component`, optional `into`)
@@ -224,67 +224,15 @@ impl OperatorSpec {
         }
     }
 
-    /// Validates required endpoint attributes and `kind` spelling for this operator.
+    /// Validates this operator's endpoints, `kind` spelling and config keys, without a
+    /// workflow to resolve schemas against. The build repeats the check with the input
+    /// schemas it knows.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::SaciError::Configuration`] on an unknown `kind`
-    /// or missing endpoint attributes.
+    /// Returns [`crate::error::SaciError::Configuration`] naming the workflow and operator on an
+    /// unknown `kind`, a missing endpoint attribute or a refused config key.
     pub fn validate(&self, workflow_id: &str) -> crate::error::SaciResult<()> {
-        use crate::error::SaciError;
-
-        let wf_ctx = format!("workflow '{workflow_id}': operator '{}'", self.id);
-        match self.kind.as_str() {
-            "filter" | "project" | "group_by" | "sort" | "top_n" | "unnest" | "deduplicate"
-            | "exchange" | "repartition" | "shuffle" | "route" | "branch" | "quality"
-            | "assert" => {
-                if self.component.as_deref().is_none_or(str::is_empty) {
-                    return Err(SaciError::configuration(format!(
-                        "{wf_ctx} (kind='{}') requires 'component'",
-                        self.kind
-                    )));
-                }
-            }
-            "window" => {
-                if self.component.as_deref().is_none_or(str::is_empty) {
-                    return Err(SaciError::configuration(format!(
-                        "{wf_ctx} (kind='window') requires 'component'"
-                    )));
-                }
-                if self.window.is_none() {
-                    return Err(SaciError::configuration(format!(
-                        "{wf_ctx} (kind='window') requires a 'window' block"
-                    )));
-                }
-            }
-            "join" | "interval_join" | "lookup_join" => {
-                if self.left.as_deref().is_none_or(str::is_empty)
-                    || self.right.as_deref().is_none_or(str::is_empty)
-                    || self.into.as_deref().is_none_or(str::is_empty)
-                {
-                    return Err(SaciError::configuration(format!(
-                        "{wf_ctx} (kind='{}') requires 'left', 'right', and 'into'",
-                        self.kind
-                    )));
-                }
-            }
-            "sql" => {
-                if self.into.as_deref().is_none_or(str::is_empty)
-                    && self.component.as_deref().is_none_or(str::is_empty)
-                {
-                    return Err(SaciError::configuration(format!(
-                        "{wf_ctx} (kind='sql') requires 'into' or 'component'"
-                    )));
-                }
-            }
-            other => {
-                return Err(SaciError::configuration(format!(
-                    "{wf_ctx}: unknown operator kind '{other}' (expected sql, filter, project, \
-                     group_by, window, route, branch, quality, assert, sort, top_n, unnest, join, \
-                     interval_join, lookup_join, deduplicate, exchange, repartition, or shuffle)"
-                )));
-            }
-        }
         crate::service::operator_builder::validate_operator_config(self, workflow_id)
     }
 }

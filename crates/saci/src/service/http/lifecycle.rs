@@ -25,6 +25,12 @@
 //! `404` (unknown workflow), `409` (illegal from this state, or the workflow
 //! cannot be rebuilt) and `503` (the supervisor is gone).
 //!
+//! `POST .../backfill` answers `200` with the report once the backfill completes (it runs
+//! beside the live workflow, with no server timeout), `400` for a parameter, build or run
+//! error, `404` for an unknown workflow, `409` for a backfill already running or a node that
+//! would share an exclusive resource with the live workflow, and `503` when the supervisor is
+//! gone or shutdown interrupted it.
+//!
 //! A `/api/service/` verb answers a
 //! [`ServiceLifecycleReport`](crate::inspector_wire::ServiceLifecycleReport):
 //! `200` when every workflow took it and settled, `202` when one is still in
@@ -129,7 +135,9 @@ async fn control(
         Ok((status, false)) => (StatusCode::ACCEPTED, Json(status)).into_response(),
         Err(e @ LifecycleError::UnknownWorkflow(_)) => refuse(StatusCode::NOT_FOUND, e.to_string()),
         Err(
-            e @ (LifecycleError::NotRestartable { .. } | LifecycleError::IllegalTransition { .. }),
+            e @ (LifecycleError::NotRestartable { .. }
+            | LifecycleError::IllegalTransition { .. }
+            | LifecycleError::Conflict(_)),
         ) => refuse(StatusCode::CONFLICT, e.to_string()),
         Err(e @ (LifecycleError::Gone(_) | LifecycleError::Unavailable(_))) => {
             refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
@@ -155,7 +163,10 @@ async fn handle_backfill(
     match registry.backfill(&id, request).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e @ LifecycleError::UnknownWorkflow(_)) => refuse(StatusCode::NOT_FOUND, e.to_string()),
-        Err(e @ LifecycleError::Gone(_)) => refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        Err(e @ LifecycleError::Conflict(_)) => refuse(StatusCode::CONFLICT, e.to_string()),
+        Err(e @ (LifecycleError::Gone(_) | LifecycleError::Unavailable(_))) => {
+            refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+        }
         Err(e) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -188,6 +199,7 @@ async fn handle_cursors_reset(
     match registry.reset_cursors(&id, request).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e @ LifecycleError::UnknownWorkflow(_)) => refuse(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e @ LifecycleError::Conflict(_)) => refuse(StatusCode::CONFLICT, e.to_string()),
         Err(e @ LifecycleError::Unavailable(_)) => {
             refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
         }

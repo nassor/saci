@@ -200,7 +200,7 @@ impl System for WindowedSystem {
 
         let n_rows = batch.num_rows();
         if n_rows == 0 {
-            let schema = self.empty_result_schema();
+            let schema = self.empty_result_schema(batch.schema_ref())?;
             pipeline.insert_resource(WindowResults::new(schema));
             return Ok(());
         }
@@ -275,7 +275,7 @@ impl System for WindowedSystem {
         };
 
         if batch.num_rows() == 0 {
-            let schema = self.empty_result_schema();
+            let schema = self.empty_result_schema(batch.schema_ref())?;
             pipeline.insert_resource(WindowResults::new(schema));
             return Ok(());
         }
@@ -283,7 +283,7 @@ impl System for WindowedSystem {
         let (batch, time_ms, dropped) = self.apply_watermark_filter(&batch, &time_ms)?;
 
         if batch.num_rows() == 0 {
-            let mut results = WindowResults::new(self.empty_result_schema());
+            let mut results = WindowResults::new(self.empty_result_schema(batch.schema_ref())?);
             results.dropped = dropped;
             pipeline.insert_resource(results);
             return Ok(());
@@ -369,7 +369,8 @@ impl System for WindowedSystem {
                     let filtered_win_ids = filter_i64(&window_ids, "window_ids")?;
 
                     if filtered_batch.num_rows() == 0 {
-                        let mut results = WindowResults::new(self.empty_result_schema());
+                        let mut results =
+                            WindowResults::new(self.empty_result_schema(batch.schema_ref())?);
                         results.dropped = dropped;
                         pipeline.insert_resource(results);
                         return Ok(());

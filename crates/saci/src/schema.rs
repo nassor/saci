@@ -8,9 +8,9 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::{RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{DataType, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use serde::{Deserialize, Serialize};
 
 use super::component::Component;
@@ -191,6 +191,72 @@ pub fn can_widen_type(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+fn strict_mismatch(upstream: &Schema, downstream: &Schema) -> SaciError {
+    SaciError::configuration(format!(
+        "strict schema mismatch: upstream {:?} != downstream {:?}",
+        upstream.fields(),
+        downstream.fields()
+    ))
+}
+
+/// Refuse upstream columns the downstream schema lacks, unless `policy` drops them.
+fn check_extra_columns(
+    upstream: &Schema,
+    downstream: &Schema,
+    policy: EvolutionPolicy,
+) -> SaciResult<()> {
+    if policy.drop_extra_columns {
+        return Ok(());
+    }
+    for up_field in upstream.fields() {
+        if downstream.fields().find(up_field.name()).is_none() {
+            return Err(SaciError::configuration(format!(
+                "schema evolution disallowed dropping upstream column '{}'",
+                up_field.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check an upstream column against the downstream field it feeds.
+fn check_field(up_field: &Field, down_field: &Field, policy: EvolutionPolicy) -> SaciResult<()> {
+    if !down_field.is_nullable() && up_field.is_nullable() {
+        return Err(SaciError::configuration(format!(
+            "schema evolution cannot tighten nullable column '{}' to non-nullable",
+            down_field.name()
+        )));
+    }
+    if up_field.data_type() != down_field.data_type()
+        && (!policy.widen_types || !can_widen_type(up_field.data_type(), down_field.data_type()))
+    {
+        return Err(SaciError::configuration(format!(
+            "schema evolution cannot convert column '{}' from {:?} to {:?}",
+            down_field.name(),
+            up_field.data_type(),
+            down_field.data_type()
+        )));
+    }
+    Ok(())
+}
+
+/// Check that a downstream field the upstream lacks can be synthesized.
+fn check_missing(down_field: &Field, policy: EvolutionPolicy) -> SaciResult<()> {
+    if !policy.add_nullable_columns {
+        return Err(SaciError::configuration(format!(
+            "schema evolution disallowed adding missing column '{}'",
+            down_field.name()
+        )));
+    }
+    if !down_field.is_nullable() {
+        return Err(SaciError::configuration(format!(
+            "schema evolution cannot synthesize missing non-nullable column '{}'",
+            down_field.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Verify whether an `upstream` Arrow [`Schema`] can evolve into `downstream`
 /// under `policy`.
 ///
@@ -207,63 +273,54 @@ pub fn check_schema_compatibility(
         if upstream.fields() == downstream.fields() {
             return Ok(());
         }
-        return Err(SaciError::configuration(format!(
-            "strict schema mismatch: upstream {:?} != downstream {:?}",
-            upstream.fields(),
-            downstream.fields()
-        )));
+        return Err(strict_mismatch(upstream, downstream));
     }
 
-    if !policy.drop_extra_columns {
-        for up_field in upstream.fields() {
-            if downstream.field_with_name(up_field.name()).is_err() {
-                return Err(SaciError::configuration(format!(
-                    "schema evolution disallowed dropping upstream column '{}'",
-                    up_field.name()
-                )));
-            }
-        }
-    }
-
+    check_extra_columns(upstream, downstream, policy)?;
     for down_field in downstream.fields() {
-        match upstream.field_with_name(down_field.name()) {
-            Ok(up_field) => {
-                if !down_field.is_nullable() && up_field.is_nullable() {
-                    return Err(SaciError::configuration(format!(
-                        "schema evolution cannot tighten nullable column '{}' to non-nullable",
-                        down_field.name()
-                    )));
-                }
-                if up_field.data_type() != down_field.data_type()
-                    && (!policy.widen_types
-                        || !can_widen_type(up_field.data_type(), down_field.data_type()))
-                {
-                    return Err(SaciError::configuration(format!(
-                        "schema evolution cannot convert column '{}' from {:?} to {:?}",
-                        down_field.name(),
-                        up_field.data_type(),
-                        down_field.data_type()
-                    )));
-                }
-            }
-            Err(_) => {
-                if !policy.add_nullable_columns {
-                    return Err(SaciError::configuration(format!(
-                        "schema evolution disallowed adding missing column '{}'",
-                        down_field.name()
-                    )));
-                }
-                if !down_field.is_nullable() {
-                    return Err(SaciError::configuration(format!(
-                        "schema evolution cannot synthesize missing non-nullable column '{}'",
-                        down_field.name()
-                    )));
-                }
-            }
+        match upstream.fields().find(down_field.name()) {
+            Some((_, up_field)) => check_field(up_field, down_field, policy)?,
+            None => check_missing(down_field, policy)?,
         }
     }
-
     Ok(())
+}
+
+/// Cast `col` to the type of `target_field` for [`evolve_batch`].
+fn conform_column(
+    col: &ArrayRef,
+    target_field: &Field,
+    cast_opts: &CastOptions<'_>,
+) -> SaciResult<ArrayRef> {
+    if col.data_type() == target_field.data_type() {
+        return Ok(Arc::clone(col));
+    }
+    let intermediate_ts = match (col.data_type(), target_field.data_type()) {
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(unit, Some(_))) => {
+            Some(DataType::Timestamp(*unit, None))
+        }
+        _ => None,
+    };
+    let cast_err = |e: arrow_schema::ArrowError| {
+        SaciError::generic(format!(
+            "evolve_batch: cannot widen column '{}' from {:?} to {:?}: {e}",
+            target_field.name(),
+            col.data_type(),
+            target_field.data_type()
+        ))
+    };
+    if let Some(naive_ts) = intermediate_ts {
+        let step1 = cast_with_options(col.as_ref(), &naive_ts, cast_opts).map_err(cast_err)?;
+        let data = step1
+            .to_data()
+            .into_builder()
+            .data_type(target_field.data_type().clone())
+            .build()
+            .map_err(cast_err)?;
+        Ok(arrow_array::make_array(data))
+    } else {
+        cast_with_options(col.as_ref(), target_field.data_type(), cast_opts).map_err(cast_err)
+    }
 }
 
 /// Adapt `batch` to conform to `target` schema according to `policy`.
@@ -287,8 +344,11 @@ pub fn evolve_batch(
     if Arc::ptr_eq(batch.schema_ref(), target) || batch.schema_ref().fields() == target.fields() {
         return Ok(batch.clone());
     }
-
-    check_schema_compatibility(batch.schema_ref(), target, policy)?;
+    let upstream = batch.schema_ref();
+    if policy.is_strict() {
+        return Err(strict_mismatch(upstream, target));
+    }
+    check_extra_columns(upstream, target, policy)?;
 
     let num_rows = batch.num_rows();
     let cast_opts = CastOptions {
@@ -296,53 +356,21 @@ pub fn evolve_batch(
         ..Default::default()
     };
 
+    // One pass over the target: each column is checked and built from the
+    // upstream column the name lookup found, so nothing is searched twice.
     let mut columns = Vec::with_capacity(target.fields().len());
     for target_field in target.fields() {
-        match batch.column_by_name(target_field.name()) {
-            Some(col) => {
-                if col.data_type() == target_field.data_type() {
-                    columns.push(Arc::clone(col));
-                } else {
-                    let intermediate_ts = match (col.data_type(), target_field.data_type()) {
-                        (
-                            DataType::Date32 | DataType::Date64,
-                            DataType::Timestamp(unit, Some(_)),
-                        ) => Some(DataType::Timestamp(*unit, None)),
-                        _ => None,
-                    };
-                    let cast_col = if let Some(naive_ts) = intermediate_ts {
-                        let widen_err = |e: arrow_schema::ArrowError| {
-                            SaciError::generic(format!(
-                                "evolve_batch: cannot widen column '{}' from {:?} to {:?}: {e}",
-                                target_field.name(),
-                                col.data_type(),
-                                target_field.data_type()
-                            ))
-                        };
-                        let step1 = cast_with_options(col.as_ref(), &naive_ts, &cast_opts)
-                            .map_err(widen_err)?;
-                        let data = step1
-                            .to_data()
-                            .into_builder()
-                            .data_type(target_field.data_type().clone())
-                            .build()
-                            .map_err(widen_err)?;
-                        arrow_array::make_array(data)
-                    } else {
-                        cast_with_options(col.as_ref(), target_field.data_type(), &cast_opts)
-                            .map_err(|e| {
-                                SaciError::generic(format!(
-                                    "evolve_batch: cannot widen column '{}' from {:?} to {:?}: {e}",
-                                    target_field.name(),
-                                    col.data_type(),
-                                    target_field.data_type()
-                                ))
-                            })?
-                    };
-                    columns.push(cast_col);
-                }
+        match upstream.fields().find(target_field.name()) {
+            Some((index, up_field)) => {
+                check_field(up_field, target_field, policy)?;
+                columns.push(conform_column(
+                    batch.column(index),
+                    target_field,
+                    &cast_opts,
+                )?);
             }
             None => {
+                check_missing(target_field, policy)?;
                 columns.push(new_null_array(target_field.data_type(), num_rows));
             }
         }
@@ -818,5 +846,67 @@ mod tests {
                 .value(0),
             86_400_000
         );
+    }
+
+    #[test]
+    fn evolve_batch_refuses_exactly_what_the_compatibility_check_refuses() {
+        use arrow_array::{Int32Array, StringArray};
+
+        let upstream = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("legacy", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&upstream),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["a"])),
+            ],
+        )
+        .unwrap();
+        let id = |data_type, nullable| Field::new("id", data_type, nullable);
+        let legacy = || Field::new("legacy", DataType::Utf8, true);
+        let cases = [
+            // `legacy` would be dropped, and widen-only forbids that.
+            (vec![id(DataType::Int32, true)], EvolutionPolicy::widen()),
+            // `extra` would be added, and widen-only forbids that.
+            (
+                vec![
+                    id(DataType::Int32, true),
+                    legacy(),
+                    Field::new("extra", DataType::Utf8, true),
+                ],
+                EvolutionPolicy::widen(),
+            ),
+            // A required column cannot be synthesized.
+            (
+                vec![
+                    id(DataType::Int32, true),
+                    legacy(),
+                    Field::new("required", DataType::Utf8, false),
+                ],
+                EvolutionPolicy::compatible(),
+            ),
+            // A nullable column cannot tighten.
+            (
+                vec![id(DataType::Int32, false), legacy()],
+                EvolutionPolicy::compatible(),
+            ),
+            // Narrowing is not widening.
+            (
+                vec![id(DataType::Int16, true), legacy()],
+                EvolutionPolicy::compatible(),
+            ),
+            // A strict policy takes no difference.
+            (vec![id(DataType::Int32, true)], EvolutionPolicy::strict()),
+        ];
+        for (fields, policy) in cases {
+            let target = Arc::new(Schema::new(fields));
+            let checked = check_schema_compatibility(&upstream, &target, policy)
+                .expect_err("the check refuses this pair");
+            let evolved = evolve_batch(&batch, &target, policy)
+                .expect_err("evolving refuses what the check refuses");
+            assert_eq!(evolved, checked);
+        }
     }
 }

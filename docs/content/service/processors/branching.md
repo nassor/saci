@@ -227,8 +227,9 @@ edges:
   the whole batch to matching branch labels by inspecting only row 0 (`"first_row"`), whether any
   row matches (`"any"`), or whether every row matches (`"all"`).
 
-Unlabelled outbound links on a node — or links wired upstream of the router — continue to receive
-the unsplit batch unconditionally.
+Every outbound link of a route must carry a `branch` label that names one of its branches or
+its `default`. The build refuses a link with no label or an unknown one, because a route delivers
+nothing on it. No node mixes labelled and unlabelled outbound links.
 
 ```kdl,name=Declarative row-level splitting in KDL without compiled artifacts
 workflow "order_routing" {

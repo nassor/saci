@@ -3,12 +3,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
+#[cfg(feature = "distributed")]
 use arrow_select::concat::concat_batches;
 use async_trait::async_trait;
 
 use crate::dataset::{Dataset, intern_component_name};
 use crate::error::{SaciError, SaciResult};
-use crate::partition::{KeyPartition, PartitionMode, partition_batch};
+use crate::partition::{BucketRows, KeyPartition, PartitionMode, partition_indices};
 use crate::system::{System, SystemMeta};
 
 /// Resource injected into a [`Dataset`] by the cluster runner so
@@ -20,7 +21,7 @@ pub struct DistributedExchangeResource {
     /// Active cluster exchange router for this node.
     pub router: std::sync::Arc<crate::distributed::exchange::ExchangeRouter>,
     /// Workflow identifier owning the exchange operator.
-    pub workflow_id: String,
+    pub workflow_id: std::sync::Arc<str>,
 }
 
 /// Repartitions rows of `source_component` according to a [`PartitionMode`]
@@ -138,10 +139,9 @@ impl ExchangeSystem {
     fn run_local(&self, data: &mut Dataset) -> SaciResult<()> {
         let input = data.batch_named(self.source_component)?.clone();
         let schema = input.schema();
-        if input.num_rows() == 0 {
-            return data.put_batch_named(self.target_component, RecordBatch::new_empty(schema));
-        }
 
+        // An empty batch goes through the same partitioning as any other: its
+        // key columns are checked, and it has no rows to keep.
         let kp = data.get_resource::<KeyPartition>().copied();
         let out = if let Some(kp) = kp {
             let seed = if matches!(self.mode, PartitionMode::RoundRobin) {
@@ -149,12 +149,14 @@ impl ExchangeSystem {
             } else {
                 self.sequence.fetch_add(1, Ordering::Relaxed)
             };
-            let buckets = partition_batch(&input, &self.mode, kp.num_instances.max(1), seed)?;
-            buckets
+            let buckets = partition_indices(&input, &self.mode, kp.num_instances.max(1), seed)?;
+            match buckets
                 .into_iter()
                 .find(|(ord, _)| *ord == kp.instance_ordinal)
-                .map(|(_, b)| b)
-                .unwrap_or_else(|| RecordBatch::new_empty(schema))
+            {
+                Some((_, rows)) => rows.take(&input)?,
+                None => RecordBatch::new_empty(schema),
+            }
         } else if matches!(
             self.mode,
             PartitionMode::Broadcast | PartitionMode::Gather { .. }
@@ -163,9 +165,20 @@ impl ExchangeSystem {
         } else {
             let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
             let width = self.num_partitions.unwrap_or(1).max(1);
-            let buckets = partition_batch(&input, &self.mode, width, seq)?;
-            let batches: Vec<RecordBatch> = buckets.into_iter().map(|(_, b)| b).collect();
-            concat_or_empty(&schema, batches)?
+            let mut buckets = partition_indices(&input, &self.mode, width, seq)?;
+            // Coalesce in ordinal order: concatenate the row indices and
+            // gather once instead of gathering every bucket and concatenating.
+            match buckets.len() {
+                0 => RecordBatch::new_empty(schema),
+                1 => buckets.remove(0).1.take(&input)?,
+                _ => {
+                    let mut rows = Vec::with_capacity(input.num_rows());
+                    for (_, bucket) in buckets {
+                        bucket.extend_into(input.num_rows(), &mut rows);
+                    }
+                    BucketRows::Rows(rows).take(&input)?
+                }
+            }
         };
 
         data.put_batch_named(self.target_component, out)
@@ -182,19 +195,13 @@ impl ExchangeSystem {
     ) -> SaciResult<()> {
         let input = data.batch_named(self.source_component)?.clone();
         let schema = input.schema();
-        let received = if input.num_rows() == 0 {
-            ctx.router
-                .inbox(&ctx.workflow_id, &self.stage_id, self.source_component)
-                .drain()
-        } else {
-            ctx.router.shuffle_batch(
-                &ctx.workflow_id,
-                &self.stage_id,
-                self.source_component,
-                &input,
-                &self.mode,
-            )?
-        };
+        let received = ctx.router.shuffle_batch(
+            &ctx.workflow_id,
+            &self.stage_id,
+            self.source_component,
+            &input,
+            &self.mode,
+        )?;
         // A peer's batch may order its columns differently; align each by
         // name before the positional concat. A batch that differs otherwise
         // is dropped alone: the rows this stage drained were already
@@ -240,6 +247,7 @@ impl ExchangeSystem {
     }
 }
 
+#[cfg(feature = "distributed")]
 fn concat_or_empty(
     schema: &arrow_schema::SchemaRef,
     mut batches: Vec<RecordBatch>,
@@ -292,6 +300,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::*;
+    use crate::partition::partition_batch;
 
     fn sample_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -369,6 +378,50 @@ mod tests {
         assert_eq!(total, batch.num_rows());
     }
 
+    #[tokio::test]
+    async fn empty_batch_with_missing_hash_key_is_refused() {
+        let sys = ExchangeSystem::in_place(
+            "Item",
+            PartitionMode::Hash {
+                keys: vec!["nope".to_string()],
+            },
+        )
+        .unwrap()
+        .with_partitions(3);
+        for key_partition in [None, Some(KeyPartition::new(1, 3))] {
+            let mut ds = Dataset::new();
+            if let Some(kp) = key_partition {
+                ds.insert_resource(kp);
+            }
+            ds.register_schema("Item", sample_schema()).unwrap();
+            let err = sys.run(&mut ds).await.unwrap_err();
+            assert_eq!(err.category(), "configuration", "{key_partition:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn key_partition_keeps_only_own_bucket() {
+        let mode = PartitionMode::Hash {
+            keys: vec!["k".to_string()],
+        };
+        let sys = ExchangeSystem::in_place("Item", mode.clone()).unwrap();
+        let batch = sample_batch(&[("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5), ("f", 6)]);
+        let buckets = partition_batch(&batch, &mode, 3, 0).unwrap();
+        for ord in 0..3 {
+            let mut ds = Dataset::new();
+            ds.insert_resource(KeyPartition::new(ord, 3));
+            ds.register_schema("Item", sample_schema()).unwrap();
+            ds.append_record_batch("Item", batch.clone()).unwrap();
+            sys.run(&mut ds).await.unwrap();
+            let got = ds.batch_named("Item").unwrap();
+            let want = buckets.iter().find(|(o, _)| *o == ord).map_or_else(
+                || RecordBatch::new_empty(sample_schema()),
+                |(_, b)| b.clone(),
+            );
+            assert_eq!(*got, want, "ordinal {ord}");
+        }
+    }
+
     #[cfg(feature = "distributed")]
     #[tokio::test]
     async fn distributed_exchange_routes_across_in_memory_mesh() {
@@ -396,7 +449,7 @@ mod tests {
         let mut ds1 = Dataset::new();
         ds1.insert_resource(DistributedExchangeResource {
             router: Arc::clone(&r1),
-            workflow_id: "wf".to_string(),
+            workflow_id: "wf".into(),
         });
         ds1.register_schema("Item", sample_schema()).unwrap();
         ds1.append_record_batch(
@@ -416,7 +469,7 @@ mod tests {
         let mut ds2 = Dataset::new();
         ds2.insert_resource(DistributedExchangeResource {
             router: Arc::clone(&r2),
-            workflow_id: "wf".to_string(),
+            workflow_id: "wf".into(),
         });
         ds2.register_schema("Item", sample_schema()).unwrap();
         ds2.append_record_batch("Item", sample_batch(&[])).unwrap();
@@ -471,7 +524,7 @@ mod tests {
         let mut ds = Dataset::new();
         ds.insert_resource(DistributedExchangeResource {
             router: Arc::clone(&r1),
-            workflow_id: "wf".to_string(),
+            workflow_id: "wf".into(),
         });
         ds.register_schema("Item", sample_schema()).unwrap();
         ds.append_record_batch("Item", sample_batch(&[("local", 1)]))
@@ -563,7 +616,7 @@ mod tests {
         let mut ds = Dataset::new();
         ds.insert_resource(DistributedExchangeResource {
             router: Arc::clone(r),
-            workflow_id: "wf".to_string(),
+            workflow_id: "wf".into(),
         });
         ds.register_schema("Item", rows.schema()).unwrap();
         ds.append_record_batch("Item", rows).unwrap();

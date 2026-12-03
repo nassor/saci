@@ -79,7 +79,11 @@ encryption {
 }
 ```
 
-`algorithm` defaults to `"aes-256-gcm"` and also accepts `"chacha20-poly1305"`. Every wire envelope carries the `key_id` that produced it, so a receiver holding both `k1` and `k2` decrypts batches written before a key rotation while encrypting new batches under `active_key`. Key material never leaves the loader: `/topology` and serialized configs omit keys, secrets, and key paths.
+`algorithm` defaults to `"aes-256-gcm"` and also accepts `"chacha20-poly1305"`. Every wire envelope carries the `key_id` that produced it, so a receiver holding both `k1` and `k2` decrypts batches written before a key rotation while encrypting new batches under `active_key`.
+
+Each stream, each encrypted column of a batch and each message batch is sealed under its own data key, derived with HKDF-SHA256 from the keyring key and a random salt that the envelope carries. Nonces are counters under that key, so the keyring key never seals data directly and a nonce cannot repeat.
+
+`/topology` omits keys, secrets, and key paths, and a `key` entry's `Debug` output redacts inline `hex` and `base64` material. A config written back with `to_kdl` keeps inline keys, so treat that text as a secret. A retryable error from a key provider, such as a key service outage, fails the read and can be retried. It is never reported as a corrupt record.
 
 When loading from Rust with `ServiceBuilder`, `builder.key_provider(provider)` supplies keys programmatically and wins over a keyring built from KDL.
 
@@ -93,7 +97,9 @@ codec "orders_parquet" format="parquet" {
 }
 ```
 
-When `enabled` is `#true`, stream writes and reads use `SACS` v1 chunked AEAD framing where each chunk binds the 9-byte stream header, chunk index, and final-chunk flag as authenticated data, detecting chunk reordering or truncation. Message writes and reads (`kafka`, `nats`, `tcp`, `udp`) seal each message in a `SACI` v1 envelope. The underlying byte format (`csv`, `ndjson`, `parquet`, `avro`, or `arrow-ipc`) does not change.
+When `enabled` is `#true`, stream writes and reads use `SACS` v2 chunked AEAD framing: a 25-byte header that holds a random 16-byte stream id, then one sealed chunk per frame. Each chunk binds the header, its chunk index, and a final flag (bit 31 of the frame length) as authenticated data, so reordering, splicing a chunk from another stream, or truncation is detected. Message writes and reads (`kafka`, `nats`, `tcp`, `udp`) seal each message batch in `SACI` v2 envelopes. Version 1 streams and envelopes are refused. The underlying byte format (`csv`, `ndjson`, `parquet`, `avro`, or `arrow-ipc`) does not change.
+
+A `file` sink that appends to an existing encrypted file starts a new stream after the old one, and a reader decrypts every stream in the file in order. A stream that ends before its final chunk fails the read with the byte offset where it stopped. A sink whose codec is encrypted is never rebuilt by [self-healing](@/service/operate/self-healing.md): a node-level `heal` block on it is refused.
 
 ## 3. Encrypt fields or whole batches on a node
 
@@ -227,7 +233,7 @@ Set one and only one of `env`, `file`, `hex`, or `base64` on each `key`.
 | `mode` | `"fields"` or `"payload"` | `"fields"` when `fields` is set | encrypt listed columns individually or the full batch as one IPC payload column |
 | `fields` | string or list | required in `"fields"` mode | column names to encrypt or decrypt (comma-separated string or list) |
 | `encoding` | `"binary"` or `"base64"` | `"binary"` | wire column encoding |
-| `algorithm` | string | service default | override `"aes-256-gcm"` or `"chacha20-poly1305"` |
+| `algorithm` | string | service default | override `"aes-256-gcm"` or `"chacha20-poly1305"`; `sink.encrypt` only |
 | `active_key` | string | service default | `sink.encrypt` only; override active `key` id |
 
 ### tls (client connectors)
@@ -258,6 +264,7 @@ Set one and only one of `env`, `file`, `hex`, or `base64` on each `key`.
 | `encryption: duplicate key id '{id}'` | give each `key` a distinct `id` |
 | `encryption.key '{id}': specify exactly one of 'env', 'file', 'hex', or 'base64'` | set a single key source |
 | `source ... decrypt: 'active_key' is not allowed on source decrypt` | remove `active_key` from `source.decrypt` (reads `key_id` from envelopes) |
+| `source ... decrypt: 'algorithm' is not allowed on source decrypt` | remove `algorithm` from `source.decrypt` (reads the algorithm from envelopes) |
 | `... 'fields' cannot be set when mode="payload"` | drop `fields`, or set `mode "fields"` |
 | `HttpListenSource config.tls['ca_file'] is not a listener key: ...` | use `client_ca_file` for mTLS on a listener |
 

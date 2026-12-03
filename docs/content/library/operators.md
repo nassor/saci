@@ -151,9 +151,13 @@ let sql = SqlSystem::parse(
 
 ## Joins, deduplication, and unnesting in Rust
 
-Use `JoinSystem` for in-batch joins, `IntervalJoinSystem` / `LookupJoinSystem` / `DeduplicateSystem` (paired with `Pipeline::state::<S>()` for checkpoint persistence across `run_batch` calls), and `UnnestSystem` to explode nested list columns:
+Use `JoinSystem` for in-batch joins, `IntervalJoinSystem` / `LookupJoinSystem` / `DeduplicateSystem` for state that outlives one batch, and `UnnestSystem` to explode nested list columns.
 
-```rust,name=Relational joins and stateful stream operators in Rust
+Each stateful operator keeps its state as a row keyed by `state_id`, which defaults to the operator's component names and keys. A pipeline holds one state type, so each stateful operator gets a pipeline of its own. `Pipeline::live_state::<S>()` keeps that state in memory between runs, with no decode or encode per call, and a host that persists it asks the runtime for the bytes at a persist point (`PipelineRuntime::encode_live_state`). A system that returns an error leaves the state as it found it. A run that is cancelled leaves the state lost, and `restore_live_state` recovers it. `Pipeline::state::<S>()` keeps the decode, run and encode cycle with exact rollback, for state you write yourself. Two operators whose default ids match need an explicit `state_id`.
+
+A `PipelineRuntime` has four provided methods for live state. `keeps_live_state` answers whether the runtime holds state in memory (`false` by default, `true` for a `Pipeline` with `live_state`). When it answers `false`, a host keeps passing `prior` and reading `RuntimeOutput::state` through `run_batch`. When it answers `true`, the host calls `restore_live_state(blob)` once at start with the stored checkpoint, or `None` for a cold start, and runs each batch with `run_live`, which returns no state bytes. At a persist point it calls `encode_live_state` for the checkpoint blob. `run_live` and `encode_live_state` fail with a non-retryable error while the state is lost, and `restore_live_state` is the way back. Wasm and native plugin hosts, the distributed runner, and a runtime injected with `ServiceBuilder::runtime` keep the `run_batch` path.
+
+```rust,name=Relational joins and one pipeline per stateful stream operator in Rust
 use saci::prelude::*;
 
 let batch_join = JoinSystem::new(
@@ -164,17 +168,19 @@ let batch_join = JoinSystem::new(
     vec![JoinKey::new("customer_id", "id")],
 )?;
 
-let stream_pipeline = Pipeline::new("stream_enrich")
-    .state::<DeduplicateState>()
-    .state::<IntervalJoinState>()
-    .state::<LookupJoinState>()
+let dedup = Pipeline::new("dedup_orders")
+    .live_state::<DeduplicateState>()
     .system(
         DeduplicateSystem::in_place("Orders", ["order_id"])?
             .keep(KeepPolicy::Last)
             .time_field("created_at")
             .ttl_ms(600_000)
-            .max_keys(100_000),
-    )
+            .max_keys(100_000)
+            .state_id("dedup_orders"),
+    );
+
+let paid = Pipeline::new("paid_orders")
+    .live_state::<IntervalJoinState>()
     .system(
         IntervalJoinSystem::new(
             "Orders",
@@ -188,7 +194,10 @@ let stream_pipeline = Pipeline::new("stream_enrich")
         )?
         .allowed_lateness_ms(5_000)
         .max_buffered_rows(10_000),
-    )
+    );
+
+let enrich = Pipeline::new("enrich_orders")
+    .live_state::<LookupJoinState>()
     .system(
         LookupJoinSystem::new(
             "PaidOrders",
@@ -198,7 +207,9 @@ let stream_pipeline = Pipeline::new("stream_enrich")
             vec![JoinKey::new("customer_id", "id")],
         )?
         .right_prefix("cust_"),
-    )
+    );
+
+let unnest = Pipeline::new("unnest_tags")
     .system(UnnestSystem::new("EnrichedOrders", "EnrichedTags", "tags", "tag")?.preserve_empty(true));
 ```
 

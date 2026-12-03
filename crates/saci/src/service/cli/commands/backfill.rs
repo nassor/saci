@@ -14,9 +14,8 @@ use crate::inspector_wire::{
 use crate::service::ServiceBuilder;
 use crate::service::cli::{BackfillArgs, CursorCmd, GlobalOpts, ReloadArgs};
 use crate::service::config::{ServiceConfig, StoreConfig};
-use crate::service::lifecycle::execute_backfill;
+use crate::service::lifecycle::prepare_backfill;
 use crate::service::redb_state::RedbStateClient;
-use crate::service::standalone::WorkflowStats;
 
 use super::status::resolve_url;
 
@@ -112,11 +111,12 @@ pub async fn run_backfill(
             None => None,
         };
         let factory = RefCell::new(customize(ServiceBuilder::new()).into_factory(&config));
-        let mut total = WorkflowStats::default();
-        let cancel = CancellationToken::new();
-        execute_backfill(&wf, &request, &factory, &state, &None, &mut total, &cancel)
+        let prepared = prepare_backfill(None, &wf, &request, &factory, &state)
+            .map_err(|e| SaciError::generic(e.to_string()))?;
+        prepared
+            .run(CancellationToken::new())
             .await
-            .map_err(SaciError::generic)?
+            .map_err(|e| SaciError::generic(e.to_string()))?
     } else {
         let addr = resolve_url(global, args.url.as_deref())?;
         let url = format!("{addr}/api/workflows/{}/backfill", args.workflow);

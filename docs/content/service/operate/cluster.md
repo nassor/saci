@@ -472,16 +472,19 @@ its rows to the ring they agree on. The leader keeps notifying the removed
 node for two minutes, then logs
 `removal notice unanswered; the removed node finds out when it next asks a voter`.
 
-A node that was down for all of that finds out when it restarts. A voter asks
-the other voters once it has gone 10 seconds without a leader, then every 5
-seconds; a learner asks every 10 seconds whether or not it sees a leader. The
-node stops when more than half of the voters it asked answer and the answer
-at the highest term comes from a leader that no longer lists it. A removed
-node that reaches half or fewer of them keeps running idle until it is
-stopped. A restarted node reads no source and claims nothing until the leader
-has replicated to it once, or it leads with a quorum. A node whose own log no
-longer lists it, and that holds a `bootstrap.lock`, asks the voters every 10
-seconds too.
+A node that was down for all of that finds out when it restarts. A restarted
+voter or learner asks the other voters as it starts, and again until a leader's
+answer lists it; a voter that has done so asks again once it has gone 10
+seconds without a leader, then every 5 seconds, and a learner every 10 seconds
+whether or not it sees a leader. The node stops when more than half of the
+voters it asked answer and the answer at the highest term comes from a leader
+that no longer lists it. A removed node that reaches half or fewer of them
+keeps running idle until it is stopped. A restarted node reads no source and
+claims nothing until the leader has replicated to it once and a leader's
+answer lists it, or it leads with a quorum, so a heartbeat the leader sent
+before it removed the node, arriving after the restart, does not make it a
+member. A node whose own log no longer lists it, and that holds a
+`bootstrap.lock`, asks the voters every 10 seconds too.
 
 Sending the same `leave` again for a node that was already removed answers
 `200`.
@@ -545,10 +548,10 @@ were poisoned. A refusal carries one of these codes:
 
 | Code | When |
 |---|---|
-| `400` | the body is not valid JSON; `addr` is blank, has leading or trailing whitespace, has no port, is an unspecified IP such as `0.0.0.0`, or is an IPv6 host without brackets or with an unclosed one, has a port that is not 1 to 65535 written in plain digits (no sign, no leading zero), or has a host that is neither an IP address nor a DNS name of ASCII letters, digits, `.` and `-` (also when the join reaches the leader through a forwarded peer request); `join` names a new node at an address where nothing answers the SACI peer protocol within 5 seconds, such as a closed port or the node's HTTP port (`nothing answers the SACI peer protocol`); an instance id is not a UUID; a `rebalance` body is not valid JSON or has a field not documented above; the change would remove the last voter |
+| `400` | the body is not valid JSON; `addr` is blank, has leading or trailing whitespace, has no port, is an unspecified IP such as `0.0.0.0`, or is an IPv6 host without brackets or with an unclosed one, has a port that is not 1 to 65535 written in plain digits (no sign, no leading zero), or has a host that is neither an IP address nor a DNS name of ASCII letters, digits, `.` and `-`, or is a name whose last label starts with a digit (`0:9000`, `127.1:9000`), which a resolver reads as a numeric IPv4 address (also when the join reaches the leader through a forwarded peer request); `join` names a new node at an address where nothing answers the SACI peer protocol within 5 seconds, such as a closed port or the node's HTTP port (`nothing answers the SACI peer protocol`); an instance id is not a UUID; a `rebalance` body is not valid JSON or has a field not documented above; the change would remove the last voter |
 | `404` | `leave` names a node that was never a member |
 | `408` | the node did not answer within 35 seconds; the change may have been applied |
-| `409` | `join` names a node id that is already a member at another address, an address another member holds, a node id that was removed from the cluster, or a voter with `"voter": false`; `leave` of a voter would leave half or fewer of the remaining voters reachable (`short of a majority`); a rebalance was refused because an accumulator shard would reach the 1 MiB checkpoint cap |
+| `409` | `join` names a node id that is already a member at another address, an address another member holds (IP addresses compare as parsed socket addresses, and names ignoring ASCII case), a node id that was removed from the cluster, or a voter with `"voter": false`; `leave` of a voter would leave half or fewer of the remaining voters reachable (`short of a majority`); a rebalance was refused because an accumulator shard would reach the 1 MiB checkpoint cap |
 | `415` | the request has no `content-type: application/json`; a `rebalance` without a body needs none |
 | `422` | a `join` or `leave` body is valid JSON without the fields documented above, or with a field not documented above |
 | `500` | the rebalance failed |
@@ -572,9 +575,10 @@ In cluster mode every HTTP request has a 35-second timeout.
 
 ### Upgrading a cluster
 
-A rolling upgrade from an earlier release is not supported. Stop every node,
-[back up](#backing-up-a-node) every node's `data_dir`, upgrade the binary on
-all of them, then start them. An older node cannot decode the
+A rolling upgrade from an earlier release is not supported. The peer wire format
+has no cross-release compatibility, so two releases cannot talk to each other.
+Stop every node, [back up](#backing-up-a-node) every node's `data_dir`, upgrade
+the binary on all of them, then start them. An older node cannot decode the
 `SaveAccumulator` entry, written on every accumulator save of a windowed
 registered-batch workflow, the `RebalancePartitions` and `MemberRemoved`
 entries, or a version 3 snapshot. Once any node commits one of those, the
@@ -783,7 +787,9 @@ is never sampled. Its lines, and what to do about each:
 :   the registered-batch runner returned an error, logged once per distinct
     `error` text. A batch it held was released, and that release counts
     toward poisoning, except after a failed ack, which releases without
-    counting
+    counting. An `error` of `checkpoint dataset size … reaches the … byte
+    checkpoint cap` is a stage checkpoint over the cap: the batch's own rows
+    are too large, so register smaller batches
 
 `membership change failed after its caller timed out` <small>error</small>
 :   a `join` or `leave` (`op`) answered 504 and then failed in the background.
@@ -893,33 +899,42 @@ once it next asks them, as a restarted removed node does.
 
 ### A removed learner
 
-A learner removed while it was down asks the voters every 10 seconds once it
-restarts, and stops as a removed voter does. A restarted node reads no source
-and claims nothing until the leader has replicated to it once, or it leads with
-a quorum. One that cannot reach more than half of the voters keeps running
-idle: stop it, and delete its `data_dir`.
+A learner removed while it was down asks the voters as soon as it restarts, and
+stops as a removed voter does. A restarted node reads no source and claims
+nothing until the leader has replicated to it once and a leader's answer lists
+it, or it leads with a quorum. One that cannot reach more than half of the
+voters keeps running idle: stop it, and delete its `data_dir`.
 
 ### A batch was poisoned
 
 A registered batch is poisoned when one node releases it 8 times in a row
 instead of acking it. Every release counts: a payload that would not decode,
 an accumulator that would not load, a lease renewal that failed, a processor
-error, and a checkpoint or state save that failed after the run. The count is
-per node and lives in memory, so a restart resets it, and an ack clears it.
-State over the 1 MiB checkpoint cap, and a save refused because a rebalance
-re-sharded the state it built on, are retried without counting. A renewal,
-save or ack the cluster could not commit because it had no leader is tried
-again every 250 ms (or a sixth of `lease_ttl_ms`, if shorter) while the claim's
-lease lasts, and an ack for 30 seconds after it is first sent; a save still failing that
-way when the lease runs out releases the batch without counting.
+error, a stage checkpoint over the 1 MiB cap, and a checkpoint or state save
+that failed after the run. The count is per node and lives in memory, so a
+restart resets it, and an ack clears it.
+
+A stage checkpoint is the batch's own rows, so retrying cannot shrink it, and
+it counts. Processor state or an accumulator over the cap, and a save refused
+because a rebalance re-sharded the state it built on, are retried without
+counting. A renewal, save or ack the cluster could not commit because it had no
+leader is tried again every 250 ms (or a sixth of `lease_ttl_ms`, if shorter)
+while the claim's lease lasts, and an ack for 30 seconds after it is first
+sent; a save still failing that way when the lease runs out releases the batch
+without counting.
+
+The runner writes the stage checkpoint, then the processor state, then the
+accumulator, and acks after that. A release therefore never follows a save that
+already added the batch to the window chain.
 
 A poisoned batch is never claimed again, and nothing un-poisons it. Its
-record stays in the replicated state. `cluster members` lists it under
-`poisoned batches`, `GET /api/cluster/members` under `poisoned_batches`, and
-`saci_workflow_batches_poisoned_total` counts it. To recover, find the cause
-in the `registered-batch run failed` and release lines logged before the
-poisoning, fix the producer or the processor, and register the input again as
-a new batch. Batches poisoned before this release are not listed.
+record stays in the replicated state, and registering its id again is refused
+with `batch N is poisoned; register its data under a new batch id`. `cluster
+members` lists it under `poisoned batches`, `GET /api/cluster/members` under
+`poisoned_batches`, and `saci_workflow_batches_poisoned_total` counts it. To
+recover, find the cause in the `registered-batch run failed` and release lines
+logged before the poisoning, fix the producer or the processor, and register
+the input again as a new batch.
 
 ### Quorum is lost
 

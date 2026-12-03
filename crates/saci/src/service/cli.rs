@@ -308,7 +308,8 @@ pub struct BackfillArgs {
     /// Custom `KEY=VALUE` substitution parameter (repeatable).
     #[arg(long = "param", value_name = "KEY=VALUE")]
     pub params: Vec<String>,
-    /// Start with fresh processor state instead of loading persisted priors.
+    /// Clear the backfill's own processor state first; otherwise continue from the previous
+    /// backfill's. The live cursors and priors are never touched.
     #[arg(long)]
     pub reset_state: bool,
     /// Base URL of a running service node (for example `http://localhost:8080`).
@@ -317,7 +318,7 @@ pub struct BackfillArgs {
     #[arg(long, env = "SACI_URL")]
     pub url: Option<String>,
     /// Execute one local backfill pass directly from `--config` instead of
-    /// calling a running service HTTP endpoint.
+    /// calling a running service HTTP endpoint. Does not coordinate with a running service.
     #[arg(long)]
     pub local: bool,
 }

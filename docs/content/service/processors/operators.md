@@ -176,6 +176,24 @@ workflow "tier_summary" {
 }
 ```
 
+### Expression and SQL semantics
+
+One expression grammar serves `filter`, `project`, `route`, a quality `check`, a `partition_filter` and `sql`. The rules below hold for all of them.
+
+- A literal adapts to the other operand. `x + 5` on an `int32` column is `int32`, and `price > 100` on a decimal column compares exactly.
+- A text literal is parsed as the other operand's type. `amount > '100'` compares numbers, and `ts <= '2024-01-01 12:00:00'` compares timestamps. A literal that does not parse, or that would lose digits (a time part on a date, more fractional-second digits than the timestamp unit holds), is a configuration error that names the literal. It fails at build time, before any row arrives.
+- Two columns of different types meet at one common type. Integers of one signedness meet at the wider one. A signed and an unsigned integer meet at `int64`, or at `decimal(20,0)` when the unsigned one is `uint64`. An integer meets a float at `float32` only when the float is `float32` and the integer has 16 bits or fewer, and at `float64` otherwise. A float meets a decimal at `float64`. A decimal meets a decimal or an integer at the smallest decimal that holds both, and more than 38 digits is an error. Timestamps and dates meet at the finer unit, in the time zone of the zoned side. A date or timestamp meets an integer at the date or timestamp type.
+- A text column against a boolean, number, date or timestamp column is parsed as that type, so `'10.5'` against an integer is an error. Text against a decimal needs an explicit `CAST`. Any other pair fails with `cannot compare X with Y`.
+- Integer arithmetic is checked: overflow and division by zero are errors.
+- `CONCAT(...)` skips `NULL` arguments, and `a || b` is `NULL` when either side is.
+- `REGEXP_LIKE(s, pattern, flags)` takes the flags `i`, `c`, `m` and `s`. Any other flag is a configuration error.
+- An expression is at most 256 levels tall, and parentheses, calls and `CASE` nest at most 64 deep. A deeper one fails with `expression is nested deeper than 256 levels`.
+- Aggregates are allowed in `SELECT`, `HAVING` and `ORDER BY` of `sql`, and anywhere else they fail with `aggregate function 'SUM' is not allowed in this expression`.
+
+In `sql`, every table needs its own alias, and a duplicate output column name is refused. A bare integer in `ORDER BY` or `GROUP BY` is a position in the select list, so `ORDER BY 2 DESC` sorts by the second item. With `DISTINCT`, an `ORDER BY` expression must appear in the select list. An `ON` condition needs at least one equality between the two sides. Every other conjunct is a residual that decides which equal-key pairs match, for every join kind, so an outer join null-extends a row whose pairs all fail it. A query is planned once per set of input schemas.
+
+Each stateful operator node (`deduplicate`, `interval_join`, `lookup_join`, `window`, `quality` with `stateful`) keeps its own state, keyed by the node id, so two operators on one component never share it. A runtime injected with `ServiceBuilder::runtime` keeps the bytes path for its state.
+
 ### Batch relational joins (`join`)
 
 Use `kind="join"` for in-batch equi-joins (`inner`, `left`, `right`, `full`, `semi`, `anti`). Key pairs accept `"left_col=right_col"`, matching column names like `"id"`, or an array of keys for composite joins:
@@ -324,6 +342,17 @@ operator "validate_orders" kind="quality" component="Orders" {
 }
 ```
 
+Every rule takes `type` (alias `kind`) and `id` (alias `name`). The other keys depend on the type:
+
+| Type | Keys |
+|---|---|
+| `not_null`, `not_empty` | `column` |
+| `regex` | `column`, `pattern`, `case_insensitive` (`#false`) |
+| `range` | `column`, `min`, `max`, `min_exclusive` (`#false`), `max_exclusive` (`#false`) |
+| `in_set` | `column`, `values` |
+| `unique` | `column` or `columns`, `stateful` (`#false`), `max_keys` |
+| `check` | `expr` (or `where`, `predicate`) |
+
 ## Distributed shuffle (`exchange` / `repartition` / `shuffle`)
 
 `kind="exchange"` (aliases `"repartition"` and `"shuffle"`) partitions Arrow batches across cluster nodes by hash key, round-robin, broadcast, or gather without passing batch payloads through Raft consensus. `mode` defaults to `hash` when `keys` is set and to `round_robin` otherwise; a `keys` that names no column is an error. In cluster mode the operator partitions across the voters, and `partitions` is ignored. The operator's node id is its exchange stage id, so every voter must give it the same id: a peer's rows are queued under the id the sender names, and rows sent under an id no local node drains are lost without an error. A batch from a peer may order its columns differently, but it must carry exactly this node's columns, types and nullability. A peer batch that differs, including one with an extra column or with nulls in a field this node declares required, is dropped on its own and logged as `exchange stage dropped a peer batch whose schema differs from this node's`, while the stage keeps every other row. In standalone mode `hash` and `round_robin` partition locally into `partitions` buckets and coalesce the rows, while `broadcast` and `gather` pass rows through unchanged. `partition_by` on a `link` runs the same partitioning on that edge.
@@ -364,6 +393,6 @@ operator "shuffle_orders" kind="exchange" component="Orders" {
 | `interval_join` | `on`, `lower_bound_ms`, `upper_bound_ms`, `left_time_field` & `right_time_field` (or `time_field`) | `allowed_lateness_ms` (`watermark_delay_ms`), `max_buffered_rows`, `right_prefix` |
 | `lookup_join` | `on` | `join_type`, `right_prefix` |
 | `deduplicate` | `keys` | `keep`, `time_field`, `ttl_ms`, `max_keys`, `stateful` |
-| `quality` / `assert` | `rules` | `on_violation` (`quarantine`, `drop`, `fail`), `quarantine_into`, `diagnostics` (plus `stateful`, `max_keys` on `unique` rules) |
+| `quality` / `assert` | `rules` | `on_violation` (`quarantine`, `drop`, `fail`), `quarantine_into`, `diagnostics`; the keys of each rule are in the rule table in the data quality section above |
 | `exchange` / `repartition` / `shuffle` | `keys` (when `mode="hash"`) | `mode` (`hash`, `round_robin`, `broadcast`, `gather`), `keys`, `partitions`, `target_ordinal` |
 | `sql` | `query` | |

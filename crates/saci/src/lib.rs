@@ -9,9 +9,14 @@
 //! - `derive`: `#[derive(Component)]`, included in `engine`, `processor` and
 //!   `plugin`.
 //! - `windows`: Beam-style windowed aggregation in `windows`.
+//! - `tls`: shared rustls client and server helpers in `tls`. The `http`,
+//!   `peer`, `tcp`, `otlp` and `postgresql` connectors and the `avro` codec
+//!   turn it on.
+//! - `crypto`: AEAD payload and field encryption in `crypto`. Implies
+//!   `engine`.
 //! - `connector-<name>`: one connector in `connector::<name>`. `connectors`
 //!   enables the seven that need nothing installed or already running:
-//!   `channel`, `file`, `redb`, `http`, `tcp`, `udp` and `saci`. `kafka`,
+//!   `channel`, `file`, `redb`, `http`, `tcp`, `udp` and `peer`. `kafka`,
 //!   `mariadb`, `nats`, `postgresql`, `s3`, `turso`, `clickhouse` and
 //!   `otlp` each need a specific broker, database, object store or
 //!   OTLP endpoint running first.
@@ -29,8 +34,8 @@
 //!   plane and the `saci-service` binary. `wasm-host` and `plugin-host` add
 //!   the two processor hosts, `service-cluster` a Raft cluster node.
 //!   `server` is the bundle `cargo install saci --features server` builds:
-//!   the service, the WebAssembly host, the seven connectors above and every
-//!   byte format.
+//!   the service, the WebAssembly host, `crypto`, the seven connectors above
+//!   and every byte format.
 //! - `all`: every feature above in one build.
 //!
 //! A custom server is the same binary with a different feature set, or a

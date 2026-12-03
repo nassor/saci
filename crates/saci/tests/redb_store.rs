@@ -1229,8 +1229,11 @@ async fn runner_does_not_poison_batches_when_state_exceeds_cap() {
     );
 }
 
+/// A stage checkpoint over the store's cap depends on the batch's own rows,
+/// so retrying cannot help: each such release counts toward
+/// `max_claim_releases`, the batch is poisoned and the next one runs.
 #[tokio::test]
-async fn runner_does_not_poison_batches_when_stage_checkpoint_exceeds_cap() {
+async fn runner_poisons_batches_when_stage_checkpoint_exceeds_cap() {
     use saci::distributed::runner::{DistributedRunner, RunnerConfig};
     use saci::distributed::strategy::CheckpointStrategy;
     use tokio_util::sync::CancellationToken;
@@ -1262,17 +1265,17 @@ async fn runner_does_not_poison_batches_when_stage_checkpoint_exceeds_cap() {
     .expect("the runner stops at shutdown");
     assert!(matches!(processed, Ok(0)), "{processed:?}");
     assert!(
-        wrapped.released().len() >= 3,
-        "the oversized stage checkpoint was retried: {:?}",
-        wrapped.released()
-    );
-    assert!(
         wrapped
             .inner
             .poisoned_batches()
             .expect("poisoned")
-            .is_empty(),
-        "every batch stays active when write_checkpoint hits store cap"
+            .contains(&0),
+        "batch 0 is poisoned after max_claim_releases releases"
+    );
+    assert!(
+        wrapped.claimed_batches().contains(&1),
+        "the next batch runs once batch 0 is poisoned: {:?}",
+        wrapped.claimed_batches()
     );
 }
 
@@ -1349,4 +1352,147 @@ async fn runner_reads_its_own_state_past_a_lagging_replica() {
         &[None, Some(vec![1])],
         "the second call receives the first call's state blob"
     );
+}
+
+/// A source that rewinds on request and records what it was asked to do.
+struct Rewinding {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<saci::io::SeekTarget>>>,
+}
+
+#[async_trait::async_trait]
+impl saci::io::Source for Rewinding {
+    fn schema(&self) -> std::sync::Arc<arrow_schema::Schema> {
+        seek_schema()
+    }
+
+    async fn next_batch(&mut self) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        Ok(None)
+    }
+
+    async fn seek(&mut self, target: &saci::io::SeekTarget) -> SaciResult<saci::io::SeekOutcome> {
+        self.seen.lock().expect("seen").push(target.clone());
+        Ok(saci::io::SeekOutcome::Rewound {
+            position: "the start".to_string(),
+        })
+    }
+}
+
+/// A source that keeps the trait's default `seek`.
+struct Plain;
+
+#[async_trait::async_trait]
+impl saci::io::Source for Plain {
+    fn schema(&self) -> std::sync::Arc<arrow_schema::Schema> {
+        seek_schema()
+    }
+
+    async fn next_batch(&mut self) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        Ok(None)
+    }
+}
+
+struct Discard;
+
+#[async_trait::async_trait]
+impl saci::io::Sink for Discard {
+    async fn write_batch(&mut self, _batch: &arrow_array::RecordBatch) -> SaciResult<()> {
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> SaciResult<()> {
+        Ok(())
+    }
+
+    fn schema(&self) -> std::sync::Arc<arrow_schema::Schema> {
+        seek_schema()
+    }
+}
+
+fn seek_schema() -> std::sync::Arc<arrow_schema::Schema> {
+    std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "v",
+        arrow_schema::DataType::Int32,
+        false,
+    )]))
+}
+
+/// A cursor reset queues a seek for every source it touched, and the next start applies it
+/// whether or not `batch_resume` persists processor state: a connector that rewinds is
+/// rewound, one that cannot says so, and nothing stays pending.
+#[tokio::test]
+async fn pending_seeks_are_applied_without_batch_resume() {
+    use saci::inspector_wire::SeekState;
+    use saci::service::{BuiltWorkflow, RunMode, RunOptions};
+
+    let dir = TempDir::new().expect("tempdir");
+    let client = std::sync::Arc::new(
+        RedbStateClient::open(&dir.path().join("state.redb")).expect("open state"),
+    );
+    let sources = vec!["a".to_string(), "b".to_string()];
+    client
+        .reset_workflow("w", &sources, &[], None, None, true)
+        .await
+        .expect("queue the seeks");
+    for state in client.seek_states("w", &sources).await.expect("states") {
+        assert_eq!(state.state, SeekState::Pending, "{state:?}");
+    }
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let workflow = BuiltWorkflow::builder("w")
+        .source(
+            "a",
+            "A",
+            Rewinding {
+                seen: std::sync::Arc::clone(&seen),
+            },
+        )
+        .source("b", "B", Plain)
+        .sink("out_a", "A", Discard)
+        .sink("out_b", "B", Discard)
+        .link("a", "out_a")
+        .link("b", "out_b")
+        .run_mode(RunMode::Once)
+        .batch_resume(false)
+        .build()
+        .expect("the workflow builds");
+    workflow
+        .run(
+            RunOptions::new(tokio_util::sync::CancellationToken::new())
+                .state(std::sync::Arc::clone(&client)),
+        )
+        .await
+        .expect("the run applies the seeks and finishes");
+
+    {
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1, "the rewinding source was asked exactly once");
+        assert!(
+            seen[0].is_origin(),
+            "a reset with no target seeks the origin"
+        );
+    }
+
+    let states = client.seek_states("w", &sources).await.expect("states");
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0].source, "a");
+    assert_eq!(states[0].state, SeekState::Rewound, "{states:?}");
+    assert_eq!(states[1].source, "b");
+    assert_eq!(states[1].state, SeekState::Unsupported, "{states:?}");
+    assert!(
+        states[1]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("replayable")),
+        "the default reason is recorded: {states:?}"
+    );
+    for source in &sources {
+        assert!(
+            client
+                .pending_seek("w", source)
+                .await
+                .expect("pending")
+                .is_none(),
+            "nothing is left pending for {source}"
+        );
+    }
 }

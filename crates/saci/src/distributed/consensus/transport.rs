@@ -13,9 +13,8 @@
 //! └────────────────┴──────────────────────────┘
 //! ```
 //!
-//! Each payload is a `serde_json`-encoded `RpcEnvelope`. The wire format is
-//! **append-only**: existing variant positions must never change, so rolling upgrades
-//! stay compatible.
+//! Each payload is a `serde_json`-encoded `RpcEnvelope`. The wire format has no
+//! cross-release compatibility: stop every node to upgrade.
 //!
 //! ## Layout
 //!
@@ -55,6 +54,8 @@ use crate::distributed::consensus::types::SaciTypeConfig;
 #[cfg(feature = "distributed-raft")]
 pub use client::TcpNetwork;
 pub use client::TcpNetworkFactory;
+#[cfg(all(test, feature = "distributed-raft"))]
+pub(crate) use client::forward_pool_held;
 #[cfg(all(feature = "distributed-raft", feature = "service"))]
 pub(crate) use client::request_membership;
 #[cfg(feature = "distributed-raft")]
@@ -100,6 +101,13 @@ pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `CLUSTER_PROPOSE_TIMEOUT` (30 s) so the store layer's outer timeout fires first.
 #[cfg(feature = "distributed-raft")]
 pub(crate) const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// What a leader answers a forwarded proposal whose commit it stopped waiting
+/// for. [`forward_proposal`] maps it to the retryable `SaciError::Distributed`
+/// that the store's own propose timeout is, so a runner retries both through
+/// an election.
+#[cfg(feature = "distributed-raft")]
+pub(crate) const PROPOSAL_TIMEOUT_REFUSAL: &str = "server-side client_write timeout";
 
 /// Read-response timeout for one exchange batch.
 ///
@@ -354,7 +362,6 @@ mod tests {
             source_node_id: u64::MAX,
             sender_epoch: u64::MAX,
             ring_hash: u64::MAX,
-            target_ordinal: u32::MAX,
             sequence: u64::MAX,
             ipc_bytes: std::sync::Arc::new(vec![0xff; MAX_EXCHANGE_IPC_BYTES]),
         };

@@ -4,8 +4,8 @@
 //! nodes, so a `partition_by` link or an `exchange` operator is what moves
 //! rows to the node that owns their key. A slice for another node goes into
 //! the [`ExchangeRouter`] outbox and leaves through `flush_outbox`, which a
-//! pass starts in the background, one flush at a time, so a peer that does
-//! not answer holds up no pass.
+//! pass starts in the background whenever a target with queued slices is idle,
+//! so a peer that does not answer holds up no pass and no other peer.
 //!
 //! Sources are polled by futures that own them, so a source blocked in
 //! `next_batch` stalls neither the workflow's passes nor shutdown: the pass
@@ -49,7 +49,7 @@ use crate::service::flow::{
     Carry, FlowAdjustment, FlowController, FlowOutcome, FlowPlan, FlowSample,
 };
 use crate::service::runner::{
-    FlowEpisode, NodeRunKind, Nodes, PassLog, finish_all_sources, flush_and_finish_all,
+    FlowEpisode, NodeRunKind, NodeState, Nodes, PassLog, finish_all_sources, flush_and_finish_all,
     log_flow_finish, log_flow_start, record_flow_decision, report_sink_backlog, whole_arrivals,
     write_staged,
 };
@@ -107,9 +107,9 @@ struct Arrival {
 
 /// Live execution state for one DAG workflow in cluster mode.
 pub(crate) struct ClusterDagWorkflow {
-    workflow_id: String,
+    workflow_id: Arc<str>,
     nodes: Nodes,
-    prior: Vec<Option<Vec<u8>>>,
+    states: Vec<NodeState>,
     dlq: Option<DeadLetterQueue>,
     wf_stats: WorkflowStats,
     workflow_metrics: crate::metrics::WorkflowMetrics,
@@ -121,7 +121,6 @@ pub(crate) struct ClusterDagWorkflow {
     arrivals: Vec<Option<Arrival>>,
     source_failed: Vec<bool>,
     backoff_until: Vec<Option<Instant>>,
-    in_flight: Vec<bool>,
     /// The `link:` stage of each outbound `partition_by` edge, by
     /// `[from][edge_idx]`.
     edge_stages: Vec<Vec<Option<String>>>,
@@ -142,21 +141,33 @@ pub(crate) struct ClusterDagWorkflow {
     /// Per node: a processor no link targets. It runs on every non-drain
     /// pass, starting from an empty dataset.
     entry_point: Vec<bool>,
-    /// Per node: an `exchange`/`repartition`/`shuffle` operator whose output
-    /// stays on this node (no downstream `partition_by`, every target a sink
-    /// or a processor that feeds no exchange). Over the high water it still
-    /// runs while its own inbox holds rows, since only it drains that inbox.
-    local_exchange: Vec<bool>,
-    /// The outbox flush a non-drain pass started in the background, so a
-    /// frozen peer holds up no pass.
-    flush_task: Option<tokio_util::task::AbortOnDropHandle<usize>>,
+    /// Per node: a processor whose runtime may reach the exchange through a
+    /// [`DistributedExchangeResource`], a native runtime or an
+    /// `exchange`/`repartition`/`shuffle` operator. The others, wasm, plugin
+    /// and sql nodes, never read it.
+    wants_exchange_resource: Vec<bool>,
+    /// The outbox flushes a pass started in the background, one per idle due
+    /// target at most, so a frozen peer holds up no pass and no other peer.
+    flush_tasks: tokio::task::JoinSet<usize>,
+    /// Never cancelled: the replay token of a pass with no interrupt.
+    never: CancellationToken,
+    /// Already cancelled: the replay token of a drain pass.
+    stopped: CancellationToken,
+    /// Rows and bytes each source had admitted in the pass under way, reset
+    /// at its start.
+    admitted_rows: Vec<u64>,
+    admitted_bytes: Vec<u64>,
+    /// Per node: a link drained rows into it in the pass under way, reset at
+    /// its start. It differs from pass to pass, so it cannot be computed
+    /// once for the DAG.
+    inbound: Vec<bool>,
 }
 
 impl ClusterDagWorkflow {
     /// Take apart `built`, binding one flow controller per source.
     pub(crate) fn from_built(built: BuiltWorkflow) -> Self {
-        let workflow_id = built.workflow_id;
-        let (feeds_exchange, entry_point, local_exchange) =
+        let workflow_id: Arc<str> = Arc::from(built.workflow_id);
+        let (feeds_exchange, entry_point, wants_exchange_resource) =
             exchange_feeders_and_entry_points(&built.nodes);
         let mut nodes = Nodes::from_built(built.nodes);
         for (i, policy) in nodes.on_corrupt.iter().enumerate() {
@@ -203,7 +214,7 @@ impl ClusterDagWorkflow {
         Self {
             workflow_id,
             nodes,
-            prior: vec![None; n],
+            states: (0..n).map(|_| NodeState::default()).collect(),
             dlq: built.dlq,
             wf_stats: WorkflowStats::default(),
             workflow_metrics,
@@ -215,7 +226,6 @@ impl ClusterDagWorkflow {
             arrivals: (0..n).map(|_| None).collect(),
             source_failed: vec![false; n],
             backoff_until: vec![None; n],
-            in_flight: vec![false; n],
             edge_stages,
             link_stages,
             cluster_stats: ClusterStats::default(),
@@ -223,8 +233,17 @@ impl ClusterDagWorkflow {
             outbox_high_water: OUTBOX_HIGH_WATER,
             feeds_exchange,
             entry_point,
-            local_exchange,
-            flush_task: None,
+            wants_exchange_resource,
+            flush_tasks: tokio::task::JoinSet::new(),
+            never: CancellationToken::new(),
+            stopped: {
+                let stopped = CancellationToken::new();
+                stopped.cancel();
+                stopped
+            },
+            admitted_rows: vec![0; n],
+            admitted_bytes: vec![0; n],
+            inbound: vec![false; n],
         }
     }
 
@@ -318,7 +337,6 @@ impl ClusterDagWorkflow {
         let now = Instant::now();
         for i in 0..self.nodes.ids.len() {
             if self.nodes.kinds[i] != NodeRunKind::Source
-                || self.in_flight[i]
                 || self.carry[i].is_some()
                 || self.arrivals[i].is_some()
                 || self.backoff_until[i].is_some_and(|at| at > now)
@@ -334,7 +352,6 @@ impl ClusterDagWorkflow {
             {
                 source.request_batch_rows(controller.target_rows());
             }
-            self.in_flight[i] = true;
             self.backoff_until[i] = None;
             let stop = stop.clone();
             polls.push(Box::pin(async move {
@@ -367,7 +384,6 @@ impl ClusterDagWorkflow {
                 .await;
         }
         self.nodes.sources[i] = Some(source);
-        self.in_flight[i] = false;
         match result {
             None => {}
             Some(Ok(Some(batch))) if batch.num_rows() > 0 => {
@@ -453,52 +469,44 @@ impl ClusterDagWorkflow {
         )
     }
 
-    /// Start a background flush of this workflow's outbox unless the outbox
-    /// is empty or a flush is still sending: one flush at a time sends each
-    /// target's queue in order. A flush that delivered something wakes the
-    /// run loop, so sources held back by a non-empty outbox are armed again
-    /// without waiting out the idle timer.
+    /// Start a background flush of this workflow's outbox whenever a target
+    /// with queued entries is idle and due. Each target has one sender at a
+    /// time, so its queue goes out in order, and a flush stuck on a frozen
+    /// peer does not keep the others from being served. A flush that
+    /// delivered something wakes the run loop, so sources held back by a
+    /// non-empty outbox are armed again without waiting out the idle timer.
     fn kick_flush(&mut self, router: &Arc<ExchangeRouter>) {
-        self.reap_flush_task();
-        if self.flush_task.as_ref().is_some_and(|t| !t.is_finished())
-            || router.outbox_entries(&self.workflow_id) == 0
-        {
+        self.reap_flush_tasks();
+        if !router.has_flushable(&self.workflow_id) {
             return;
         }
         let router = Arc::clone(router);
         let workflow_id = self.workflow_id.clone();
-        self.flush_task = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            async move {
-                let before = router.outbox_entries(&workflow_id);
-                let left = router.flush_outbox(&workflow_id).await;
-                if left < before {
-                    router.bump_activity();
-                }
-                left
-            },
-        )));
+        self.flush_tasks.spawn(async move {
+            let before = router.outbox_entries(&workflow_id);
+            let left = router.flush_outbox(&workflow_id).await;
+            if left < before {
+                router.bump_activity();
+            }
+            left
+        });
     }
 
-    /// Take a background flush that already finished and log it when the
-    /// task failed (panicked or was aborted) instead of returning a count.
-    fn reap_flush_task(&mut self) {
-        if !self.flush_task.as_ref().is_some_and(|t| t.is_finished()) {
-            return;
-        }
-        if let Some(Some(Err(_e))) = self
-            .flush_task
-            .take()
-            .map(futures_util::FutureExt::now_or_never)
-        {
-            #[cfg(feature = "tracing")]
-            tracing::error!(
-                target: crate::distributed::CLUSTER_LOG_TARGET,
-                workflow = %self.workflow_id,
-                error = %_e,
-                "exchange flush task failed"
-            );
-            #[cfg(not(feature = "tracing"))]
-            let _ = _e;
+    /// Take the background flushes that already finished and log each task
+    /// that failed (panicked or was aborted) instead of returning a count.
+    fn reap_flush_tasks(&mut self) {
+        while let Some(done) = self.flush_tasks.try_join_next() {
+            if let Err(_e) = done {
+                #[cfg(feature = "tracing")]
+                tracing::error!(
+                    target: crate::distributed::CLUSTER_LOG_TARGET,
+                    workflow = %self.workflow_id,
+                    error = %_e,
+                    "exchange flush task failed"
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = _e;
+            }
         }
     }
 
@@ -518,19 +526,22 @@ impl ClusterDagWorkflow {
         deadline: Option<Instant>,
         drain: bool,
     ) -> bool {
-        let pass_start = std::time::Instant::now();
         let errors_before = self.wf_stats.iteration_errors;
         let n = self.nodes.ids.len();
         let mut made_progress = false;
-        let mut admitted_rows = vec![0u64; n];
-        let mut admitted_bytes = vec![0u64; n];
-        let never = CancellationToken::new();
-        let stopped = CancellationToken::new();
-        stopped.cancel();
+        // The per-pass vectors live on the struct, taken for the pass so the
+        // `&mut self` steps below do not borrow them, and put back at its end.
+        let mut admitted_rows = std::mem::take(&mut self.admitted_rows);
+        let mut admitted_bytes = std::mem::take(&mut self.admitted_bytes);
+        let mut inbound = std::mem::take(&mut self.inbound);
+        admitted_rows.fill(0);
+        admitted_bytes.fill(0);
+        inbound.fill(false);
+        // A token clone is a reference count, not an allocation.
         let replay_cancel = if drain {
-            &stopped
+            self.stopped.clone()
         } else {
-            interrupt.unwrap_or(&never)
+            interrupt.unwrap_or(&self.never).clone()
         };
         let high_water = self.outbox_high_water;
         #[cfg(feature = "tracing")]
@@ -543,10 +554,13 @@ impl ClusterDagWorkflow {
                 recovered: &self.nodes.recovered,
                 node_stats: &mut self.nodes.node_stats,
                 stats: &mut self.wf_stats,
-                cancel: replay_cancel,
+                cancel: &replay_cancel,
             })
             .await;
         }
+        // Taken after the head replay: the flow controllers are charged for
+        // the rows this pass admits, not for replaying dead letters.
+        let pass_start = std::time::Instant::now();
 
         // Owned for the pass, so the log fields do not hold a borrow of `self`
         // across the deliveries below.
@@ -562,12 +576,15 @@ impl ClusterDagWorkflow {
         // fresh admission and the processors that feed the exchange wait;
         // rows bound for a sink or for a processor whose output stays on this
         // node do not.
-        let gated = || !drain && router.outbox_bytes(&workflow_id) > high_water;
+        let over_high_water = || !drain && router.outbox_bytes(&workflow_id) > high_water;
 
         // 1. Admission: one carried tail or fresh arrival per source. Gated,
         // a carried tail or stashed arrival stays where it is.
+        // The high water is soft, and only this pass grows the outbox, so it
+        // is read once per step.
+        let gated = over_high_water();
         for i in 0..n {
-            if self.nodes.kinds[i] != NodeRunKind::Source || gated() {
+            if self.nodes.kinds[i] != NodeRunKind::Source || gated {
                 continue;
             }
             let (batch, bytes_per_row, fresh) = if let Some(carried) = self.carry[i].take() {
@@ -616,18 +633,18 @@ impl ClusterDagWorkflow {
             }
         }
 
-        // 2. Slices peers (and this node) partitioned into each link. A link
-        // into a sink or a processor that does not feed the exchange drains
-        // even when gated: a peer refused by a full inbox here may itself be
-        // gated on the outbox waiting for this node.
-        for (from, edge_idx, stage) in self.link_stages.clone() {
+        // 2. Slices peers (and this node) partitioned into each link. Every
+        // link drains even when gated: the peer that filled a link's inbox may
+        // itself be gated on its outbox waiting for this node. A processor
+        // that received rows this way runs on them below, so the overshoot
+        // is one inbox per stage.
+        for (from, edge_idx, stage) in &self.link_stages {
+            let (from, edge_idx) = (*from, *edge_idx);
             let to = self.nodes.downstream[from][edge_idx].node;
-            if gated() && self.feeds_exchange[to] {
-                continue;
-            }
-            for (component, slices) in router.drain_stage(&self.workflow_id, &stage) {
+            for (component, slices) in router.drain_stage(&self.workflow_id, stage) {
                 for slice in slices {
                     made_progress = true;
+                    inbound[to] = true;
                     let policy = self.nodes.edge_evolutions[from][edge_idx];
                     append_to(
                         &mut self.nodes,
@@ -647,12 +664,16 @@ impl ClusterDagWorkflow {
 
         // 3. Processors, in topological order. An entry point runs on every
         // non-drain pass, rows or not, and waits like a source while gated.
+        let gated = over_high_water();
         for i in 0..n {
+            // Over the high water a feeder still runs the rows its own inbound
+            // stage queued: a link this pass drained, or an exchange stage
+            // named after the node.
             if self.nodes.kinds[i] != NodeRunKind::Processor
-                || (gated()
+                || (gated
                     && (self.feeds_exchange[i] || self.entry_point[i])
-                    && !(self.local_exchange[i]
-                        && router.has_pending_for_processor(
+                    && !(inbound[i]
+                        || router.has_pending_for_processor(
                             &self.workflow_id,
                             &self.nodes.ids[i],
                             &self.nodes.ids,
@@ -723,7 +744,7 @@ impl ClusterDagWorkflow {
                 recovered: &self.nodes.recovered,
                 node_stats: &mut self.nodes.node_stats,
                 stats: &mut self.wf_stats,
-                cancel: replay_cancel,
+                cancel: &replay_cancel,
             })
             .await;
         }
@@ -737,6 +758,9 @@ impl ClusterDagWorkflow {
                 self.wf_stats.iteration_errors > errors_before,
             );
         }
+        self.admitted_rows = admitted_rows;
+        self.admitted_bytes = admitted_bytes;
+        self.inbound = inbound;
 
         if made_progress {
             self.wf_stats.iterations += 1;
@@ -755,16 +779,27 @@ impl ClusterDagWorkflow {
         deadline: Option<Instant>,
         log: PassLog<'_>,
     ) -> ProcessorRun {
+        // Checked before anything touches the dataset: a processor cut short
+        // here must not have advanced the watermark over rows the drain pass
+        // runs again, which would count a late arrival twice.
+        if interrupt.is_some_and(CancellationToken::is_cancelled)
+            || deadline.is_some_and(|at| Instant::now() >= at)
+        {
+            return ProcessorRun::Interrupted;
+        }
         // A partition here is the node's voter ordinal; a claim-free DAG gets
         // no `KeyPartition`, since each node reads its own sources and a row
-        // filtered out here reaches no other node.
-        self.nodes.datasets[i]
-            .as_mut()
-            .expect("processor node keeps its dataset")
-            .insert_resource(DistributedExchangeResource {
-                router: Arc::clone(router),
-                workflow_id: self.workflow_id.clone(),
-            });
+        // filtered out here reaches no other node. Only a runtime that may
+        // embed the exchange reads the router.
+        if self.wants_exchange_resource[i] {
+            self.nodes.datasets[i]
+                .as_mut()
+                .expect("processor node keeps its dataset")
+                .insert_resource(DistributedExchangeResource {
+                    router: Arc::clone(router),
+                    workflow_id: self.workflow_id.clone(),
+                });
+        }
         #[cfg(feature = "windows")]
         if let Some(metrics) = self.nodes.processor_metrics[i].as_ref() {
             crate::service::runner::advance_watermark(
@@ -782,19 +817,14 @@ impl ClusterDagWorkflow {
             .as_ref()
             .map_or(0, |ds| ds.rows() as u64);
         let runtime = self.nodes.runtimes[i]
-            .as_ref()
+            .as_deref()
             .expect("processor node keeps its runtime");
         let dataset = self.nodes.datasets[i]
             .as_mut()
             .expect("processor node keeps its dataset");
         // A started run is never dropped: a native pipeline stage may hold
         // the dataset in a blocking task until it returns.
-        if interrupt.is_some_and(CancellationToken::is_cancelled)
-            || deadline.is_some_and(|at| Instant::now() >= at)
-        {
-            return ProcessorRun::Interrupted;
-        }
-        let result = runtime.run_batch(dataset, self.prior[i].as_deref()).await;
+        let result = self.states[i].run(runtime, dataset, true).await;
 
         let out = match result {
             Ok(out) => out,
@@ -825,7 +855,7 @@ impl ClusterDagWorkflow {
                 };
             }
         };
-        self.prior[i] = out.state;
+        // The state stays in `self.states`; a cluster node persists none.
 
         let src = self.nodes.datasets[i]
             .as_ref()
@@ -844,6 +874,27 @@ impl ClusterDagWorkflow {
         self.nodes.node_stats[i].rows += rows_out;
         self.nodes.node_stats[i].batches += 1;
         self.cluster_stats.batches_processed += 1;
+
+        // A routing decision that names a branch no link carries is logged,
+        // as the standalone runner logs it, and otherwise ignored.
+        for name in out.routes.iter().flatten() {
+            if !self.nodes.downstream[i]
+                .iter()
+                .any(|e| e.branch.as_deref() == Some(name.as_str()))
+            {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    target: crate::distributed::CLUSTER_LOG_TARGET,
+                    workflow = %log.workflow_id,
+                    iteration = log.iteration,
+                    processor = %self.nodes.ids[i],
+                    branch = %name,
+                    "routing decision names a branch no link carries (continuing)"
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = name;
+            }
+        }
 
         // Every `(component, batch)` each selected edge carries, collected
         // before delivery so the source dataset's borrow ends first.
@@ -1069,9 +1120,11 @@ impl ClusterDagWorkflow {
     /// Finish the sinks, then the sources only if nothing is left undelivered
     /// and every sink finished.
     async fn finish(mut self, router: &ExchangeRouter) -> ClusterStats {
-        self.reap_flush_task();
-        // Aborts a background flush still sending; its entry stays queued.
-        self.flush_task = None;
+        self.reap_flush_tasks();
+        // Aborts the background flushes still sending and waits for them to
+        // drop, which frees each target; their entries stay queued.
+        self.flush_tasks.abort_all();
+        while self.flush_tasks.join_next().await.is_some() {}
         let drained = self.drained(router);
         let (outbox_rows, inbox_rows, in_memory_rows) = self.undelivered_breakdown(router);
         let sinks_finished = flush_and_finish_all(
@@ -1152,8 +1205,8 @@ impl ClusterDagWorkflow {
 
 /// Per node, whether it is a processor that feeds the exchange (see
 /// [`ClusterDagWorkflow::feeds_exchange`]), whether it is a processor no
-/// link targets, and whether it is an exchange operator whose output stays
-/// on this node (see [`ClusterDagWorkflow::local_exchange`]). `nodes` is in
+/// link targets, and whether its runtime may embed the exchange (see
+/// [`ClusterDagWorkflow::wants_exchange_resource`]). `nodes` is in
 /// topological order, so walking it backwards settles every downstream
 /// processor first.
 fn exchange_feeders_and_entry_points(nodes: &[BuiltNode]) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
@@ -1180,21 +1233,17 @@ fn exchange_feeders_and_entry_points(nodes: &[BuiltNode]) -> (Vec<bool>, Vec<boo
         .zip(&targeted)
         .map(|(node, targeted)| is_processor(node) && !targeted)
         .collect();
-    let local_exchange = nodes
+    let wants_resource = nodes
         .iter()
         .map(|node| {
             is_processor(node)
                 && matches!(
                     node.connector.as_str(),
-                    "operator:exchange" | "operator:repartition" | "operator:shuffle"
+                    "native" | "operator:exchange" | "operator:repartition" | "operator:shuffle"
                 )
-                && node.downstream.iter().all(|edge| {
-                    edge.partition_by.is_none()
-                        && (!is_processor(&nodes[edge.node]) || !feeds[edge.node])
-                })
         })
         .collect();
-    (feeds, entry_point, local_exchange)
+    (feeds, entry_point, wants_resource)
 }
 
 /// What one processor run did.
@@ -2141,6 +2190,94 @@ mod tests {
         assert_eq!(shared.summary().letters, 1);
     }
 
+    /// A [`CollectSink`] that stalls on the row `id`, as a sink does while a
+    /// replayed letter is delivered to it.
+    #[cfg(feature = "connector-redb")]
+    struct StallOnId {
+        inner: CollectSink,
+        id: i64,
+        delay: Duration,
+    }
+
+    #[cfg(feature = "connector-redb")]
+    #[async_trait]
+    impl Sink for StallOnId {
+        async fn write_batch(&mut self, batch: &RecordBatch) -> SaciResult<()> {
+            if ids_of(std::slice::from_ref(batch)).contains(&self.id) {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.inner.write_batch(batch).await
+        }
+        async fn finish(&mut self) -> SaciResult<()> {
+            self.inner.finish().await
+        }
+        fn schema(&self) -> SchemaRef {
+            schema()
+        }
+    }
+
+    /// The head replay of dead letters runs before the pass clock starts: a
+    /// slow replay is not charged to the source's flow sample, so it does not
+    /// read as a throughput collapse.
+    #[cfg(feature = "connector-redb")]
+    #[tokio::test]
+    async fn head_replay_is_not_charged_to_the_flow_sample() {
+        let stall = Duration::from_millis(600);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut queue, _shared) = redb_queue(dir.path());
+        let mut stats = WorkflowStats::default();
+        queue
+            .record(
+                &ids_batch([999_999]),
+                "out",
+                "T",
+                &SaciError::generic("the sink was down"),
+                &mut stats,
+            )
+            .await;
+        assert_eq!(stats.dead_letters_recorded, 1);
+
+        let sink = CollectSink::default();
+        let built = BuiltWorkflow::builder("wf")
+            .source("src", "T", PendingSource)
+            .sink(
+                "out",
+                "T",
+                StallOnId {
+                    inner: sink.clone(),
+                    id: 999_999,
+                    delay: stall,
+                },
+            )
+            .link("src", "out")
+            .dlq(queue)
+            .build()
+            .unwrap();
+        let router = lone_router();
+        let mut workflow = ClusterDagWorkflow::from_built(built);
+        workflow.arrivals[0] = Some(Arrival {
+            batch: ids_batch(0..100),
+            bytes_per_row: 8.0,
+        });
+        assert!(workflow.pass(&router, None, None, false).await);
+
+        // The letter was replayed in this pass, so the stall was in it.
+        let ids = sink.ids();
+        assert!(ids.contains(&999_999), "letter not replayed: {ids:?}");
+        let admitted = ids.iter().filter(|id| **id != 999_999).count();
+        assert!(admitted > 0, "nothing admitted: {ids:?}");
+        // Charged the stall, the sample would read at most `admitted / stall`
+        // rows a second; uncharged, the pass takes well under half of it.
+        let throughput = workflow.controllers[0]
+            .as_ref()
+            .expect("a source binds a flow controller")
+            .throughput();
+        assert!(
+            throughput > admitted as f64 / (stall.as_secs_f64() / 2.0),
+            "{admitted} rows read as {throughput} rows/s"
+        );
+    }
+
     /// [`Project`] after a fixed delay, so a run can be cut short.
     struct SlowProject {
         inner: Project,
@@ -2707,12 +2844,12 @@ mod tests {
     }
 
     /// Two nodes over the high water, each sending to the other through a
-    /// link into a processor whose output stays on the node, keep running
-    /// that processor, so neither waits on the other. The setup is
-    /// [`mutual_high_water_does_not_deadlock`]'s with `p` between the link
-    /// and the sink.
-    #[tokio::test]
-    async fn mutual_high_water_with_processor_link_does_not_deadlock() {
+    /// link into a processor, drain that link and run the processor, so
+    /// neither waits on the other. `partition_out` also partitions the
+    /// processor's output, so the processor feeds the exchange itself. The
+    /// setup is [`mutual_high_water_does_not_deadlock`]'s with `p` between
+    /// the link and the sink.
+    async fn mutual_high_water_through_a_processor(partition_out: bool) {
         const BATCHES: i64 = 4;
         const ROWS: i64 = 100;
         const TOTAL: usize = 2 * ((BATCHES + 1) * ROWS) as usize;
@@ -2735,6 +2872,7 @@ mod tests {
                 mesh.insert(Arc::clone(&router));
                 router.register_workflow("wf");
                 router.register_link_stage("wf", "link:src:p");
+                router.register_link_stage("wf", "link:p:out");
                 router
                     .enqueue_partitioned(
                         "wf",
@@ -2755,11 +2893,13 @@ mod tests {
                     .map(|b| ids_batch(b * ROWS + 1..=(b + 1) * ROWS))
                     .collect();
                 let (source, _, _) = VecSource::new(batches);
-                let mut built = partitioned_source_processor_sink(source, sink, false);
-                // A wasm guest cannot reach the exchange, so `p` feeds none.
-                for node in &mut built.nodes {
-                    if node.id == "p" {
-                        node.connector = "wasm".to_string();
+                let mut built = partitioned_source_processor_sink(source, sink, partition_out);
+                if !partition_out {
+                    // A wasm guest cannot reach the exchange, so `p` feeds none.
+                    for node in &mut built.nodes {
+                        if node.id == "p" {
+                            node.connector = "wasm".to_string();
+                        }
                     }
                 }
                 let mut workflow = ClusterDagWorkflow::from_built(built);
@@ -2787,10 +2927,25 @@ mod tests {
         assert_eq!(sinks[0].ids().len() + sinks[1].ids().len(), TOTAL);
     }
 
-    /// Over the high water, a processor that feeds the exchange waits with
-    /// its link inbox full, and the drain runs it.
+    /// The processor's output stays on the node.
     #[tokio::test]
-    async fn gate_holds_exchange_feeders_and_drain_releases_them() {
+    async fn mutual_high_water_with_processor_link_does_not_deadlock() {
+        mutual_high_water_through_a_processor(false).await;
+    }
+
+    /// The processor feeds a second exchange hop: its own inbound link must
+    /// drain although the node is over the high water, or two busy nodes
+    /// refuse each other's rows forever.
+    #[tokio::test]
+    async fn mutual_high_water_with_a_second_exchange_hop_does_not_deadlock() {
+        mutual_high_water_through_a_processor(true).await;
+    }
+
+    /// Over the high water, a processor that feeds the exchange still runs
+    /// the rows its own inbound link queued: the peer that filled that inbox
+    /// may itself be waiting on this node.
+    #[tokio::test]
+    async fn gated_exchange_feeder_runs_the_rows_its_own_link_queued() {
         let (node, _peer, _flaky) = two_node_ring(true);
         let (source, _, _) = VecSource::new(vec![ids_batch(1..=20)]);
         let sink = CollectSink::default();
@@ -2806,21 +2961,18 @@ mod tests {
             node.inbox("wf", "link:src:p", "T")
                 .try_push(ids_batch(held.clone()))
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let ids = sink.ids();
+            wait_for("the held rows to reach the sink before the stop", || {
+                let ids = sink.ids();
+                held.iter().all(|id| ids.contains(id))
+            })
+            .await;
             assert!(
-                !held.iter().any(|id| ids.contains(id)),
-                "a gated pass runs no exchange feeder: {ids:?}"
+                node.outbox_bytes("wf") > 0,
+                "the node is still over the high water"
             );
             cancel.cancel();
         };
         tokio::join!(workflow.run(context(&node, &cancel)), watcher);
-
-        let ids = sink.ids();
-        assert!(
-            held.iter().all(|id| ids.contains(id)),
-            "the drain runs the held processor: {ids:?}"
-        );
     }
 
     /// A drain ignores the high water for processors too, so rows waiting in
@@ -3043,5 +3195,250 @@ mod tests {
         assert!(sink.ids().is_empty());
         #[cfg(feature = "metrics")]
         assert_eq!(pass_errors(WF) - before, 1.0);
+    }
+
+    /// Delivers through `inner` except to `frozen`, whose sends never answer;
+    /// counts the sends that reached `frozen`.
+    struct FrozenPeerSender {
+        inner: Arc<dyn ExchangePeerSender>,
+        frozen: u64,
+        frozen_sends: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExchangePeerSender for FrozenPeerSender {
+        async fn send_exchange(
+            &self,
+            target_node_id: u64,
+            target_addr: &str,
+            env: ExchangeEnvelope,
+        ) -> SaciResult<u32> {
+            if target_node_id == self.frozen {
+                self.frozen_sends.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.inner
+                .send_exchange(target_node_id, target_addr, env)
+                .await
+        }
+    }
+
+    /// The ids from `from` upward that a `width`-node ring hashes to `ordinal`.
+    fn ids_for_ordinal(from: i64, count: i64, width: u32, ordinal: u32) -> Vec<i64> {
+        crate::partition::partition_batch(&ids_batch(from..from + count), &hash_by_id(), width, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|(ord, _)| *ord == ordinal)
+            .flat_map(|(_, batch)| ids_of(&[batch]))
+            .collect()
+    }
+
+    /// One frozen peer stalls no other: rows a processor queues for node 3
+    /// while the flush to the frozen node 2 is still in flight leave at once,
+    /// not after that flush times out.
+    #[tokio::test]
+    async fn frozen_peer_does_not_stall_new_sends_to_other_peers() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = BTreeMap::from([
+            (1, "127.0.0.1:1".to_string()),
+            (2, "127.0.0.1:2".to_string()),
+            (3, "127.0.0.1:3".to_string()),
+        ]);
+        let node3 = mesh.add_router(3, ring.clone());
+        node3.register_workflow("wf");
+        node3.register_link_stage("wf", "link:p:out");
+        let sender = Arc::new(FrozenPeerSender {
+            inner: Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>,
+            frozen: 2,
+            frozen_sends: AtomicUsize::new(0),
+        });
+        let node1 = Arc::new(ExchangeRouter::with_sender(
+            1,
+            ring,
+            Arc::clone(&sender) as Arc<dyn ExchangePeerSender>,
+        ));
+        let (source, _, _) = VecSource::new(vec![]);
+        let sink = CollectSink::default();
+        let mut workflow =
+            ClusterDagWorkflow::from_built(partitioned_source_processor_sink(source, &sink, true));
+        workflow.drain_budget = Duration::from_millis(200);
+        let first = ids_for_ordinal(1, 90, 3, 2);
+        let second = ids_for_ordinal(1_000, 90, 3, 2);
+        assert!(!first.is_empty() && !second.is_empty());
+
+        let received = Mutex::new(Vec::<i64>::new());
+        let take_node3 = || {
+            let mut got = received.lock().unwrap();
+            for (_, batches) in node3.drain_stage("wf", "link:p:out") {
+                got.extend(ids_of(&batches));
+            }
+            got.sort_unstable();
+            got.clone()
+        };
+        let cancel = CancellationToken::new();
+        let watcher = async {
+            node1
+                .inbox("wf", "link:src:p", "T")
+                .try_push(ids_batch(1..=90))
+                .unwrap();
+            wait_for(
+                "the flush to node 2 to start and node 3 to get its rows",
+                || sender.frozen_sends.load(Ordering::SeqCst) > 0 && take_node3() == first,
+            )
+            .await;
+            node1
+                .inbox("wf", "link:src:p", "T")
+                .try_push(ids_batch(1_000..1_090))
+                .unwrap();
+            let mut both = first.clone();
+            both.extend(second.iter().copied());
+            both.sort_unstable();
+            wait_for(
+                "node 3 to get the rows queued behind the frozen flush",
+                || take_node3() == both,
+            )
+            .await;
+            cancel.cancel();
+        };
+        tokio::join!(workflow.run(context(&node1, &cancel)), watcher);
+    }
+
+    /// `p` returns a routing decision naming a branch no link carries.
+    struct RouteTo {
+        inner: Project,
+        branch: &'static str,
+    }
+
+    #[async_trait(?Send)]
+    impl PipelineRuntime for RouteTo {
+        fn name(&self) -> &str {
+            "route-to"
+        }
+        async fn run_batch(
+            &self,
+            data: &mut Dataset,
+            prior: Option<&[u8]>,
+        ) -> SaciResult<RuntimeOutput> {
+            let out = self.inner.run_batch(data, prior).await?;
+            Ok(RuntimeOutput {
+                routes: Some(vec![self.branch.to_string()]),
+                ..out
+            })
+        }
+        fn template_dataset(&self) -> Dataset {
+            self.inner.template_dataset()
+        }
+    }
+
+    /// A routing decision naming a branch no link carries is logged, as the
+    /// standalone runner logs it, instead of silently dropping the rows.
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn routing_decision_naming_an_unlinked_branch_is_logged() {
+        let (capture, _guard) = crate::distributed::exchange::LogCapture::install();
+        let (source, _, _) = VecSource::new(vec![ids_batch(1..=3)]);
+        let sink = CollectSink::default();
+        let built = BuiltWorkflow::builder("wf")
+            .source("src", "T", source)
+            .processor(
+                "p",
+                RouteTo {
+                    inner: Project::new(vec!["T", "U"], "T", "U"),
+                    branch: "archive",
+                },
+            )
+            .sink("out", "U", sink.clone())
+            .link("src", "p")
+            .link("p", "out")
+            .build()
+            .unwrap();
+        let router = lone_router();
+        run_until(
+            ClusterDagWorkflow::from_built(built),
+            &router,
+            "the unrouted-branch warning",
+            || {
+                capture.cluster_lines("WARN").iter().any(|l| {
+                    l.contains("routing decision names a branch no link carries")
+                        && l.contains("archive")
+                })
+            },
+        )
+        .await;
+        assert!(sink.ids().is_empty());
+    }
+
+    /// `saci_window_late_arrivals_total` for `processor` in the test registry.
+    #[cfg(all(feature = "windows", feature = "metrics"))]
+    fn late_arrivals(processor: &str) -> f64 {
+        let text = prometheus::TextEncoder::new()
+            .encode_to_string(&crate::metrics::test_registry().gather())
+            .expect("encode prometheus text");
+        let label = format!("processor=\"{processor}\"");
+        text.lines()
+            .filter(|l| l.starts_with("saci_window_late_arrivals_total{") && l.contains(&label))
+            .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+            .sum()
+    }
+
+    /// A pass cut short before a windowed processor runs leaves its rows
+    /// unseen by the watermark tracker, so the drain that runs them counts a
+    /// late arrival once.
+    #[cfg(all(feature = "windows", feature = "metrics"))]
+    #[tokio::test]
+    async fn an_interrupted_pass_does_not_count_a_late_arrival_twice() {
+        use crate::service::config::WindowConfig;
+        use crate::window::WindowSpec;
+
+        let (source, _, _) = VecSource::new(vec![]);
+        let sink = CollectSink::default();
+        let built = BuiltWorkflow::builder("late-twice")
+            .source("late-src", "T", source)
+            .processor("late-p", Project::new(vec!["T", "U"], "T", "U"))
+            .sink("late-out", "U", sink.clone())
+            .link("late-src", "late-p")
+            .link("late-p", "late-out")
+            .window(
+                "late-p",
+                WindowConfig {
+                    spec: WindowSpec::tumbling(60_000),
+                    time_field: "id".to_string(),
+                    key_fields: Vec::new(),
+                    allowed_lateness_ms: 0,
+                },
+            )
+            .build()
+            .unwrap();
+        let router = lone_router();
+        let mut workflow = ClusterDagWorkflow::from_built(built);
+        let src = workflow
+            .nodes
+            .ids
+            .iter()
+            .position(|id| id == "late-src")
+            .unwrap();
+        let arrive = |workflow: &mut ClusterDagWorkflow, id: i64| {
+            workflow.arrivals[src] = Some(Arrival {
+                batch: ids_batch([id]),
+                bytes_per_row: 0.0,
+            });
+        };
+
+        // The first arrival sets the watermark far above the second.
+        arrive(&mut workflow, 100_000);
+        assert!(workflow.pass(&router, None, None, false).await);
+        assert_eq!(late_arrivals("late-p"), 0.0);
+
+        // A pass interrupted before the processor leaves the late arrival in
+        // its dataset, and the drain runs it.
+        arrive(&mut workflow, 1);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        workflow.pass(&router, Some(&stopped), None, false).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        workflow.pass(&router, None, Some(deadline), true).await;
+
+        assert_eq!(late_arrivals("late-p"), 1.0);
+        assert_eq!(sink.ids(), vec![1, 100_000]);
     }
 }

@@ -18,7 +18,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::distributed::consensus::driver::{MembershipError, voter_partition};
-use crate::distributed::consensus::transport::{ClusterMembershipWire, request_membership};
+use crate::distributed::consensus::transport::{
+    ClusterMembershipWire, forget_peer_pools, request_membership,
+};
+use crate::distributed::peer_addr::same_addr;
 use crate::inspector_wire::{
     ClusterJoinRequest, ClusterLeaveRequest, ClusterMemberWire, ClusterMembersResponse,
     ClusterMutationResponse, ClusterRebalanceRequest,
@@ -141,14 +144,17 @@ async fn handle_join(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    // A node or address the cluster already lists goes to the driver, which
-    // answers the idempotent repeat or the 409.
+    // A node or address the cluster already lists, and a node id it removed,
+    // go to the driver, which answers the idempotent repeat or the 409: a
+    // removed node need not be listening for its id to be refused.
     let known = ctrl.members();
-    let listed = known
-        .voters
-        .iter()
-        .chain(&known.learners)
-        .any(|(id, addr)| *id == req.node_id || *addr == req.addr);
+    let removed = ctrl.removed_members().await;
+    let listed = removed.contains(&req.node_id)
+        || known
+            .voters
+            .iter()
+            .chain(&known.learners)
+            .any(|(id, addr)| *id == req.node_id || same_addr(addr, &req.addr));
     if !listed {
         let probe = tokio::time::timeout(JOIN_PROBE_TIMEOUT, request_membership(&req.addr)).await;
         let failure = match probe {
@@ -157,6 +163,9 @@ async fn handle_join(
             Err(_) => Some(format!("no answer within {JOIN_PROBE_TIMEOUT:?}")),
         };
         if let Some(e) = failure {
+            // The probe pooled a connection entry for an address that is not
+            // a member; drop it, or every address a caller tries stays.
+            forget_peer_pools(&req.addr).await;
             return refuse(
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -183,7 +192,21 @@ async fn handle_join(
             }),
         )
             .into_response(),
-        Err(e) => refuse(membership_status(&e), format!("cluster join failed: {e}")),
+        Err(e) => {
+            // A refusal can name a live member's address (a conflict, or a
+            // change that timed out but commits); that member's pooled
+            // connections stay, so a caller cannot churn them from here.
+            let now = ctrl.members();
+            let is_member = now
+                .voters
+                .iter()
+                .chain(&now.learners)
+                .any(|(_, addr)| same_addr(addr, &req.addr));
+            if !is_member {
+                forget_peer_pools(&req.addr).await;
+            }
+            refuse(membership_status(&e), format!("cluster join failed: {e}"))
+        }
     }
 }
 
@@ -228,6 +251,24 @@ fn membership_status(e: &MembershipError) -> StatusCode {
     }
 }
 
+/// Whether a `Content-Type` value names JSON as axum's `Json` extractor reads
+/// it: type `application` and subtype `json` or ending in `+json`, any case,
+/// parameters after `;` ignored.
+fn is_json_media_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split_once(';')
+        .map_or(content_type, |(essence, _)| essence)
+        .trim();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    kind.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype.len() > "+json".len()
+                && subtype.as_bytes()[subtype.len() - "+json".len()..]
+                    .eq_ignore_ascii_case(b"+json"))
+}
+
 async fn handle_rebalance(
     State(state): State<ServiceState>,
     headers: axum::http::HeaderMap,
@@ -239,7 +280,7 @@ async fn handle_rebalance(
         let is_json = headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/json"));
+            .is_some_and(is_json_media_type);
         if !is_json {
             return refuse(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -642,6 +683,45 @@ mod tests {
         )
         .await;
         assert_eq!(status, 415, "{body}");
+    }
+
+    /// The rebalance body's media type is matched as join and leave match
+    /// it: any case, parameters allowed, `application/json` or a `+json`
+    /// subtype and nothing that merely starts with it.
+    #[tokio::test]
+    async fn rebalance_matches_the_json_media_type_like_join_and_leave() {
+        let base = serve(state(ServiceModeLabel::Cluster, true)).await;
+        for content_type in [
+            "application/json",
+            "Application/JSON; charset=utf-8",
+            "application/merge-patch+json",
+            "application/vnd.api+JSON",
+        ] {
+            let (status, body) = post_raw(
+                &base,
+                "/api/cluster/rebalance",
+                Some(content_type),
+                r#"{"removed_instances":[]}"#,
+            )
+            .await;
+            assert_eq!(status, 503, "{content_type}: {body}");
+            assert!(body.contains("not initialised"), "{content_type}: {body}");
+        }
+        for content_type in [
+            "application/jsonp",
+            "application/json-seq",
+            "text/json",
+            "application/xml+jsonish",
+        ] {
+            let (status, body) = post_raw(
+                &base,
+                "/api/cluster/rebalance",
+                Some(content_type),
+                r#"{"removed_instances":[]}"#,
+            )
+            .await;
+            assert_eq!(status, 415, "{content_type}: {body}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

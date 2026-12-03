@@ -673,6 +673,20 @@ impl Source for HealingSource {
             .map(Source::drain_corrupt)
             .unwrap_or_default()
     }
+
+    async fn seek(
+        &mut self,
+        target: &crate::io::SeekTarget,
+    ) -> Result<crate::io::SeekOutcome, SaciError> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Err(self.healer.down_error());
+        };
+        inner.seek(target).await
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        self.inner.as_ref().and_then(|inner| inner.position())
+    }
 }
 
 /// A [`Sink`] that is replaced with a fresh instance from its factory when its

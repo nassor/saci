@@ -61,15 +61,40 @@ spools a large document to disk passes `ReadInput::File`.
   `RetryingSource` and `HealingSource` all forward it, and both runners call it
   per exit path after the sinks are finished, so a source that consumes what it handed over does
   it only once the downstream write landed. A source dropped without it consumes nothing, which
-  is a re-delivery rather than a loss. `RedbSource`'s `consume` mode is the only implementor
-  today.
+  is a re-delivery rather than a loss. `RedbSource`'s `consume` mode and a `FileSource` watch with
+  a `state_path` implement it; the watch writes the record of the files it read there, so a source
+  dropped without `finish` records nothing and a restart reads those files again.
+- `Source::position` returns an opaque replay token (`None` by default; at most one call per
+  checkpoint, so it may allocate) that a checkpoint stores. `Source::seek(&SeekTarget { unix_ms,
+  position })` runs once before the first `next_batch`, when a cursor reset queued a seek for the
+  source: it moves the source back so it delivers again what followed the target, and answers
+  `SeekOutcome::Rewound { position }` (a human-readable resume point) or
+  `SeekOutcome::Unsupported(reason)`, the default for a source that keeps no replayable position.
+  `position: None` means no checkpoint was retained: seek by `unix_ms`, or to the origin when
+  `SeekTarget::is_origin` (time 0, no token). An `Err` leaves the seek queued for the next start.
+  `Box`, `RetryingSource`, `HealingSource`, `DecryptingSource` and the backfill's
+  `TimeWindowSource` forward both, so a wrapper added to the chain forwards them too. Implemented
+  by: `kafka` (rewrites the consumer group's committed offsets and never moves one forward; its
+  token is the next offset of each assigned partition, and a `compacted` snapshot is `Unsupported`), `nats`
+  (JetStream only: the consumer is created again at the stream sequence the token holds, at the
+  first message at or after `unix_ms`, or at the oldest retained message for the origin; core NATS
+  is `Unsupported`), `postgresql` (`polling` and `cdc_trigger`; a `cdc_logical` slot cannot move
+  backwards), `mariadb` (`polling`, `cdc_trigger`, `cdc_binlog`), `turso` (`polling` and `cdc`;
+  `dump` is `Unsupported`), `clickhouse` (`polling`, whose cursor lives in memory, so its origin is
+  `initial_cursor`; `dump` and `query` are `Unsupported`) and `file` (a watch with `state_path`
+  drops the files at or after the target from its record so they are read again; any other file
+  source is `Unsupported`). A database source rewrites its offset row from a token or deletes it
+  for the origin; a time with no token is `Unsupported`.
 - `build_topology` copies connector config through each connector's own
   `Connector::detail_keys(role)` list, never a blanket copy of `SourceSpec.config`, which holds DSNs
   and credentials. Keys outside the list are dropped, not masked.
 - `ConnectorContext::skip_corrupt()` reflects source `on_corrupt` (`drop` or `dlq`); byte/frame
   sources (`file`, `s3`, `redb`, `http`, `http-listen`, `udp`, `tcp`, `nats`, `kafka`) wire
   `Source::set_skip_corrupt` and `Source::drain_corrupt` to isolate malformed records instead of
-  failing valid rows or batches.
+  failing valid rows or batches. The runners drain a source's corrupt records only after
+  `next_batch` returns, so a live source (`tcp`, `udp`) whose frame isolated records and yielded no
+  rows returns an empty batch to wake them; a runner skips a batch of no rows, and `TimeWindowSource`
+  does the same for a batch wholly outside its window.
 
 ## Self-healing contract
 
@@ -79,8 +104,8 @@ connector author implements.
 `Rebuilder` is the single connector-construction path: `build_source_node`/`build_sink_node`
 build the initial instance through it too, so a heal cannot drift from the first build. It
 captures `Arc<Registry>` plus the node's `connector` name, `config`, bound codec, channel
-bridge and `Option<RetryMode>` (`None` for a stream-mode source, matching
-`sources_take_retry_wrapper`).
+bridge and `Option<RetryMode>` (`None` when the workflow's effective run mode is `stream`, so
+a stream-mode source gets no `RetryingSource` wrapper; see `retry_sources` in `builder.rs`).
 Which nodes are reached is the connector's answer, not a list here: `builder::resolve_heal`
 consults `Connector::rebuild(role, &config)` for that node's own config.
 A `Rebuild::No` on a node that declares its **own** `heal` block is a load-time configuration error
@@ -89,10 +114,23 @@ an inherited policy silently skips the node, because a channel half appears in m
 multi-workflow configs and an inherited policy is not a request by name.
 
 `ChannelSource` and `ChannelSink` are rebuildable on workflow restart and reload: `ChannelRegistry`
-tracks active flags per named slot (`ChannelSlot`) and installs fresh sender/receiver halves on
-rebuild while freeing slots on `Drop` (still refusing two concurrent live sinks or two concurrent
-live sources for the same channel name), so `rebuild_blocker` reports `channel` workflows as
-`restartable: true`.
+tracks active flags per named slot (`ChannelSlot`) and frees them on `Drop` (still refusing two
+concurrent live sinks or two concurrent live sources for the same channel name), so
+`rebuild_blocker` reports `channel` workflows as `restartable: true`. Either half may start first.
+A source that starts first makes the channel and parks its sender for the sink that follows. Each
+sink run installs its own channel, whose receiver queues in the slot (`unclaimed`) while no source
+owns it, and the slot keeps no sender for it: a source that starts after a sink finished reads
+that run's batches and then sees EOF, and runs queued before any source existed are delivered
+oldest first, each to its end. A run that wrote nothing and ended is dropped from the queue, and
+each queued run holds at most `buffer` batches, so a running sink waits at `buffer` while no source
+reads. `ChannelSource::drop` hands its receiver back to the front of `unclaimed` (`release_source`)
+unless it is closed and empty, so a batch queued for a consumer that restarts reaches the next
+source. A source that reaches EOF on one run's receiver takes the next queued one
+(`take_next_rx`) before it reports EOF. Under the standalone runner a channel consumer's pass
+ends when the producing sink closes, its flow-control credit is spent or the workflow stops, and
+the consumer writes what it read then. On a stop mid-drain, rows fanned straight into a sink's
+staging buffer are written (`flush_and_finish_all`); rows appended to a processor's dataset are
+dropped, because that processor does not run.
 
 ## Connectors
 
@@ -114,13 +152,15 @@ the structs are `deny_unknown_fields`, a wrong type names its key, and a `0` for
 key is the error `{connector}: '{key}' must be at least 1` (`at_least_one`). The HTTP factory keeps
 its hand parser and refuses a key outside the role's list as `http: unknown key '{key}'`. The key
 sets: file source `path`, `glob`, `compression`, `hive_partitioning`, `partition_filter`, `watch`,
-and `table_format`, file sink `path`, `truncate`, `compression`, `partition_by`,
-`include_partition_columns`, `rotate`, and `table_format`; tcp source `bind`, `buffer` (64) and
-`max_frame_bytes` (8 MiB), tcp sink `connect`; udp source `bind`, `multicast_group`,
+`table_format` and `max_decompressed_bytes` (default 17179869184), file sink `path`, `truncate`,
+`compression`, `partition_by`, `include_partition_columns`, `rotate`, and `table_format`; tcp
+source `bind`, `buffer` (64), `max_frame_bytes` (8 MiB) and `tls` (`ServerTlsConfig`), tcp sink
+`connect` and `tls` (`ClientTlsConfig`); udp source `bind`, `multicast_group`,
 `multicast_interface` (an IPv4 interface address, IPv4 group only) and `buffer`
 (64), udp sink `connect` (one or many), `broadcast`, `max_datagram_bytes` (65507, 1 to 65507) and
-`probe`; peer source `bind`, `buffer` (64) and `max_frame_bytes`, peer sink `connect` (one or many)
-and `handshake_timeout_ms` (5000); channel `name` and `buffer` (8). A `buffer` of 0 is
+`probe`; peer source `bind`, `buffer` (64), `max_frame_bytes` and `tls` (`ServerTlsConfig`), peer
+sink `connect` (one or many), `handshake_timeout_ms` (5000) and `tls` (`ClientTlsConfig`); channel
+`name` and `buffer` (8). A `buffer` of 0 is
 `channel: 'buffer' must be at least 1`, and the same on tcp, udp and peer. A codec factory rejects
 an unknown key as `{format}: unknown option '{key}'`.
 
@@ -139,22 +179,35 @@ valid `field`.
 
 - Every connector that uses `rustls` shares `saci::tls` (behind the `tls` feature):
   `ClientTlsConfig { ca_file, cert_file, key_file, server_name, use_platform_roots }`,
-  `ServerTlsConfig { cert_file, key_file, client_ca_file }`, `load_client_config`,
-  `load_server_config`, and `resolve_server_name`, all pinned to
-  `rustls::crypto::ring::default_provider()`.
+  `ServerTlsConfig { cert_file, key_file, client_ca_file }` (the one server-side type: `tcp`,
+  `peer`, `otlp` push, and `HttpListenConfig::tls` all hold it, and there is no `http::ServerTls`),
+  `load_client_config`, `load_server_config`, and `resolve_server_name`, all pinned to
+  `rustls::crypto::ring::default_provider()`. The pub(crate) helpers (`read_pem`, `parse_certs`,
+  `parse_private_key`, `load_client_identity`, `build_client_config`) take the option name as the
+  user wrote it, so an error says `tls.ca_file`, or `connection.sslkey` for `postgresql`, never a
+  `tls` block the connector lacks; the HTTP/3 client builds its configuration through the same
+  `build_client_config`.
 - `connector::channel`: `ChannelSource`, `ChannelSink`, an in-memory mpsc transport.
   `Sink::pending_rows` reports the row backlog still queued, not the message count.
   `ChannelRegistry` is the name-keyed `ChannelBridge` pairing a sink in one workflow with a source
   in another.
 - `connector::file`: `FileSource`, `FileSink`, local-file IO, format from a codec, transparent
   compression (`compression` = `none` | `auto` | `gzip` | `zstd` | `br` via
-  `connector::compression::FileCompression`), globbing (`glob`), live directory `watch` (with
-  `poll_interval_ms`, `settle_ms`, `state_path`, `stop_at_end`), Hive-style directory partitioning
-  (`partition_by`, `include_partition_columns`, `hive_partitioning`, `partition_filter` via
-  `connector::partition`), file rotation (`rotate` = `max_rows`, `max_bytes`, `max_age_ms`,
-  `prefix`, `suffix`), and ACID lakehouse tables (`table_format` with `kind="delta"` or
-  `kind="iceberg"`, `write_mode="append"|"overwrite"|"merge"`, `merge_keys`, `schema_evolution`,
-  `compact_min_files`, `version`, `timestamp_as_of` via `connector::table_format`).
+  `connector::compression::FileCompression`; the source's `max_decompressed_bytes`, at least 1,
+  fails a decompressed file past that size instead of filling the disk), globbing (`glob`), live
+  directory `watch` (`poll_interval_ms` 1000, `settle_ms` 200, `state_path`, `stop_at_end`; a
+  file or directory named with a leading `.`, or a leading `_` without `=`, such as
+  `_delta_log`, is skipped; `stop_at_end` reaches EOF only once every pending file has settled and
+  been read, and the record in `state_path` is written by `Source::finish`), Hive-style directory
+  partitioning (`partition_by`, `include_partition_columns`, `hive_partitioning`,
+  `partition_filter` via `connector::partition`; a partition value is percent-encoded once,
+  `encode_hive_value`), file rotation (`rotate` = `max_rows` 100000, `max_bytes` 134217728,
+  `max_age_ms` 60000, `prefix` `"part"`, `suffix`; `0` turns a threshold off), and lakehouse
+  tables (`table_format`, below). A sink with `partition_by`, `table_format` or active compression
+  and no `rotate` rotates at those defaults, and a partition that sits idle is flushed by age on
+  the next write to any partition. A compressed single file (no `partition_by`, `rotate` or
+  `table_format`) is written once, at `finish`, and replaces the file, so `FileSink::new` refuses it
+  without `truncate=#true`.
   Single-file `FileSink` (including uncompressed `compression="auto"` paths) makes `write_batch`
   exactly-once under `RetryingSink` and cancellation: it records
   the file length before each batch (`pending`), flushes (`BatchWriter::flush`) and syncs, and on
@@ -169,6 +222,55 @@ valid `field`.
   file and refuses later calls. A failed `finish` also refuses later calls. `FileConnector::rebuild`
   marks `MultiFileSink` (`partition_by`, `rotate`, `table_format`, or active compression),
   `truncate=#true`, and sources as `Rebuild::No` so buffered rows or target streams are not lost.
+- `connector::table_format` (`table_format/`, used by `file` and `s3`): Delta Lake and Apache
+  Iceberg v2 over `TableStorage` (`LocalTableStorage`, and `ObjectTableStorage` under
+  `connector-s3`: `list_prefix`, `list_from`, `get_bytes`, `get_range`, `put_bytes`,
+  `put_if_not_exists`, `relative_to_root`, `location`). `mod.rs` holds what both formats share and
+  `delta*.rs`, `iceberg*.rs`, `merge.rs`, `stats.rs` and `storage.rs` the rest. Both hold Parquet
+  data files: another `format` or an outer `compression` is refused at construction
+  (`validate_for_source` and `validate_for_sink`), and an Iceberg sink also needs
+  `include_partition_columns` and identity-partitionable `partition_by` columns. Keys: source
+  `kind`, `version` (a Delta version or an Iceberg snapshot id), `timestamp_as_of` (Unix ms, exclusive
+  with `version`) and `schema_evolution`; sink `kind`, `write_mode` (`append`, `overwrite`,
+  `merge`), `merge_keys` (required for `merge`), `schema_evolution`, `compact_min_files` (at least
+  2), `compact_target_bytes` (default 134217728, at least 1: a file at or above it is left alone by
+  compaction and a compacted file is packed up to it) and `max_commit_retries` (default 10).
+  - The contract both formats implement: `DataFileEntry { path, size, num_records,
+    partition_values, columns, deletion_vector, raw_stats }` with `ColumnStats { null_count,
+    nan_count, lower, upper }` and typed `StatValue::{Bool, Int, Float, Decimal, Utf8, Binary}`
+    (`compute_file_stats` produces them; `PartitionFilter::matches_stats` compares a stat only
+    with a literal of its own kind and cannot prune on any other pair);
+    `load_snapshot(storage, kind, version, timestamp_as_of, LoadScope, cached)` with
+    `LoadScope::{Header, Files(filter), Rows(filter)}` (Delta ignores the scope, Iceberg ignores
+    `cached`; a source loads `Rows`, the commit loop `Header` to append, `Files` to overwrite and
+    `Rows` to merge or compact); `TableCommit { snapshot, schema, partition_columns,
+    materialize_partition_columns, added, removed, op, plan }` with `TableOp::{Append, Overwrite,
+    Merge, Compact}`, whose format `commit` returns `Some(version or snapshot id)` or `None` when
+    another writer took the slot, which the `max_commit_retries` loop retries;
+    `FileReadPlan::{Plain, Delta, Iceberg}` from `file_read_plan(storage, snapshot, entry)`, whose
+    `apply(batch)` brings a batch to the table's logical shape (Delta column renames and deletion
+    vectors, Iceberg schema conformance and position deletes) and answers `None` when every row is
+    deleted.
+  - Delta (`_delta_log/%020d.json`): reads reader versions 1 to 3 (column mapping by name or id,
+    deletion vectors, `timestampNtz`, `vacuumProtocolCheck`) and writes writer versions 1 and 2, or
+    7 with `appendOnly`, `invariants`, `timestampNtz`, `deletionVectors` and `vacuumProtocolCheck`;
+    a classic single-file checkpoint (`<version>.checkpoint.parquet` with `_last_checkpoint`) every
+    `delta.checkpointInterval` commits (default 10), and reads multi-part ones. A read refuses by
+    name a reader feature outside that list and `v2Checkpoint`. A write additionally refuses a
+    column-mapped table, `minWriterVersion` 3 to 6 or a writer feature outside the list above, a
+    column carrying `delta.invariants`, a generation expression or an identity,
+    `delta.enableChangeDataFeed`, and overwrite or merge on a `delta.appendOnly` table.
+    A partition column is a string, integer, boolean or date.
+  - Iceberg (format version 2 only): `metadata/v<N>.metadata.json`, Avro manifests and manifest
+    lists (`apache-avro`), Parquet data files and position deletes (read with the `parquet` crate
+    directly, so not gated on `codec-parquet`); a commit is `put_if_not_exists` of the next
+    metadata file and changes only the keys it owns, so what other engines wrote survives; it is
+    copy-on-write. It writes identity partitions and reads identity, `void`, `year`, `month`, `day`,
+    `hour`, `bucket[N]` and `truncate[W]`. It refuses equality deletes, a snapshot with no manifest
+    list, and a catalog-managed table (current metadata file not named `v<N>.metadata.json`).
+    `tests/iceberg_interop.rs` has PyIceberg and DuckDB read what saci writes and saci read a
+    PyIceberg table; it needs `crates/saci/tests/fixtures/iceberg/requirements.txt` installed and
+    runs under the `ci` nextest profile only.
 - `connector::http` (`http/listen.rs` holds the listener): `HttpSource`, `HttpSink`,
   `HttpListenSource` (connector `http-listen`): two halves that dial and one
   that listens, each decoded and encoded by a codec. `http_version` picks `"auto"`, `"1.1"`,
@@ -262,21 +364,36 @@ valid `field`.
     a non-finite double is the string `"NaN"`, `"Infinity"` or `"-Infinity"`. Exemplars,
     `Metric.metadata`, both `schema_url` fields and every `dropped_attributes_count` are not
     carried at all.
+  - Logs and traces have their own canonical schemas (`logs_schema`, `traces_schema`, with
+    `column::*` names). A log row has `timestamp`, `observed_timestamp`, `severity_number`,
+    `severity_text`, `body`, `body_type`, `trace_id`, `span_id`, `flags`, `event_name`,
+    `attributes`, `resource_attributes`, `scope_name` and `scope_version`. `body_type` is `"json"`
+    when `body` holds the JSON text of a structured body, and null or `"string"` when it is the
+    string itself, so a body survives a source to sink round trip as it came. `flags` carries the
+    trace flags of a log or span, and an instrumentation scope's attributes travel under
+    `otel.scope` in `attributes`. A span row has `trace_id`, `span_id`, `parent_span_id`,
+    `trace_state`, `flags`, `name`, `kind`, `start_timestamp`, `end_timestamp`, `status_code`,
+    `status_message`, `attributes`, `events` and `links` (JSON), the resource and scope columns. A
+    log whose `trace_id` or `span_id` has the wrong length reads as null; a span with such an id
+    is left out and counted in `partial_success`.
   - Source modes: `push` (the default, and what the top-level `bind`/`path`/`auth`/`buffer`/
-    `max_body_bytes` shorthand builds) binds `127.0.0.1:4318` and `/v1/metrics` and never reaches
+    `max_body_bytes` shorthand builds) binds `127.0.0.1:4318` and the signal's path (`/v1/metrics`,
+    `/v1/logs` or `/v1/traces`, also the default of a `mode` block's `path`) and never reaches
     EOF, so it is live and only the stream runner drives it; `pull` reads `mode.url` once with
     `stop_at_end`, or every `mode.interval_ms`. A shorthand key beside a `mode` block is refused.
     `path` must be absolute, `auth.bearer` must not be empty and `interval_ms` must be at least 1
     unless `stop_at_end` is set; `buffer` is the one lenient key, clamped to at least 1.
-  - The listener answers `200` with an `ExportMetricsServiceResponse` for a body it took, and a
+  - The listener answers `200` with the signal's export response for a body it took, and a
     body it took in part carries `partial_success` naming the data points no column holds.
     `401` a missing or wrong bearer token, `404` another path, `405` another method with
-    `allow: POST`, `413` over `max_body_bytes`, `415` a `content-type` that is neither
-    `application/x-protobuf` nor `application/json` (an empty one means protobuf), and `400` a body
+    `allow: POST`, `413` over `max_body_bytes` (also what a gzip body inflates to), `415` a
+    `content-type` that is neither
+    `application/x-protobuf` nor `application/json` (an empty one means protobuf) or a
+    `content-encoding` other than `gzip` and `identity`, and `400` a body
     that is not an OTLP request in its own encoding. A `400` is also sent down the ingest channel,
     so the runner counts it. One body queues every row it converted in one send, so a retry of a
     refused request duplicates no row.
-  - Sink keys: `url` (a base url gains `/v1/metrics`), `encoding` `protobuf` or `json`,
+  - Sink keys: `url` (a base url gains the signal's path, `/v1/metrics`, `/v1/logs` or `/v1/traces`), `encoding` `protobuf` or `json`,
     `headers`, `timeout_ms`, `tls` (`ClientTlsConfig` on `pull` and `OtlpMetricsSinkConfig`,
     `ServerTlsConfig` with HTTP/1.1 + HTTP/2 ALPN on `push`), `service_name` (the `service.name`
     resource attribute, unless a row's
@@ -471,10 +588,16 @@ valid `field`.
     there would reset the sequence and collide on the next write. `collect_keys` scans forward,
     where `break` on the first non-matching key is both correct and the early exit.
 - `connector::s3`: `S3Source`, `S3Sink`, multi-cloud `object_store` backends (`connection.provider` =
-  `s3` | `gcs` | `azure`, with provider credentials and `S3EncryptionConfig` for S3 SSE-S3/SSE-KMS/SSE-C),
-  timestamped or Hive-partitioned (`partition_by`, `include_partition_columns`, `hive_partitioning`,
-  `partition_filter`) object keys, transparent compression (`compression` = `none` | `auto` | `gzip` |
-  `zstd` | `br`), optional Delta Lake / Apache Iceberg `table_format`, row/byte/age flush thresholds.
+  `s3` | `gcs` | `azure`, with provider credentials, and `connection { encryption kind=... }` for
+  S3 `sse_s3`, `sse_kms` (`kms_key_id`) and `sse_c` (`customer_key_base64` or
+  `customer_key_file`); `ConnectionConfig::table_uri(prefix)` is the `s3://`, `gs://` or
+  `abfss://`/`az://` URI a table format writes into its metadata, and `Debug` prints secrets as
+  `<redacted>`), timestamped or Hive-partitioned (`partition_by`, `include_partition_columns`,
+  `hive_partitioning`, `partition_filter`) object keys (a Hive directory is percent-encoded once),
+  transparent compression (`compression` = `none` | `auto` | `gzip` |
+  `zstd` | `br`; the source's `max_decompressed_bytes`, default 16 GiB), optional Delta Lake /
+  Apache Iceberg `table_format`, and the sink's `flush` thresholds (`max_rows` 100000, `max_bytes`
+  134217728, `max_age_ms` 60000).
   The sink's open object (`Pending`) keeps its accepted batches and
   treats the encoder as a cache of them: a failed `write_batch` does not keep its own batch
   (`RetryingSink` re-drives the same one), rows an earlier call accepted and a failed `finish` stay
@@ -485,7 +608,8 @@ valid `field`.
   with scripted `put` failures (`FlakyStore` in `connector/s3/sink.rs`).
 - `connector::tcp`: `TcpSource`, `TcpSink`, live length-prefixed frames, decoded and
   encoded by a codec, with optional `tls` (`ServerTlsConfig` / `ClientTlsConfig`) over `rustls`.
-  The source listens (30s TLS handshake timeout), the sink dials, both are the `tcp` connector.
+  The source listens (30s TLS handshake timeout), the sink dials (30s handshake timeout too: a
+  write fails with `TLS handshake with {peer} timed out after 30 s`), both are the `tcp` connector.
   Framing is transport, decoding is format.
 - `connector::udp`: `UdpSource`, `UdpSink`, fire-and-forget datagrams, one message each with
   no length prefix, decoded and encoded by a codec. The source binds, the sink sends, both
@@ -588,8 +712,9 @@ valid `field`.
   `connector-http`, `connector-redb` and `connector-s3` imply no codec, so the config picks
   which formats the binary carries. `connector-peer` implies none and resolves none. The metrics,
   spans and W3C trace propagation of `connector-http` and `connector-peer` follow the `metrics`,
-  `tracing` and `trace-context` features, which `service` turns on. TLS is always compiled into
-  `connector-postgresql`, `connector-mariadb` and `connector-clickhouse`.
+  `tracing` and `trace-context` features, which `service` turns on. `connector-http`,
+  `connector-peer`, `connector-tcp`, `connector-otlp` and `connector-postgresql` turn on `tls`
+  (`saci::tls`), while `connector-mariadb` and `connector-clickhouse` compile rustls themselves.
 - `connectors` enables the seven that need nothing installed or already running: `connector-channel`,
   `connector-file`, `connector-redb`, `connector-http`, `connector-tcp`, `connector-udp` and
   `connector-peer`. `server` carries the same seven. Both deliberately exclude `connector-kafka`,
@@ -632,7 +757,8 @@ Docker-backed tests soft-skip when no daemon is reachable; the `try_start` conve
 `AGENTS.md`'s Testing section.
 
 The peer link's integration binary is `crates/saci/tests/peer_round_trip.rs`, the OTLP one
-`otlp_roundtrip.rs`.
+`otlp_roundtrip.rs`, and the Iceberg interop one `iceberg_interop.rs` (PyIceberg and DuckDB; it is
+excluded from the `default` profile in `.config/nextest.toml` and runs under `ci`).
 
 `crates/saci/tests/connector_matrix.rs` (`cargo xtask matrix`, the `matrix` nextest
 profile, `ci.yml`'s `connector_matrix_build` and `connector_matrix` jobs) covers 5508 cases, one
@@ -666,17 +792,26 @@ Without `--archive-file` it builds both processor fixtures first. `Resources::co
 variables: an unset one skips every case needing that resource, and a set one that does not
 answer within 180 s fails the slice. Cases isolate themselves inside the shared containers by a
 topic, subject, table, object prefix or file path named from the process start time, the process
-id and a counter, and by OS-assigned ports. Each slice also makes `<temp>/saci-matrix-<pid>` the
-`tempfile` default (`PrivateTemp`): `tempfile` seeds its name generator from the clock and the
-thread id alone, so slices released together draw the same `.tmpXXXXXX` names, and on Windows the
-loser of that race gets os error 5, which `tempfile` does not retry. `Fixtures::resolve` finds both
-fixtures from the test binary's own target directory, which is what lets an archived binary find
-the copies the `matrix` profile's `archive.include` packed. CI's build job compiles the binary once
-into a nextest archive and lists the groups (the second segment of each test name); one
-`connector_matrix` job per group runs `cargo xtask matrix --archive-file ... -E
-'test(/^live::<group>::/)'`, so a new connector gets a job with no workflow edit. The `default`
-and `ci` profiles both exclude `live::`, and `matrix` selects only it, with `fail-fast = false`,
-a 10 minute termination and every slice's report printed on a pass as well.
+id and a counter, and by ports. A socket the harness holds binds port 0. A listening source whose
+`bind` the config must name (`tcp`, `peer`, `http-listen`, `udp` and the OTLP receivers) claims its
+port with `claim_port` from the blocks of 200 ports its nextest slot owns: one block per round, each
+round `PORT_SLOTS` blocks on, so two slots never meet. A block the host refuses moves the slot on to
+the next round: Windows excludes ranges of TCP ports for Hyper-V, WinNAT and Docker Desktop
+(`netsh int ipv4 show excludedportrange protocol=tcp`), and a host can start its ephemeral range at
+1024, so the outgoing connections to the containers take ports in these blocks too. `PortHolds`
+keeps each claimed socket bound while the case waits on containers, so no connection takes the port
+and no second case claims it, and `release` frees them just before `ServiceBuilder::build`. Each
+slice also makes `<temp>/saci-matrix-<pid>` the `tempfile` default (`PrivateTemp`): `tempfile`
+seeds its name generator from the clock and the thread id alone, so slices released together draw
+the same `.tmpXXXXXX` names, and on Windows the loser of that race gets os error 5, which `tempfile`
+does not retry. `Fixtures::resolve` finds both fixtures from the test binary's own target
+directory, which is what lets an archived binary find the copies the `matrix` profile's
+`archive.include` packed. CI's build job compiles the binary once into a nextest archive and lists
+the groups (the second segment of each test name); one `connector_matrix` job per group runs `cargo
+xtask matrix --archive-file ... -E 'test(/^live::<group>::/)'`, so a new connector gets a job with
+no workflow edit. The `default` and `ci` profiles both exclude `live::`, and `matrix` selects only
+it, with `fail-fast = false`, a 10 minute termination and every slice's report printed on a pass as
+well.
 
 A rejected case asserts both the refusal and where it lands: `build` (`ServiceConfig::load`, `ServiceConfig::from_kdl` or
 `ServiceBuilder::build` returns an error containing a predicted fragment) or `run` (the
@@ -762,7 +897,9 @@ Update this file in the same change that: adds or removes a connector module or 
 `Connector`, `ConnectorContext`, `ChannelBridge` or `Connector::rebuild`; adds or
 renames a connector config key, read mode or write mode; changes a connector's build prerequisite;
 changes the connector matrix's dimensions or rejection sites; changes `Source::request_batch_rows`,
-`Source::finish` or `Sink::pending_rows` semantics; changes `rebuild_blocker`'s `restartable` rule for a
+`Source::finish`, `Source::seek`, `Source::position` or `Sink::pending_rows` semantics, or a source's `seek` support; changes a `table_format` contract type
+(`DataFileEntry`, `StatValue`, `LoadScope`, `TableCommit`, `FileReadPlan`) or what a table format refuses;
+changes `rebuild_blocker`'s `restartable` rule for a
 `ChannelSource`/`ChannelSink` pair (also check skill `saci-service`'s Service layer section, the
 canonical copy); changes the IO layer contract a connector relies on to reach its codec
 (`ConnectorContext::codec`, `ReadInput`), or

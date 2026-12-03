@@ -10,7 +10,7 @@ mod common;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use saci::connector::from_kdl_str;
 use saci::connector::postgresql::{PostgresSource, PostgresSourceConfig};
-use saci::io::Source;
+use saci::io::{SeekOutcome, SeekTarget, Source};
 use serde::Deserialize as _;
 
 /// Build a source config from a KDL fragment plus the container's DSN.
@@ -526,4 +526,64 @@ field \"ips\" type=\"list\" item=\"utf8\" native_type=\"inet[]\" nullable=#true
     assert_eq!(elements, ["::1", "10.0.0.0/8"]);
     assert_eq!(lists.value(1).len(), 0, "an empty array has no elements");
     assert!(lists.is_null(2), "a NULL array stays NULL");
+}
+
+#[tokio::test]
+async fn an_origin_seek_clears_the_offset_and_rereads_the_table() {
+    let Some(pg) = common::try_start().await else {
+        return;
+    };
+    let client = pg.connect().await;
+    client
+        .batch_execute(
+            "CREATE TABLE prices (id bigint PRIMARY KEY, label text); \
+             INSERT INTO prices SELECT g, 'p' || g FROM generate_series(1, 5) g",
+        )
+        .await
+        .expect("fixture");
+
+    let mut source = source(
+        &pg.dsn(),
+        &format!(
+            "name \"prices\"\nbatch_rows 100\n\n\
+             mode kind=\"polling\" table=\"prices\" cursor_column=\"id\"\n\
+             {PRICES_FIELDS}"
+        ),
+    );
+    assert_eq!(ids(&drain(&mut source).await), vec![1, 2, 3, 4, 5]);
+    // The second cycle commits the first one's offset.
+    assert!(drain(&mut source).await.is_empty());
+    let stored = client
+        .query_opt(
+            "SELECT cursor_value FROM saci_source_offsets WHERE source_name = 'prices'",
+            &[],
+        )
+        .await
+        .expect("read the offset row");
+    assert!(stored.is_some(), "the offset was committed");
+
+    let outcome = source
+        .seek(&SeekTarget {
+            unix_ms: 0,
+            position: None,
+        })
+        .await
+        .expect("seek to the origin");
+    assert!(
+        matches!(outcome, SeekOutcome::Rewound { .. }),
+        "{outcome:?}"
+    );
+    let stored = client
+        .query_opt(
+            "SELECT cursor_value FROM saci_source_offsets WHERE source_name = 'prices'",
+            &[],
+        )
+        .await
+        .expect("read the offset row");
+    assert!(stored.is_none(), "the offset row is gone");
+    assert_eq!(
+        ids(&drain(&mut source).await),
+        vec![1, 2, 3, 4, 5],
+        "the table is read again from its first row"
+    );
 }

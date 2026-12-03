@@ -7,6 +7,7 @@
 //! (Marquez, DataHub, Amundsen, OpenLineage collectors).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -277,15 +278,30 @@ pub struct LineageDatasetFacets {
     /// Column-level provenance facet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_lineage: Option<ColumnLineageDatasetFacet>,
-    /// Optional run-time input row statistics.
+}
+
+/// Run-time facets of an input dataset (`inputFacets` in a `RunEvent`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageInputFacets {
+    /// Rows read from this dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_statistics: Option<DatasetStatisticsFacet>,
-    /// Optional run-time output row statistics.
+}
+
+/// Run-time facets of an output dataset (`outputFacets` in a `RunEvent`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageOutputFacets {
+    /// Rows written to this dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_statistics: Option<DatasetStatisticsFacet>,
 }
 
 /// Input or output dataset in an OpenLineage event or lineage graph.
+///
+/// A dataset is identified by `(namespace, name)`: the namespace is the connector's URI
+/// (`kafka://orders`), so two connectors that name their resource alike stay distinct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineageDataset {
@@ -293,9 +309,15 @@ pub struct LineageDataset {
     pub namespace: String,
     /// Dataset identifier.
     pub name: String,
-    /// Dataset facets (`schema`, `dataSource`, `columnLineage`, statistics).
+    /// Dataset facets (`schema`, `dataSource`, `columnLineage`).
     #[serde(default)]
     pub facets: LineageDatasetFacets,
+    /// Input dataset facets (`inputStatistics`), set on `RunEvent` inputs only.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub input_facets: LineageInputFacets,
+    /// Output dataset facets (`outputStatistics`), set on `RunEvent` outputs only.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub output_facets: LineageOutputFacets,
 }
 
 /// OpenLineage run identifier + optional run facets.
@@ -488,6 +510,7 @@ fn build_workflow_lineage_with_config(
     let mut inputs = Vec::with_capacity(workflow.sources.len());
     for src in &workflow.sources {
         let ds_name = dataset_name(&workflow.id, &src.id, &src.connector, &src.config);
+        let ds_ns = connector_uri(&src.connector, &src.config);
         let fields = comp_schemas
             .get(&src.component)
             .cloned()
@@ -502,7 +525,7 @@ fn build_workflow_lineage_with_config(
                 f.name.clone(),
                 (
                     vec![ColumnLineageInputField {
-                        namespace: ns.to_string(),
+                        namespace: ds_ns.clone(),
                         name: ds_name.clone(),
                         field: f.name.clone(),
                     }],
@@ -513,7 +536,7 @@ fn build_workflow_lineage_with_config(
         }
 
         inputs.push(LineageDataset {
-            namespace: ns.to_string(),
+            namespace: ds_ns,
             name: ds_name.clone(),
             facets: LineageDatasetFacets {
                 schema: (!fields.is_empty()).then(|| SchemaDatasetFacet {
@@ -532,6 +555,8 @@ fn build_workflow_lineage_with_config(
                 }),
                 ..Default::default()
             },
+            input_facets: LineageInputFacets::default(),
+            output_facets: LineageOutputFacets::default(),
         });
     }
 
@@ -573,7 +598,7 @@ fn build_workflow_lineage_with_config(
         }
         let col_lineage = build_sink_column_lineage(&sink.component, &fields, &provenance);
         outputs.push(LineageDataset {
-            namespace: ns.to_string(),
+            namespace: connector_uri(&sink.connector, &sink.config),
             name: ds_name,
             facets: LineageDatasetFacets {
                 schema: (!fields.is_empty()).then(|| SchemaDatasetFacet {
@@ -591,8 +616,9 @@ fn build_workflow_lineage_with_config(
                     uri: connector_uri(&sink.connector, &sink.config),
                 }),
                 column_lineage: col_lineage,
-                ..Default::default()
             },
+            input_facets: LineageInputFacets::default(),
+            output_facets: LineageOutputFacets::default(),
         });
     }
 
@@ -1205,6 +1231,9 @@ fn extract_aggregate_refs(val: &ConfigValue) -> Vec<(String, Option<String>, Str
 fn extract_first_paren_arg(expr: &str) -> Option<String> {
     let open = expr.find('(')?;
     let close = expr.rfind(')')?;
+    if close <= open {
+        return None;
+    }
     let inner = expr[open + 1..close].trim();
     if inner == "*" || inner.is_empty() {
         None
@@ -1313,6 +1342,9 @@ enum WorkerMsg {
 pub struct LineageDispatcher {
     inner: Arc<RwLock<LineageInner>>,
     tx: Mutex<Option<mpsc::Sender<WorkerMsg>>>,
+    /// `enabled && emit_on == Pass`, kept current by `update_config` so a runner can skip
+    /// building per-pass row counts while pass events are off.
+    pass_events: AtomicBool,
 }
 
 impl LineageDispatcher {
@@ -1327,6 +1359,7 @@ impl LineageDispatcher {
                 recent_events: VecDeque::new(),
             })),
             tx: Mutex::new(None),
+            pass_events: AtomicBool::new(false),
         }
     }
 
@@ -1352,6 +1385,10 @@ impl LineageDispatcher {
                 }
             }
             guard.config = config.lineage.clone();
+            self.pass_events.store(
+                config.lineage.enabled && config.lineage.emit_on == LineageEmitMode::Pass,
+                Ordering::Relaxed,
+            );
             guard.graphs.clear();
             guard.order.clear();
             for g in graphs {
@@ -1502,6 +1539,14 @@ impl LineageDispatcher {
             .cloned()
     }
 
+    /// Whether `RUNNING` events are emitted per pass: lineage is enabled with
+    /// `emit_on "pass"`. A runner checks this before building the per-node row counts
+    /// [`emit_pass_with_node_rows`](Self::emit_pass_with_node_rows) takes.
+    #[must_use]
+    pub fn wants_pass_events(&self) -> bool {
+        self.pass_events.load(Ordering::Relaxed)
+    }
+
     /// Emit `START` when lineage emission is enabled.
     pub fn emit_start(&self, workflow_id: &str, run_id: &str) {
         self.emit(
@@ -1643,7 +1688,7 @@ impl LineageDispatcher {
                     let count = node_rows
                         .and_then(|map| in_ids.get(idx).and_then(|id| map.get(id)).copied())
                         .unwrap_or(in_rows);
-                    ds.facets.input_statistics = Some(DatasetStatisticsFacet {
+                    ds.input_facets.input_statistics = Some(DatasetStatisticsFacet {
                         producer: PRODUCER_URI.to_string(),
                         schema_url:
                             "https://openlineage.io/spec/facets/1-0-0/InputStatisticsInputDatasetFacet.json"
@@ -1658,7 +1703,7 @@ impl LineageDispatcher {
                     let count = node_rows
                         .and_then(|map| out_ids.get(idx).and_then(|id| map.get(id)).copied())
                         .unwrap_or(out_rows);
-                    ds.facets.output_statistics = Some(DatasetStatisticsFacet {
+                    ds.output_facets.output_statistics = Some(DatasetStatisticsFacet {
                         producer: PRODUCER_URI.to_string(),
                         schema_url:
                             "https://openlineage.io/spec/facets/1-1-1/OutputStatisticsOutputDatasetFacet.json"
@@ -1999,7 +2044,7 @@ workflow "wf" {
         let ev = &events[0];
         assert_eq!(
             ev.inputs[0]
-                .facets
+                .input_facets
                 .input_statistics
                 .as_ref()
                 .unwrap()
@@ -2008,7 +2053,7 @@ workflow "wf" {
         );
         assert_eq!(
             ev.outputs[0]
-                .facets
+                .output_facets
                 .output_statistics
                 .as_ref()
                 .unwrap()
@@ -2017,7 +2062,7 @@ workflow "wf" {
         );
         assert_eq!(
             ev.outputs[1]
-                .facets
+                .output_facets
                 .output_statistics
                 .as_ref()
                 .unwrap()
@@ -2097,8 +2142,8 @@ workflow "w" {{
     link from="in" to="out"
 }}
 "#,
-                in_path.display(),
-                out_path.display()
+                in_path.to_string_lossy().replace('\\', "/"),
+                out_path.to_string_lossy().replace('\\', "/")
             );
             parse(&kdl).unwrap()
         };
@@ -2159,8 +2204,8 @@ workflow "w" {{
     link from="in" to="out"
 }}
 "#,
-                in_path.display(),
-                out_path.display()
+                in_path.to_string_lossy().replace('\\', "/"),
+                out_path.to_string_lossy().replace('\\', "/")
             );
             parse(&kdl).unwrap()
         };
@@ -2196,5 +2241,125 @@ workflow "w" {{
         let in_fields = &updated.inputs[0].facets.schema.as_ref().unwrap().fields;
         assert_eq!(in_fields.len(), 2);
         assert_eq!(in_fields[1].name, "score");
+    }
+
+    #[test]
+    fn aggregate_with_close_paren_before_open_paren_builds_lineage_without_panic() {
+        for spec in ["sum)amount(", "n) count(id"] {
+            assert_eq!(extract_first_paren_arg(spec), None, "{spec}");
+        }
+        let cfg = parse(
+            r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-paren"
+lineage enabled=#true
+workflow "w" {
+    source "in" connector="noop" component="Order" {
+        config {
+            field "amount" type="float64" nullable=#false
+        }
+    }
+    operator "agg" kind="group_by" component="Order" into="Totals" {
+        config keys="amount" {
+            aggregates {
+                total "sum)amount("
+            }
+        }
+    }
+    sink "out" connector="noop" component="Totals"
+    link from="in" to="agg"
+    link from="agg" to="out"
+}
+"#,
+        )
+        .unwrap();
+        let g = build_workflow_lineage(&cfg, &cfg.workflows[0], None);
+        assert_eq!(g.outputs.len(), 1);
+    }
+
+    #[test]
+    fn statistics_serialize_under_input_and_output_facets() {
+        let cfg = parse(
+            r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-facets"
+lineage enabled=#true
+workflow "wf" {
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out"
+}
+"#,
+        )
+        .unwrap();
+        let dispatcher = LineageDispatcher::new(&cfg, None);
+        dispatcher.emit_complete("wf", "run-facets", 7, 6);
+        let ev = serde_json::to_value(&dispatcher.snapshot().recent_events[0]).unwrap();
+        assert_eq!(
+            ev["inputs"][0]["inputFacets"]["inputStatistics"]["rowCount"],
+            7
+        );
+        assert_eq!(
+            ev["outputs"][0]["outputFacets"]["outputStatistics"]["rowCount"],
+            6
+        );
+        assert!(ev["inputs"][0]["facets"]["inputStatistics"].is_null());
+        assert!(ev["outputs"][0]["facets"]["outputStatistics"].is_null());
+        // A graph dataset carries no run-time facets, so neither key is serialized.
+        let graph = serde_json::to_value(dispatcher.workflow_lineage("wf").unwrap()).unwrap();
+        assert!(graph["inputs"][0].get("inputFacets").is_none());
+    }
+
+    #[test]
+    fn datasets_of_different_connectors_with_one_resource_name_differ_in_namespace() {
+        let cfg = parse(
+            r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-identity"
+lineage enabled=#true
+workflow "wf" {
+    source "in" connector="kafka" component="X" {
+        config topic="orders"
+    }
+    sink "out" connector="postgresql" component="X" {
+        config table="orders"
+    }
+    link from="in" to="out"
+}
+"#,
+        )
+        .unwrap();
+        let g = build_workflow_lineage(&cfg, &cfg.workflows[0], None);
+        assert_eq!(g.inputs[0].name, "orders");
+        assert_eq!(g.outputs[0].name, "orders");
+        assert_ne!(g.inputs[0].namespace, g.outputs[0].namespace);
+        assert_eq!(g.namespace, "saci");
+    }
+
+    #[test]
+    fn pass_events_are_wanted_only_when_enabled_with_emit_on_pass() {
+        let mk = |lineage: &str| {
+            parse(&format!(
+                r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-wants"
+{lineage}
+workflow "wf" {{
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out"
+}}
+"#
+            ))
+            .unwrap()
+        };
+        let dispatcher = LineageDispatcher::new(&mk(""), None);
+        assert!(!dispatcher.wants_pass_events());
+        dispatcher.update_config(&mk(r#"lineage enabled=#true"#), None);
+        assert!(!dispatcher.wants_pass_events());
+        dispatcher.update_config(&mk(r#"lineage enabled=#true emit_on="pass""#), None);
+        assert!(dispatcher.wants_pass_events());
+        dispatcher.update_config(&mk(r#"lineage enabled=#false emit_on="pass""#), None);
+        assert!(!dispatcher.wants_pass_events());
     }
 }

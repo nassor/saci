@@ -597,4 +597,30 @@ cluster {{
             .expect("writes");
         assert!(!auto(&off_written), "#false survives a round trip");
     }
+
+    /// The election ceiling is twice the timeout, so a timeout above half of `u64::MAX` is
+    /// refused instead of overflowing it.
+    #[test]
+    fn election_timeout_above_half_of_u64_max_is_refused() {
+        let mut cfg = parse(&minimal_cluster_kdl()).expect("parse");
+        let ServiceMode::Cluster { config } = &mut cfg.mode else {
+            panic!("expected cluster mode");
+        };
+        config.election_timeout_ms = u64::MAX / 2 + 1;
+        let err = cfg.validate().expect_err("too large").to_string();
+        assert!(
+            err.contains("election_timeout_ms") && err.contains("too large"),
+            "{err}"
+        );
+
+        let ServiceMode::Cluster { config } = &mut cfg.mode else {
+            unreachable!("mode did not change")
+        };
+        config.election_timeout_ms = u64::MAX / 2;
+        let err = cfg.validate().expect_err("lease check").to_string();
+        assert!(
+            !err.contains("too large"),
+            "the ceiling itself is allowed by this check: {err}"
+        );
+    }
 }

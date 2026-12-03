@@ -246,6 +246,8 @@ struct Harness {
     addr: String,
     cancel: CancellationToken,
     client: reqwest::Client,
+    /// Each workflow's live stats, in config order: what `GET /status` reads.
+    stats: Vec<Arc<RwLock<WorkflowStats>>>,
 }
 
 impl Harness {
@@ -349,6 +351,7 @@ impl Harness {
             addr,
             cancel,
             client: reqwest::Client::new(),
+            stats: stats.into_iter().map(|(_, live)| live).collect(),
         }
     }
 
@@ -427,6 +430,13 @@ impl Harness {
         body["standalone"][0]["iterations"]
             .as_u64()
             .expect("a standalone workflow reports iterations")
+    }
+
+    /// Forget what workflow `index` last published. A run publishes its own running totals
+    /// after every pass, so once the run being waited for is the only one alive, whatever
+    /// `GET /status` reports afterwards is that run's.
+    async fn forget_stats(&self, index: usize) {
+        *self.stats[index].write().await = WorkflowStats::default();
     }
 
     fn stop(self) {
@@ -832,15 +842,36 @@ async fn a_channel_workflow_is_restartable_and_supports_rebuild_verbs() {
             assert!(bridged_after["runs"].as_u64().unwrap_or(0) >= 3);
             assert!(drain_after["runs"].as_u64().unwrap_or(0) >= 3);
 
+            // `drain` is a standalone run: it reads its source until it reports EOF or the
+            // workflow is stopped, and writes what it read when that pass ends. So the rows
+            // the rebuilt `bridged` run sends reach the file when it finishes and `drain`
+            // sees EOF, not when they arrive.
+            //
+            // Both restarted halves are alive here and the old runs are gone. Forget what
+            // the old `bridged` run published, wait for the new run to move its three rows
+            // into the channel, then stop it: its sink closing is what ends `drain`'s pass.
+            let before = std::fs::read_to_string(&output).unwrap_or_default();
+            let delivered_before = before.lines().filter(|l| l.starts_with("1,")).count();
+            harness.forget_stats(0).await;
+            harness.await_rows(3).await;
+
+            let response = harness.post("/api/workflows/bridged/stop").await;
+            assert!(
+                matches!(response.status().as_u16(), 200 | 202),
+                "stop is accepted: {}",
+                response.status()
+            );
+            harness.await_state("bridged", &["stopped"]).await;
+
             let deadline = Instant::now() + SETTLE_BUDGET;
             loop {
                 let text = std::fs::read_to_string(&output).unwrap_or_default();
-                if text.lines().filter(|l| l.starts_with("1,")).count() >= 2 {
+                if text.lines().filter(|l| l.starts_with("1,")).count() > delivered_before {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "bridge output stopped flowing after dual restart; output:\n{text}"
+                    "the rebuilt bridge delivered nothing after the dual restart; output:\n{text}"
                 );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -1079,11 +1110,19 @@ observability log_level="warn"
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
 
-            let out = std::fs::read_to_string(&output).expect("output csv");
-            assert!(
-                out.contains("1,10.5"),
-                "injected runtime processed CSV rows: {out}"
-            );
+            // The pass that writes the rows can still be under way when the restart settles.
+            let deadline = Instant::now() + SETTLE_BUDGET;
+            loop {
+                let out = std::fs::read_to_string(&output).unwrap_or_default();
+                if out.contains("1,10.5") {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "injected runtime processed CSV rows: {out}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             harness.stop();
         })
         .await;

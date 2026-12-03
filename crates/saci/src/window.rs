@@ -46,7 +46,8 @@ pub enum WindowSpec {
     },
     /// Overlapping fixed-size windows that advance by a slide interval.
     ///
-    /// Each record belongs to `k = ceil(size_ms / slide_ms)` windows.
+    /// Each record belongs to `size_ms / slide_ms` windows, rounded down or
+    /// up depending on where its timestamp sits in the slide interval.
     /// Window boundaries follow the same floor-division alignment as
     /// tumbling windows but with step size `slide_ms` instead of `size_ms`.
     Sliding {
@@ -153,31 +154,46 @@ impl WindowSpec {
 /// size_ms)`.
 ///
 /// Uses true floor division. Standard `/` truncates toward zero, so
-/// `-5 / 3 = -1` where `floor(-5 / 3) = -2`.
+/// `-5 / 3 = -1` where `floor(-5 / 3) = -2`. The subtraction saturates, so a
+/// timestamp at the edge of `i64` does not overflow.
 pub fn tumbling_id(ts: i64, size_ms: i64, offset_ms: i64) -> i64 {
-    (ts - offset_ms).div_euclid(size_ms)
+    ts.saturating_sub(offset_ms).div_euclid(size_ms)
 }
 
-/// The `k = ceil(size_ms / slide_ms)` sliding window ids that contain `ts`.
+/// How many sliding windows can contain one timestamp: `ceil(size_ms /
+/// slide_ms)`. A row falls in this many windows or one fewer, depending on
+/// where its timestamp sits inside the slide interval.
+pub(crate) fn sliding_k(size_ms: i64, slide_ms: i64) -> i64 {
+    (size_ms - 1) / slide_ms + 1
+}
+
+/// The sliding window ids that contain `ts`, newest first: up to
+/// `k = ceil(size_ms / slide_ms)` of them.
 ///
 /// Each window of a sliding specification is identified by the tumbling
-/// window id computed with step size `slide_ms`:
+/// window id computed with step size `slide_ms`, and window `id` covers
+/// `[id * slide_ms + offset_ms, id * slide_ms + offset_ms + size_ms)`:
 ///
 /// ```text
 /// window_id[j] = tumbling_id(ts - j * slide_ms, slide_ms, offset_ms)
-///                for j in 0..k
+///                for j in 0..k, kept when the window contains ts
 /// ```
 ///
-/// Yields exactly `k` ids, newest first. The caller must ensure
-/// `slide_ms > 0`.
+/// When `size_ms` is a multiple of `slide_ms` every candidate contains `ts`.
+/// Otherwise the oldest candidate may start more than `size_ms` before `ts`
+/// and is skipped. The caller must ensure `slide_ms > 0`.
 pub fn sliding_ids(
     ts: i64,
     size_ms: i64,
     slide_ms: i64,
     offset_ms: i64,
 ) -> impl Iterator<Item = i64> {
-    let k = (size_ms + slide_ms - 1) / slide_ms;
-    (0..k).map(move |j| tumbling_id(ts - j * slide_ms, slide_ms, offset_ms))
+    let newest = tumbling_id(ts, slide_ms, offset_ms);
+    (0..sliding_k(size_ms, slide_ms))
+        .map(move |j| newest.saturating_sub(j))
+        .filter(move |&id| {
+            ts.saturating_sub(id.saturating_mul(slide_ms).saturating_add(offset_ms)) < size_ms
+        })
 }
 
 #[cfg(test)]
@@ -246,10 +262,26 @@ mod tests {
         assert_eq!(ids(-3, 10, 5, 0), [-1, -2]);
     }
 
-    /// Non-divisible size/slide: k rounds up correctly.
+    /// Non-divisible size/slide: only the windows that contain the timestamp
+    /// are yielded, so a row falls in ⌊size/slide⌋ or ⌈size/slide⌉ of them.
     #[test]
     fn test_assign_sliding_non_divisible_ceil() {
-        assert_eq!(ids(5, 7, 3, 0).len(), 3);
+        // Windows of [3i, 3i + 7): ts=5 is in id 1 ([3, 10)) and id 0 ([0, 7)),
+        // not in id -1 ([-3, 4)).
+        assert_eq!(ids(5, 7, 3, 0), [1, 0]);
+        // ts=6 is in ids 2, 1 and 0.
+        assert_eq!(ids(6, 7, 3, 0), [2, 1, 0]);
+        assert_eq!(sliding_k(7, 3), 3);
+        assert_eq!(sliding_k(10, 5), 2);
+        assert_eq!(sliding_k(5, 5), 1);
+    }
+
+    /// Window arithmetic saturates instead of overflowing.
+    #[test]
+    fn tumbling_and_sliding_ids_do_not_overflow_at_the_extremes() {
+        assert_eq!(tumbling_id(i64::MAX, 10, -10), i64::MAX.div_euclid(10));
+        assert_eq!(tumbling_id(i64::MIN, 10, 10), i64::MIN.div_euclid(10));
+        assert!(sliding_ids(i64::MAX, 10, 5, -10).count() <= 2);
     }
 
     #[test]

@@ -219,8 +219,8 @@ peer surfaces as `TcpSink: cannot connect to {peer}`. One connection then serves
 lifetime, so a peer that goes away mid-run fails every later write on that socket.
 
 A clean close between frames is a normal disconnect, and the sink's own shutdown closes its write
-half that way. Both halves accept an optional `tls` block for TLS or mutual TLS via `rustls` (30
-seconds for incoming server handshakes); see
+half that way. Both halves accept an optional `tls` block for TLS or mutual TLS via `rustls`.
+Every TLS handshake, the listener's and the sink's dial, is bounded at 30 seconds; see
 [Encryption and TLS](@/service/config/encryption.md).
 
 ## Every key

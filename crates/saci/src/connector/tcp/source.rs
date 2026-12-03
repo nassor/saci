@@ -245,7 +245,7 @@ async fn read_connection<S: AsyncRead + Unpin>(
     skip_corrupt: Arc<AtomicBool>,
     corrupt: Arc<Mutex<Vec<CorruptRecord>>>,
 ) {
-    let mut decoder = match codec.open_message_decoder(schema) {
+    let mut decoder = match codec.open_message_decoder(Arc::clone(&schema)) {
         Ok(mut decoder) => {
             decoder.set_skip_corrupt(skip_corrupt.load(Ordering::Relaxed));
             decoder
@@ -301,10 +301,22 @@ async fn read_connection<S: AsyncRead + Unpin>(
         decoder.set_skip_corrupt(skip_corrupt.load(Ordering::Relaxed));
         let decoded = decoder.push(&frame).and_then(|()| decoder.flush());
         let drained = decoder.drain_corrupt();
-        if !drained.is_empty()
-            && let Ok(mut guard) = corrupt.lock()
-        {
+        let had_corrupt = !drained.is_empty();
+        if had_corrupt && let Ok(mut guard) = corrupt.lock() {
             guard.extend(drained);
+        }
+        // The runner drains `corrupt` only after `next_batch` returns, so a
+        // frame that yielded isolated records and no batch wakes it with an
+        // empty one, or they would pile up until the next valid frame.
+        // Runners skip a batch of no rows.
+        if had_corrupt
+            && !matches!(decoded, Ok(Some(_)))
+            && tx
+                .send(RecordBatch::new_empty(Arc::clone(&schema)))
+                .await
+                .is_err()
+        {
+            return;
         }
         let batch = match decoded {
             Ok(Some(batch)) => batch,
@@ -519,5 +531,97 @@ mod tests {
             );
         }
         let _client = writer.await.expect("writer task");
+    }
+
+    /// A decoder that, once told to skip, isolates every payload as corrupt
+    /// and yields no rows: a frame in the wrong format, as a format with
+    /// per-record recovery reports it.
+    struct RejectingDecoder {
+        skip: bool,
+        corrupt: Vec<CorruptRecord>,
+    }
+
+    impl crate::codec::MessageDecoder for RejectingDecoder {
+        fn push(&mut self, payload: &[u8]) -> Result<(), SaciError> {
+            if !self.skip {
+                return Err(SaciError::generic("rejected"));
+            }
+            self.corrupt.push(CorruptRecord {
+                format: "rejecting-test",
+                payload: payload.to_vec(),
+                error: "rejected".to_string(),
+            });
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            Ok(None)
+        }
+
+        fn set_skip_corrupt(&mut self, skip: bool) {
+            self.skip = skip;
+        }
+
+        fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
+            std::mem::take(&mut self.corrupt)
+        }
+    }
+
+    struct RejectingCodec;
+
+    impl Codec for RejectingCodec {
+        fn format(&self) -> &'static str {
+            "rejecting-test"
+        }
+
+        fn open_message_decoder(
+            &self,
+            _schema: Arc<Schema>,
+        ) -> Result<Box<dyn crate::codec::MessageDecoder>, SaciError> {
+            Ok(Box::new(RejectingDecoder {
+                skip: false,
+                corrupt: Vec::new(),
+            }))
+        }
+
+        fn message_shape(&self) -> Option<crate::codec::MessageShape> {
+            Some(crate::codec::MessageShape::PerBatch)
+        }
+    }
+
+    /// The runner drains corrupt records only after `next_batch` returns, so a
+    /// frame that isolates a record and yields no rows must still wake it, with
+    /// a batch of no rows, or the record waits for the next valid frame.
+    #[tokio::test]
+    async fn a_frame_isolated_as_corrupt_wakes_the_runner_with_an_empty_batch() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut src = TcpSource::new(
+            TcpSourceConfig::new("127.0.0.1:0"),
+            test_schema(),
+            Arc::new(RejectingCodec),
+        )
+        .expect("bind");
+        src.set_skip_corrupt(true);
+        let mut client = TcpStream::connect(src.local_addr())
+            .await
+            .expect("the listen backlog takes the dial");
+        let payload = b"not a frame the format reads";
+        client
+            .write_all(&u32::try_from(payload.len()).expect("fits").to_be_bytes())
+            .await
+            .expect("header");
+        client.write_all(payload).await.expect("payload");
+        client.flush().await.expect("flush");
+
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(5), src.next_batch())
+            .await
+            .expect("a corrupt-only frame must wake next_batch")
+            .expect("next_batch")
+            .expect("a wake batch");
+        assert_eq!(woken.num_rows(), 0);
+        let corrupt = src.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, payload);
     }
 }

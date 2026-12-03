@@ -167,10 +167,10 @@ window kind="sliding" size_ms=60000 slide_ms=15000 time_field="timestamp_ms" all
 }
 ```
 
-`size_ms` is an exact multiple of `slide_ms`, which keeps a row in exactly
-four distinct windows. When it is not a multiple, the window ids of one
-timestamp repeat. Every key of the block is listed under
-[Every key](@/service/processors/windowing/_index.md#every-key).
+`size_ms` need not be a multiple of `slide_ms`. A row is counted only in the windows that contain
+it, which is `size_ms / slide_ms` of them when that divides evenly, and otherwise the
+whole number below or above it, never a window that ends before the row. Every key of the block is
+listed under [Every key](@/service/processors/windowing/_index.md#every-key).
 
 ## Declarative sliding window (no artifact)
 

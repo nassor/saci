@@ -126,8 +126,8 @@ clickhouse    = { version = "0.15.3", default-features = false, features = ["lz4
 #
 # `default-features = false` is what keeps `tonic` out: the crate's `full`
 # default turns on `gen-tonic`, whose gRPC transport this workspace has no use
-# for. `gen-tonic-messages` is the prost-only half of that pair. `metrics`
-# generates the metric signal's types and nothing else (no trace, no logs), and
+# for. `gen-tonic-messages` is the prost-only half of that pair. `metrics`,
+# `logs` and `trace` generate the three signals the otlp connectors carry, and
 # `with-serde` derives the JSON encoding the OTLP/HTTP half speaks, with the
 # spec's own conversions for 64-bit integers, `bytesValue` and trace ids.
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["metrics", "logs", "trace", "gen-tonic-messages", "with-serde"] }

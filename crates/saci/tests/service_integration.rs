@@ -272,6 +272,22 @@ fn probe_client() -> reqwest::Client {
         .expect("build the probe client")
 }
 
+/// A client for the requests that answer only once the service has done the work, a
+/// backfill's whole run or a reload's rebuild, and that no loop retries.
+///
+/// Such a request takes as long as the machine lets the service work, so it gets
+/// [`STARTUP_BUDGET`] like every other wait here. [`probe_client`]'s 500 ms suits a poll,
+/// where a miss costs one more attempt, and fails a request nothing repeats: a synchronous
+/// `POST` answered after half a second on an oversubscribed runner is slow, not wrong.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+fn control_client() -> reqwest::Client {
+    saci::service::install_ring_provider();
+    reqwest::Client::builder()
+        .timeout(STARTUP_BUDGET)
+        .build()
+        .expect("build the control client")
+}
+
 /// Lock through a poisoned mutex: a panicking reader thread must not make the
 /// child's output unreadable, which is exactly when it is wanted.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -604,35 +620,27 @@ async fn test_backfill_and_cursor_endpoints_and_cli() {
     let redb_path = dir.path().join("state.redb");
     {
         let state = RedbStateClient::open(&redb_path).expect("open redb");
+        // Cursor writes keep the current row only; history is the periodic checkpoint.
+        let first = SourceCursorMeta {
+            items_processed: 10,
+            last_batch_at_ms: 1_000,
+        };
+        let second = SourceCursorMeta {
+            items_processed: 25,
+            last_batch_at_ms: 2_000,
+        };
         state
-            .save_source_cursor(
-                "orders",
-                "src_in",
-                SourceCursorMeta {
-                    items_processed: 10,
-                    last_batch_at_ms: 1_000,
-                },
-            )
+            .save_checkpoint("orders", 1_000, &[("src_in", first, None)], &[])
             .await
-            .expect("save cursor 1");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let t_mid = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+            .expect("save checkpoint 1");
         state
-            .save_source_cursor(
-                "orders",
-                "src_in",
-                SourceCursorMeta {
-                    items_processed: 25,
-                    last_batch_at_ms: 2_000,
-                },
-            )
+            .save_checkpoint("orders", 2_000, &[("src_in", second, None)], &[])
             .await
-            .expect("save cursor 2");
-        assert!(t_mid > 0);
+            .expect("save checkpoint 2");
+        state
+            .save_source_cursor("orders", "src_in", second)
+            .await
+            .expect("save current cursor");
     }
 
     let kdl = format!(
@@ -683,7 +691,7 @@ observability log_level="warn"
         .await
         .expect("service starts");
 
-    let client = probe_client();
+    let client = control_client();
     // 1. Trigger parameterized time-windowed backfill over HTTP.
     let bf_resp = client
         .post(service.url("/api/workflows/orders/backfill"))
@@ -731,6 +739,9 @@ observability log_level="warn"
     assert_eq!(reset_resp.status(), 200);
     let reset_json: serde_json::Value = reset_resp.json().await.expect("reset JSON");
     assert_eq!(reset_json["cursors"][0]["items_processed"], 10);
+    // The reset queues a seek per source; the live runner applies it after the restart.
+    assert_eq!(reset_json["seeks"][0]["source"], "src_in");
+    assert_eq!(reset_json["seeks"][0]["state"], "pending");
 
     // Also verify `saci-service cursor list`, `cursor reset`, and `backfill --local` CLI subcommands.
     let cli_out = std::process::Command::new(BIN)
@@ -831,7 +842,7 @@ observability log_level="warn" {{
         .await
         .expect("service starts");
 
-    let client = probe_client();
+    let client = control_client();
     // 1. Failing pre-build on an added workflow returns 400 and keeps base intact.
     let broken_kdl = format!(
         r#"
@@ -1062,7 +1073,7 @@ observability log_level="warn" {{
         .await
         .expect("service starts");
 
-    let client = probe_client();
+    let client = control_client();
     let topo1: serde_json::Value = client
         .get(service.url("/api/topology"))
         .send()
@@ -1243,4 +1254,539 @@ observability log_level="warn" {{
 
     service.terminate();
     service.wait_exit(SHUTDOWN_BUDGET);
+}
+
+/// The CSV file workflow the lifecycle tests below share: `source_file` is read, and
+/// `base_out.csv` is truncated on open, so a second sink on that path is an exclusive clash.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+fn base_workflow_kdl(d: &str, source_file: &str, control: bool) -> String {
+    format!(
+        r#"
+mode "standalone"
+node id=1 name="lifecycle-node" data_dir="{d}"
+run "continuous"
+
+workflow "base" {{
+    codec "base_csv" format="csv" {{ config has_headers=#true }}
+    source "base_in" connector="file" component="Order" codec="base_csv" {{
+        config {{
+            path "{d}/{source_file}"
+            field "id" type="int64" nullable=#false
+            field "total" type="float64" nullable=#false
+        }}
+    }}
+    sink "base_out" connector="file" component="Order" codec="base_csv" {{
+        config {{
+            path "{d}/base_out.csv"
+            truncate #true
+            field "id" type="int64" nullable=#false
+            field "total" type="float64" nullable=#false
+        }}
+    }}
+    link from="base_in" to="base_out"
+}}
+
+http bind="127.0.0.1:0" control=#{control}
+observability log_level="warn"
+"#
+    )
+}
+
+/// `(state, runs)` of workflow `id` from `GET /api/workflows/{id}`.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+async fn workflow_state(
+    client: &reqwest::Client,
+    service: &Service,
+    id: &str,
+) -> Option<(String, u64)> {
+    let resp = client
+        .get(service.url(&format!("/api/workflows/{id}")))
+        .send()
+        .await
+        .ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    Some((json["state"].as_str()?.to_string(), json["runs"].as_u64()?))
+}
+
+/// Poll until workflow `id` is `running` with at least `runs` runs.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+async fn wait_running(client: &reqwest::Client, service: &Service, id: &str, runs: u64) -> u64 {
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    loop {
+        if let Some((state, seen)) = workflow_state(client, service, id).await
+            && state == "running"
+            && seen >= runs
+        {
+            return seen;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workflow '{id}' never reached running with {runs} runs{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A reload whose changed workflow does not build must not take it down: the old definition
+/// stops only because its sink target is exclusive, and it is restarted when the new one
+/// fails to build. The reload is refused, and `current_config` is unchanged, so the same
+/// reload is refused again instead of being reported as a no-op.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+#[tokio::test]
+async fn reload_with_a_broken_changed_workflow_keeps_it_running() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let d = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(dir.path().join("orders.csv"), "id,total\n1,10.0\n").expect("write csv");
+    let cfg_path = dir.path().join("service.kdl");
+    std::fs::write(&cfg_path, base_workflow_kdl(&d, "orders.csv", true)).expect("write v1");
+
+    let mut service = Service::spawn(&cfg_path);
+    let health_url = service.url("/health");
+    service
+        .poll_until_200(&health_url, STARTUP_BUDGET)
+        .await
+        .expect("service starts");
+    let client = probe_client();
+    let control = control_client();
+    wait_running(&client, &service, "base", 1).await;
+
+    let broken = base_workflow_kdl(&d, "missing.csv", true);
+    let refused = control
+        .post(service.url("/api/reload"))
+        .body(broken.clone())
+        .send()
+        .await
+        .expect("POST broken reload");
+    assert_eq!(refused.status(), 400);
+    let body = refused.text().await.expect("reload error body");
+    assert!(
+        body.contains("base"),
+        "the refusal names the workflow: {body}"
+    );
+
+    // The stop was for the exclusive sink target: the previous definition runs again.
+    let runs = wait_running(&client, &service, "base", 2).await;
+    assert_eq!(runs, 2, "stopped once for the swap, restarted once");
+
+    let again = control
+        .post(service.url("/api/reload"))
+        .body(broken)
+        .send()
+        .await
+        .expect("POST the same broken reload");
+    assert_eq!(
+        again.status(),
+        400,
+        "the broken definition was not adopted as the current one"
+    );
+    wait_running(&client, &service, "base", 3).await;
+
+    service.terminate();
+    service.wait_exit(SHUTDOWN_BUDGET);
+}
+
+/// With the control plane off there is no supervisor to restart a workflow, so the reload
+/// itself has to leave it running: a broken file on SIGHUP is refused, logged, and the old
+/// definition keeps counting iterations.
+#[cfg(all(unix, feature = "connector-file", feature = "codec-csv"))]
+#[tokio::test]
+async fn sighup_with_a_broken_changed_workflow_and_control_off_keeps_it_running() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let d = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(dir.path().join("orders.csv"), "id,total\n1,10.0\n").expect("write csv");
+    let cfg_path = dir.path().join("service.kdl");
+    std::fs::write(&cfg_path, base_workflow_kdl(&d, "orders.csv", false)).expect("write v1");
+
+    let mut service = Service::spawn(&cfg_path);
+    let health_url = service.url("/health");
+    service
+        .poll_until_200(&health_url, STARTUP_BUDGET)
+        .await
+        .expect("service starts");
+    let client = probe_client();
+
+    async fn iterations(client: &reqwest::Client, service: &Service) -> Option<u64> {
+        let json: serde_json::Value = client
+            .get(service.url("/status"))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        json["standalone"][0]["iterations"].as_u64()
+    }
+
+    // The SIGHUP handler is installed before the workflows are polled, so a workflow that
+    // has iterated proves a signal will be handled instead of killing the process.
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    while iterations(&client, &service).await < Some(1) {
+        assert!(
+            Instant::now() < deadline,
+            "the workflow never iterated{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::write(&cfg_path, base_workflow_kdl(&d, "missing.csv", false)).expect("write broken");
+    let pid = service.child.id().to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .expect("send SIGHUP");
+    assert!(status.success(), "kill -HUP succeeded");
+
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    while !service
+        .diagnostics()
+        .contains("SIGHUP configuration reload failed")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the failed reload was never logged{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    service
+        .poll_until_200(&health_url, STARTUP_BUDGET)
+        .await
+        .expect("the service still answers");
+
+    // Before the fix the old runner was gone and this counter froze. A restarted runner starts
+    // its count again, so liveness is the counter changing between samples, not rising past
+    // the one taken first.
+    let mut last = iterations(&client, &service)
+        .await
+        .expect("a standalone workflow is reported");
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    loop {
+        let now = iterations(&client, &service).await;
+        if now.is_some() && now != Some(last) {
+            break;
+        }
+        last = now.unwrap_or(last);
+        assert!(
+            Instant::now() < deadline,
+            "the workflow stopped iterating after the refused reload{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    service.terminate();
+    service.wait_exit(SHUTDOWN_BUDGET);
+}
+
+/// A backfill whose sink opens the very path the live workflow's sink holds is refused with
+/// 409 before anything is truncated; with its own target it runs, and the live output is
+/// untouched.
+#[cfg(all(
+    feature = "connector-file",
+    feature = "codec-csv",
+    feature = "connector-redb"
+))]
+#[tokio::test]
+async fn backfill_with_an_unparameterized_sink_is_refused() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let d = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        dir.path().join("events.csv"),
+        "id,ts\n1,2025-01-15T00:00:00Z\n2,2025-02-05T12:00:00Z\n3,2025-03-01T00:00:00Z\n",
+    )
+    .expect("write input csv");
+    let kdl = format!(
+        r#"
+mode "standalone"
+node id=1 name="backfill-conflict-node" data_dir="{d}"
+run "continuous"
+
+variables {{
+    OUT_TAG "live"
+}}
+
+store "redb" path="{d}/state.redb" batch_resume=#true
+
+workflow "orders" {{
+    codec "csv_fmt" format="csv" {{
+        config has_headers=#true
+    }}
+    source "src_in" connector="file" component="Event" codec="csv_fmt" {{
+        config {{
+            path "{d}/events.csv"
+            field "id" type="int64" nullable=#false
+            field "ts" type="utf8" nullable=#false
+        }}
+    }}
+    sink "dst_out" connector="file" component="Event" codec="csv_fmt" {{
+        config {{
+            path "{d}/events_${{OUT_TAG}}.csv"
+            truncate #true
+            field "id" type="int64" nullable=#false
+            field "ts" type="utf8" nullable=#false
+        }}
+    }}
+    link from="src_in" to="dst_out"
+}}
+
+http bind="127.0.0.1:0" control=#true
+observability log_level="warn"
+"#
+    );
+    let cfg_path = dir.path().join("service.kdl");
+    std::fs::write(&cfg_path, &kdl).expect("write config");
+
+    let mut service = Service::spawn(&cfg_path);
+    let health_url = service.url("/health");
+    service
+        .poll_until_200(&health_url, STARTUP_BUDGET)
+        .await
+        .expect("service starts");
+    let probe = probe_client();
+    // Both requests below answer only once the service has done the work, so they get the
+    // client bounded by the startup budget, not the polling client's 500 ms.
+    let client = control_client();
+
+    // The live workflow has finished a pass and written every row before the backfill is
+    // attempted: `iterations` counts passes that are over, so no write of the first one, its
+    // sink sync and checkpoint included, is still to come.
+    async fn iterations(client: &reqwest::Client, service: &Service) -> Option<u64> {
+        let json: serde_json::Value = client
+            .get(service.url("/status"))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        json["standalone"][0]["iterations"].as_u64()
+    }
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    while iterations(&probe, &service).await < Some(1) {
+        assert!(
+            Instant::now() < deadline,
+            "the live workflow never finished a pass{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let live_out = dir.path().join("events_live.csv");
+    let before = loop {
+        let text = std::fs::read_to_string(&live_out).unwrap_or_default();
+        // The record terminator belongs to the last row: a snapshot short of it would
+        // differ from the settled file.
+        if text.contains("3,2025-03-01T00:00:00Z\n") {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the live workflow never wrote its rows{}",
+            service.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let window = serde_json::json!({
+        "start_date": "2025-02-01T00:00:00Z",
+        "end_date": "2025-02-10T23:59:59Z",
+        "time_field": "ts"
+    });
+    let refused = client
+        .post(service.url("/api/workflows/orders/backfill"))
+        .json(&window)
+        .send()
+        .await
+        .expect("POST backfill without a param");
+    assert_eq!(refused.status(), 409);
+    let body = refused.text().await.expect("refusal body");
+    assert!(
+        body.contains("dst_out"),
+        "the refusal names the sink: {body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&live_out).expect("live output"),
+        before,
+        "the refused backfill did not touch the live sink's file"
+    );
+
+    let mut request = window;
+    request["params"] = serde_json::json!({ "OUT_TAG": "bf1" });
+    let accepted = client
+        .post(service.url("/api/workflows/orders/backfill"))
+        .json(&request)
+        .send()
+        .await
+        .expect("POST backfill with its own target");
+    assert_eq!(accepted.status(), 200);
+    let bf_out = std::fs::read_to_string(dir.path().join("events_bf1.csv")).expect("bf1 output");
+    assert!(bf_out.contains("2,2025-02-05T12:00:00Z"), "got: {bf_out}");
+    assert_eq!(
+        std::fs::read_to_string(&live_out).expect("live output"),
+        before,
+        "the backfill left the live output alone"
+    );
+
+    service.terminate();
+    service.wait_exit(SHUTDOWN_BUDGET);
+}
+
+/// A tiny webhook receiver: every request body it sees, in order.
+#[cfg(all(
+    feature = "connector-file",
+    feature = "codec-csv",
+    feature = "connector-redb"
+))]
+fn spawn_webhook_receiver() -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the webhook receiver");
+    let addr = listener.local_addr().expect("receiver address").to_string();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bodies);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let body_start = loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                if read == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + length {
+                        break Some(end + 4);
+                    }
+                }
+            };
+            if let Some(start) = body_start {
+                lock(&sink).push(String::from_utf8_lossy(&buf[start..]).into_owned());
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (addr, bodies)
+}
+
+/// With the control plane off the workflow's failure ends the process, and the alert it
+/// raised is delivered before the process exits rather than dropped with its queue.
+#[cfg(all(
+    feature = "connector-file",
+    feature = "codec-csv",
+    feature = "connector-redb"
+))]
+#[tokio::test]
+async fn a_failed_workflow_alerts_with_control_off() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let d = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(dir.path().join("orders.csv"), "id,total\n1,10.0\n").expect("write csv");
+
+    // A stream-mode runner refuses to start on a cursor it cannot decode: the workflow builds,
+    // then fails as it starts.
+    {
+        let db = redb::Database::create(dir.path().join("state.redb")).expect("create state");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let cursors: redb::TableDefinition<&str, &[u8]> =
+                redb::TableDefinition::new("saci_cursors");
+            let mut table = txn.open_table(cursors).expect("open cursors");
+            table
+                .insert("doomed/src_in", &b""[..])
+                .expect("write an undecodable cursor");
+        }
+        txn.commit().expect("commit");
+    }
+
+    let (hook, bodies) = spawn_webhook_receiver();
+    let kdl = format!(
+        r#"
+mode "standalone"
+node id=1 name="alert-node" data_dir="{d}"
+run "stream"
+
+store "redb" path="{d}/state.redb"
+
+alerts {{
+    webhook "hook" url="http://{hook}/alert" {{
+        events "workflow_failed"
+    }}
+}}
+
+workflow "doomed" {{
+    codec "csv_fmt" format="csv" {{ config has_headers=#true }}
+    source "src_in" connector="file" component="Order" codec="csv_fmt" {{
+        config {{
+            path "{d}/orders.csv"
+            field "id" type="int64" nullable=#false
+            field "total" type="float64" nullable=#false
+        }}
+    }}
+    sink "dst_out" connector="file" component="Order" codec="csv_fmt" {{
+        config {{
+            path "{d}/out.csv"
+            truncate #true
+            field "id" type="int64" nullable=#false
+            field "total" type="float64" nullable=#false
+        }}
+    }}
+    link from="src_in" to="dst_out"
+}}
+
+http bind="127.0.0.1:0" control=#false
+observability log_level="warn"
+"#
+    );
+    let cfg_path = dir.path().join("service.kdl");
+    std::fs::write(&cfg_path, &kdl).expect("write config");
+
+    let stderr = NamedTempFile::new().expect("tempfile for stderr");
+    let mut child = std::process::Command::new(BIN)
+        .arg("serve")
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr.reopen().expect("reopen")))
+        .spawn()
+        .expect("spawn saci-service");
+    let deadline = Instant::now() + STARTUP_BUDGET;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!(
+                "the service did not exit after its workflow failed: {}",
+                std::fs::read_to_string(stderr.path()).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let log = std::fs::read_to_string(stderr.path()).unwrap_or_default();
+    assert!(!status.success(), "a failed workflow exits non-zero: {log}");
+    let bodies = lock(&bodies);
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("workflow_failed") && b.contains("doomed")),
+        "the webhook received the workflow_failed event before the process exited: {bodies:?}\n{log}"
+    );
 }

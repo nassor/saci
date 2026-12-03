@@ -1,34 +1,119 @@
 //! Chunked authenticated stream encryption and decryption for byte-stream codecs.
+//!
+//! A stream is a 25-byte header, `SACS`(4) | version `2`(1) | chunk_size u32
+//! BE(4) | stream_id(16 random bytes), then one frame per chunk: a u32 BE
+//! prefix whose bit 31 marks the final chunk and whose low 31 bits give the
+//! envelope length, then the sealed envelope. Chunk `i` is sealed against
+//! `b"saci:chunk:"` | header | `i` u64 BE | final byte, so a chunk is valid only
+//! at its own index, in its own stream, with its own finality.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
-use crate::crypto::envelope::Cipher;
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+use crate::crypto::envelope::{Cipher, MAX_ENVELOPE_OVERHEAD, Sealer};
 use crate::error::SaciError;
 
 /// Stream magic header.
 const STREAM_MAGIC: [u8; 4] = *b"SACS";
 /// Stream format version.
-const STREAM_VERSION: u8 = 1;
+const STREAM_VERSION: u8 = 2;
+/// Length of the random per-stream id.
+const STREAM_ID_LEN: usize = 16;
+/// Stream header length: magic(4) + version(1) + chunk_size(4) + stream_id(16).
+const HEADER_LEN: usize = 4 + 1 + 4 + STREAM_ID_LEN;
 /// Default plaintext chunk size (64 KiB).
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 /// Maximum allowed chunk frame size (64 MiB) to guard against corrupt length prefixes.
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Largest plaintext chunk whose sealed envelope still fits [`MAX_FRAME_LEN`].
+const MAX_CHUNK_LEN: usize = MAX_FRAME_LEN - MAX_ENVELOPE_OVERHEAD;
+/// Bit 31 of a frame's length prefix: set on the final chunk of a stream.
+const FINAL_FLAG: u32 = 1 << 31;
+
+type Header = [u8; HEADER_LEN];
 
 /// Streaming AEAD writer that frames plaintext into indexed, authenticated chunks.
 ///
 /// Each chunk binds `(header, chunk_index: u64, is_final: u8)` into its AEAD
-/// AAD so header tampering, chunk reordering, duplication, or silent stream
-/// truncation is detected on decryption.
+/// AAD, and the header carries a random stream id, so header tampering, chunk
+/// reordering, duplication, a chunk spliced in from another stream, or silent
+/// stream truncation is detected on decryption.
+///
+/// The key is resolved, and the header written, with the first chunk, so a
+/// key provider or random generator failure surfaces as that write's error.
 pub struct EncryptingWriter<W: Write + Send> {
+    out: ChunkWriter<W>,
+    chunk_size: usize,
+    buf: Vec<u8>,
+    finished: bool,
+}
+
+/// The sealed side of an [`EncryptingWriter`]: everything a chunk needs once
+/// its plaintext is in hand.
+struct ChunkWriter<W> {
     inner: W,
     cipher: Arc<Cipher>,
     chunk_size: usize,
-    header: [u8; 9],
-    buf: Vec<u8>,
+    /// `None` until the first chunk starts the stream.
+    stream: Option<StreamState>,
+    /// One frame at a time, reused: length prefix, then envelope.
+    frame: Vec<u8>,
     chunk_index: u64,
-    header_written: bool,
-    finished: bool,
+}
+
+struct StreamState {
+    header: Header,
+    sealer: Sealer,
+}
+
+impl<W: Write> ChunkWriter<W> {
+    /// Draw the stream id and sealer, and write the header.
+    fn start(&mut self) -> std::io::Result<()> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        let sealer = self
+            .cipher
+            .sealer()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut header = [0u8; HEADER_LEN];
+        header[..4].copy_from_slice(&STREAM_MAGIC);
+        header[4] = STREAM_VERSION;
+        // `chunk_size` is at most `MAX_CHUNK_LEN`, so it always fits a u32.
+        header[5..9].copy_from_slice(&(self.chunk_size as u32).to_be_bytes());
+        SystemRandom::new()
+            .fill(&mut header[9..])
+            .map_err(|_| std::io::Error::other("crypto: OS random number generator failed"))?;
+        self.inner.write_all(&header)?;
+        self.stream = Some(StreamState { header, sealer });
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, data: &[u8], is_final: bool) -> std::io::Result<()> {
+        self.start()?;
+        let Some(state) = self.stream.as_mut() else {
+            return Err(std::io::Error::other("encrypted stream was not started"));
+        };
+        let aad = chunk_aad(&state.header, self.chunk_index, is_final);
+        self.frame.clear();
+        self.frame.extend_from_slice(&[0; 4]);
+        state
+            .sealer
+            .seal_into(data, &aad, &mut self.frame)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let envelope_len = self.frame.len() - 4;
+        debug_assert!(envelope_len <= MAX_FRAME_LEN);
+        let prefix = envelope_len as u32 | if is_final { FINAL_FLAG } else { 0 };
+        self.frame[..4].copy_from_slice(&prefix.to_be_bytes());
+        self.inner.write_all(&self.frame)?;
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("encrypted stream chunk index overflow"))?;
+        Ok(())
+    }
 }
 
 impl<W: Write + Send> EncryptingWriter<W> {
@@ -37,51 +122,25 @@ impl<W: Write + Send> EncryptingWriter<W> {
         Self::with_chunk_size(inner, cipher, DEFAULT_CHUNK_SIZE)
     }
 
-    /// Wrap `inner` with an explicit plaintext `chunk_size` (clamped to `1..=MAX_FRAME_LEN`).
+    /// Wrap `inner` with an explicit plaintext `chunk_size`.
+    ///
+    /// The size is clamped to `1..=` the largest plaintext whose sealed chunk
+    /// still fits a 64 MiB frame, which is what a reader accepts.
     pub fn with_chunk_size(inner: W, cipher: Arc<Cipher>, chunk_size: usize) -> Self {
-        let chunk_size = chunk_size.clamp(1, MAX_FRAME_LEN);
-        let mut header = [0u8; 9];
-        header[..4].copy_from_slice(&STREAM_MAGIC);
-        header[4] = STREAM_VERSION;
-        let cap = u32::try_from(chunk_size).unwrap_or(MAX_FRAME_LEN as u32);
-        header[5..9].copy_from_slice(&cap.to_be_bytes());
+        let chunk_size = chunk_size.clamp(1, MAX_CHUNK_LEN);
         Self {
-            inner,
-            cipher,
+            out: ChunkWriter {
+                inner,
+                cipher,
+                chunk_size,
+                stream: None,
+                frame: Vec::new(),
+                chunk_index: 0,
+            },
             chunk_size,
-            header,
             buf: Vec::with_capacity(chunk_size),
-            chunk_index: 0,
-            header_written: false,
             finished: false,
         }
-    }
-
-    fn ensure_header(&mut self) -> std::io::Result<()> {
-        if self.header_written {
-            return Ok(());
-        }
-        self.inner.write_all(&self.header)?;
-        self.header_written = true;
-        Ok(())
-    }
-
-    fn write_chunk(&mut self, data: &[u8], is_final: bool) -> std::io::Result<()> {
-        self.ensure_header()?;
-        let aad = chunk_aad(&self.header, self.chunk_index, is_final);
-        let env = self
-            .cipher
-            .encrypt(data, &aad)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let frame_len = u32::try_from(env.len())
-            .map_err(|_| std::io::Error::other("encrypted chunk exceeds u32 length"))?;
-        self.inner.write_all(&frame_len.to_be_bytes())?;
-        self.inner.write_all(&env)?;
-        self.chunk_index = self
-            .chunk_index
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("encrypted stream chunk index overflow"))?;
-        Ok(())
     }
 
     /// Flush any buffered plaintext as a non-final encrypted chunk and flush `inner`.
@@ -90,10 +149,10 @@ impl<W: Write + Send> EncryptingWriter<W> {
             return Ok(());
         }
         if !self.buf.is_empty() {
-            let chunk = std::mem::take(&mut self.buf);
-            self.write_chunk(&chunk, false)?;
+            self.out.write_chunk(&self.buf, false)?;
+            self.buf.clear();
         }
-        self.inner.flush()
+        self.out.inner.flush()
     }
 
     /// Seal the final authenticated chunk and flush the underlying writer.
@@ -104,17 +163,17 @@ impl<W: Write + Send> EncryptingWriter<W> {
     pub fn finish(mut self) -> Result<W, SaciError> {
         self.finish_in_place()
             .map_err(|e| SaciError::generic(format!("crypto: finishing encrypted stream: {e}")))?;
-        Ok(self.inner)
+        Ok(self.out.inner)
     }
 
     pub(crate) fn finish_in_place(&mut self) -> std::io::Result<()> {
         if self.finished {
             return Ok(());
         }
-        let tail = std::mem::take(&mut self.buf);
-        self.write_chunk(&tail, true)?;
+        self.out.write_chunk(&self.buf, true)?;
+        self.buf.clear();
         self.finished = true;
-        self.inner.flush()
+        self.out.inner.flush()
     }
 }
 
@@ -127,13 +186,19 @@ impl<W: Write + Send> Write for EncryptingWriter<W> {
         }
         let total = src.len();
         while !src.is_empty() {
-            let space = self.chunk_size - self.buf.len();
-            let take = space.min(src.len());
+            if self.buf.is_empty() && src.len() >= self.chunk_size {
+                // A whole chunk with nothing buffered ahead of it seals straight from `src`.
+                let (chunk, rest) = src.split_at(self.chunk_size);
+                self.out.write_chunk(chunk, false)?;
+                src = rest;
+                continue;
+            }
+            let take = (self.chunk_size - self.buf.len()).min(src.len());
             self.buf.extend_from_slice(&src[..take]);
             src = &src[take..];
             if self.buf.len() == self.chunk_size {
-                let full = std::mem::take(&mut self.buf);
-                self.write_chunk(&full, false)?;
+                self.out.write_chunk(&self.buf, false)?;
+                self.buf.clear();
             }
         }
         Ok(total)
@@ -144,115 +209,164 @@ impl<W: Write + Send> Write for EncryptingWriter<W> {
     }
 }
 
-fn chunk_aad(header: &[u8; 9], chunk_index: u64, is_final: bool) -> [u8; 29] {
-    let mut aad = [0u8; 29];
+fn chunk_aad(header: &Header, chunk_index: u64, is_final: bool) -> [u8; 45] {
+    let mut aad = [0u8; 45];
     aad[..11].copy_from_slice(b"saci:chunk:");
-    aad[11..20].copy_from_slice(header);
-    aad[20..28].copy_from_slice(&chunk_index.to_be_bytes());
-    aad[28] = u8::from(is_final);
+    aad[11..36].copy_from_slice(header);
+    aad[36..44].copy_from_slice(&chunk_index.to_be_bytes());
+    aad[44] = u8::from(is_final);
     aad
 }
 
-/// Decrypt a stream from `src` into `dst`, checking header, chunk order, and finality.
-pub(crate) fn decrypt_stream<R: Read, W: Write>(
-    src: &mut R,
-    dst: &mut W,
-    cipher: &Cipher,
-) -> Result<(), SaciError> {
-    let mut hdr = [0u8; 9];
-    src.read_exact(&mut hdr)
+/// Read one stream header whose first byte, when `first` is set, was already consumed.
+fn read_header<R: Read>(src: &mut R, first: Option<u8>) -> Result<Header, SaciError> {
+    let mut header = [0u8; HEADER_LEN];
+    let read_from = match first {
+        Some(byte) => {
+            header[0] = byte;
+            1
+        }
+        None => 0,
+    };
+    src.read_exact(&mut header[read_from..])
         .map_err(|e| SaciError::generic(format!("crypto: reading encrypted stream header: {e}")))?;
-    if hdr[..4] != STREAM_MAGIC {
+    if header[..4] != STREAM_MAGIC {
         return Err(SaciError::generic(
             "crypto: invalid encrypted stream magic header",
         ));
     }
-    if hdr[4] != STREAM_VERSION {
+    if header[4] != STREAM_VERSION {
         return Err(SaciError::generic(format!(
-            "crypto: unsupported encrypted stream version {}",
-            hdr[4]
+            "crypto: unsupported stream version {}",
+            header[4]
         )));
     }
-    let chunk_size = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
-    if chunk_size == 0 || chunk_size > MAX_FRAME_LEN {
+    let chunk_size = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_LEN {
         return Err(SaciError::generic(format!(
             "crypto: invalid encrypted stream chunk size {chunk_size}"
         )));
     }
+    Ok(header)
+}
 
-    let mut chunk_index = 0u64;
-    let mut saw_final = false;
+/// The next byte of `src`, `None` at end of input.
+fn read_first_byte<R: Read>(src: &mut R) -> Result<Option<u8>, SaciError> {
+    let mut first = [0u8; 1];
     loop {
-        let mut first = [0u8; 1];
-        loop {
-            match src.read(&mut first) {
-                Ok(0) => {
-                    if !saw_final {
-                        return Err(SaciError::generic(
-                            "crypto: encrypted stream truncated before final chunk",
-                        ));
-                    }
-                    dst.flush().map_err(|e| {
-                        SaciError::generic(format!("crypto: flushing decrypted stream bytes: {e}"))
-                    })?;
-                    return Ok(());
-                }
-                Ok(_) => {
-                    if saw_final {
-                        return Err(SaciError::generic(
-                            "crypto: unexpected trailing data after final encrypted chunk",
-                        ));
-                    }
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(SaciError::generic(format!(
-                        "crypto: reading encrypted chunk length: {e}"
-                    )));
-                }
+        match src.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(first[0])),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(SaciError::generic(format!(
+                    "crypto: reading encrypted chunk length: {e}"
+                )));
             }
         }
-        let mut len_buf = [first[0], 0, 0, 0];
-        src.read_exact(&mut len_buf[1..]).map_err(|e| {
+    }
+}
+
+/// Decrypt every stream in `src` into `dst`, checking header, chunk order, and finality.
+///
+/// `src` holds one stream, or several written back to back, as a single-file
+/// sink that appends produces: after a stream's final chunk, end of input
+/// finishes the read and a new `SACS` header starts the next stream. Chunks
+/// are opened one at a time and written to `dst` as they authenticate, so a
+/// failure part way leaves the plaintext of the chunks before it in `dst`.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] when
+///
+/// - the input is not a well-formed stream: bad magic, a version other than 2,
+///   an invalid chunk size or frame length, bytes after a final chunk that do
+///   not start a new stream, or a read or write failure;
+/// - a stream ends, or a new one starts, before its final chunk, naming the
+///   byte offset where it stopped;
+/// - a chunk fails authentication: it was altered, moved, duplicated, dropped,
+///   taken from another stream, or sealed under another key.
+///
+/// An error from the [`KeyProvider`](crate::crypto::KeyProvider) itself (an
+/// unknown `key_id`, a key service outage) is returned unchanged, so a
+/// retryable one stays retryable.
+pub fn decrypt_stream<R: Read, W: Write>(
+    src: &mut R,
+    dst: &mut W,
+    cipher: &Cipher,
+) -> Result<(), SaciError> {
+    let unfinished = |offset: u64| {
+        SaciError::generic(format!(
+            "crypto: encrypted stream at byte {offset} ended without its final chunk"
+        ))
+    };
+    let mut opener = cipher.opener();
+    let mut header = read_header(src, None)?;
+    // Bytes of `src` consumed so far.
+    let mut offset = HEADER_LEN as u64;
+    let mut chunk_index = 0u64;
+    // Whether the current stream still awaits its final chunk.
+    let mut open = true;
+    let mut envelope = Vec::new();
+    let mut plain = Vec::new();
+    loop {
+        let Some(first) = read_first_byte(src)? else {
+            if open {
+                return Err(unfinished(offset));
+            }
+            return dst.flush().map_err(|e| {
+                SaciError::generic(format!("crypto: flushing decrypted stream bytes: {e}"))
+            });
+        };
+        // A frame prefix starts with 0x00..=0x04 or 0x80..=0x84, never `S`.
+        if first == STREAM_MAGIC[0] {
+            if open {
+                return Err(unfinished(offset));
+            }
+            header = read_header(src, Some(first))?;
+            offset += HEADER_LEN as u64;
+            chunk_index = 0;
+            open = true;
+            continue;
+        }
+        if !open {
+            return Err(SaciError::generic(
+                "crypto: unexpected trailing data after final encrypted chunk",
+            ));
+        }
+
+        let mut prefix = [first, 0, 0, 0];
+        src.read_exact(&mut prefix[1..]).map_err(|e| {
             SaciError::generic(format!(
                 "crypto: truncated encrypted chunk length prefix: {e}"
             ))
         })?;
-
-        let len = u32::from_be_bytes(len_buf) as usize;
+        let prefix = u32::from_be_bytes(prefix);
+        let is_final = prefix & FINAL_FLAG != 0;
+        let len = (prefix & !FINAL_FLAG) as usize;
         if len == 0 || len > MAX_FRAME_LEN {
             return Err(SaciError::generic(format!(
                 "crypto: invalid encrypted chunk frame length {len}"
             )));
         }
-        let mut env = vec![0u8; len];
-        src.read_exact(&mut env).map_err(|e| {
+        envelope.resize(len, 0);
+        src.read_exact(&mut envelope).map_err(|e| {
             SaciError::generic(format!("crypto: reading encrypted chunk body: {e}"))
         })?;
 
-        // Probe non-final first; if authentication fails, try final chunk AAD.
-        let aad_non_final = chunk_aad(&hdr, chunk_index, false);
-        let plain = match cipher.decrypt(&env, &aad_non_final) {
-            Ok(plain) => plain,
-            Err(_) => {
-                let aad_final = chunk_aad(&hdr, chunk_index, true);
-                let plain = cipher.decrypt(&env, &aad_final).map_err(|_| {
-                    SaciError::generic(format!(
-                        "crypto: chunk {chunk_index} failed AEAD authentication"
-                    ))
-                })?;
-                saw_final = true;
-                plain
-            }
-        };
-
+        opener.open_into(
+            &envelope,
+            &chunk_aad(&header, chunk_index, is_final),
+            &mut plain,
+        )?;
         dst.write_all(&plain).map_err(|e| {
             SaciError::generic(format!("crypto: writing decrypted stream bytes: {e}"))
         })?;
+        offset += 4 + len as u64;
         chunk_index = chunk_index
             .checked_add(1)
             .ok_or_else(|| SaciError::generic("crypto: encrypted stream chunk index overflow"))?;
+        open = !is_final;
     }
 }
 
@@ -262,6 +376,8 @@ pub(crate) fn decrypt_read_input(
     mut input: crate::codec::ReadInput,
     cipher: &Cipher,
 ) -> Result<crate::codec::ReadInput, SaciError> {
+    use std::io::{Seek, SeekFrom};
+
     match &mut input {
         crate::codec::ReadInput::Memory(_) => {
             let mut plain = Vec::new();
@@ -329,8 +445,8 @@ mod tests {
             );
         }
 
-        // Flip any byte of the 9-byte stream header (magic, version, chunk_size).
-        for pos in 0..9 {
+        // Flip any byte of the stream header (magic, version, chunk_size, stream id).
+        for pos in 0..HEADER_LEN {
             let mut bad = encrypted.clone();
             bad[pos] ^= 0x01;
             let mut out = Vec::new();
@@ -353,36 +469,30 @@ mod tests {
         }
 
         // Chunk reordering / duplication / omission detection.
-        // Extract frames starting after the 9-byte header.
-        let mut frames = Vec::new();
-        let mut pos = 9usize;
-        while pos < encrypted.len() {
-            let flen = u32::from_be_bytes(encrypted[pos..pos + 4].try_into().unwrap()) as usize;
-            frames.push(encrypted[pos..pos + 4 + flen].to_vec());
-            pos += 4 + flen;
-        }
+        let (header, ranges) = split_frames(&encrypted);
+        let frames: Vec<&[u8]> = ranges.iter().map(|r| &encrypted[r.clone()]).collect();
         assert!(frames.len() >= 3);
 
         // Swap chunks 0 and 1.
-        let mut swapped = encrypted[..9].to_vec();
-        swapped.extend_from_slice(&frames[1]);
-        swapped.extend_from_slice(&frames[0]);
+        let mut swapped = encrypted[..header].to_vec();
+        swapped.extend_from_slice(frames[1]);
+        swapped.extend_from_slice(frames[0]);
         for f in &frames[2..] {
             swapped.extend_from_slice(f);
         }
         assert!(decrypt_stream(&mut Cursor::new(&swapped), &mut Vec::new(), &cipher).is_err());
 
         // Duplicate chunk 0.
-        let mut dup = encrypted[..9].to_vec();
-        dup.extend_from_slice(&frames[0]);
+        let mut dup = encrypted[..header].to_vec();
+        dup.extend_from_slice(frames[0]);
         for f in &frames {
             dup.extend_from_slice(f);
         }
         assert!(decrypt_stream(&mut Cursor::new(&dup), &mut Vec::new(), &cipher).is_err());
 
         // Drop middle chunk 1.
-        let mut dropped = encrypted[..9].to_vec();
-        dropped.extend_from_slice(&frames[0]);
+        let mut dropped = encrypted[..header].to_vec();
+        dropped.extend_from_slice(frames[0]);
         for f in &frames[2..] {
             dropped.extend_from_slice(f);
         }
@@ -420,5 +530,173 @@ mod tests {
             decrypt_stream(&mut Cursor::new(&encrypted), &mut out, &cipher).unwrap();
             assert_eq!(out, payload);
         }
+    }
+
+    /// Header length and frame byte ranges of a stream, so a test can cut and
+    /// splice it.
+    fn split_frames(stream: &[u8]) -> (usize, Vec<std::ops::Range<usize>>) {
+        let header_len = HEADER_LEN;
+        let mut frames = Vec::new();
+        let mut pos = header_len;
+        while pos < stream.len() {
+            let prefix = u32::from_be_bytes(stream[pos..pos + 4].try_into().unwrap());
+            let len = (prefix & 0x7FFF_FFFF) as usize;
+            frames.push(pos..pos + 4 + len);
+            pos += 4 + len;
+        }
+        (header_len, frames)
+    }
+
+    /// `chunks` full 16-byte chunks plus the empty final chunk.
+    fn chunked_stream(cipher: &Arc<Cipher>, chunks: u8) -> Vec<u8> {
+        let mut writer = EncryptingWriter::with_chunk_size(Vec::new(), Arc::clone(cipher), 16);
+        for i in 0..chunks {
+            writer.write_all(&[i; 16]).unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn a_final_frame_from_another_stream_cannot_truncate_a_stream() {
+        let cipher = test_cipher();
+        let a = chunked_stream(&cipher, 3);
+        let b = chunked_stream(&cipher, 3);
+        let (_, frames_a) = split_frames(&a);
+        let (_, frames_b) = split_frames(&b);
+
+        let mut spliced = a[..frames_a[3].start].to_vec();
+        spliced.extend_from_slice(&b[frames_b[3].clone()]);
+        let mut out = Vec::new();
+        assert!(
+            decrypt_stream(&mut Cursor::new(&spliced), &mut out, &cipher).is_err(),
+            "stream B's final frame must not close stream A"
+        );
+    }
+
+    #[test]
+    fn a_chunk_from_another_stream_cannot_replace_the_same_index() {
+        let cipher = test_cipher();
+        let a = chunked_stream(&cipher, 3);
+        let b = chunked_stream(&cipher, 3);
+        let (_, frames_a) = split_frames(&a);
+        let (_, frames_b) = split_frames(&b);
+
+        let mut mixed = a[..frames_a[1].start].to_vec();
+        mixed.extend_from_slice(&b[frames_b[1].clone()]);
+        mixed.extend_from_slice(&a[frames_a[2].start..]);
+        assert!(decrypt_stream(&mut Cursor::new(&mixed), &mut Vec::new(), &cipher).is_err());
+    }
+
+    #[test]
+    fn streams_written_back_to_back_decrypt_as_their_concatenation() {
+        let cipher = test_cipher();
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        for payload in [vec![1u8; 40], Vec::new(), vec![3u8; 7]] {
+            let mut writer = EncryptingWriter::with_chunk_size(Vec::new(), cipher.clone(), 16);
+            writer.write_all(&payload).unwrap();
+            bytes.extend_from_slice(&writer.finish().unwrap());
+            expected.extend_from_slice(&payload);
+        }
+        let mut out = Vec::new();
+        decrypt_stream(&mut Cursor::new(&bytes), &mut out, &cipher).unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn a_stream_cut_before_its_final_chunk_is_not_closed_by_the_next_stream() {
+        let cipher = test_cipher();
+        let a = chunked_stream(&cipher, 3);
+        let b = chunked_stream(&cipher, 2);
+        let (_, frames_a) = split_frames(&a);
+        let cut = frames_a[3].start;
+
+        let mut bytes = a[..cut].to_vec();
+        bytes.extend_from_slice(&b);
+        let err = decrypt_stream(&mut Cursor::new(&bytes), &mut Vec::new(), &cipher).unwrap_err();
+        assert!(
+            err.message().contains(&format!(
+                "encrypted stream at byte {cut} ended without its final chunk"
+            )),
+            "got: {err}"
+        );
+    }
+
+    /// Checks every decrypted byte as it arrives instead of buffering 64 MiB.
+    struct AllSevens(usize);
+
+    impl Write for AllSevens {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(buf.iter().all(|b| *b == 7));
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_chunk_size_above_the_frame_cap_still_reads_back() {
+        let cipher = test_cipher();
+        let mut writer =
+            EncryptingWriter::with_chunk_size(Vec::new(), cipher.clone(), MAX_FRAME_LEN);
+        writer.write_all(&vec![7u8; MAX_FRAME_LEN]).unwrap();
+        let encrypted = writer.finish().unwrap();
+
+        let mut out = AllSevens(0);
+        decrypt_stream(&mut Cursor::new(&encrypted), &mut out, &cipher).unwrap();
+        assert_eq!(out.0, MAX_FRAME_LEN);
+    }
+
+    #[test]
+    fn the_largest_chunk_fills_a_frame_exactly_and_reads_back() {
+        // A 64-byte key id makes the envelope as large as it gets.
+        let provider = Arc::new(
+            StaticKeyProvider::single("k".repeat(64), KeyMaterial::generate().unwrap()).unwrap(),
+        );
+        let cipher = Arc::new(Cipher::aes_256_gcm(provider));
+        let mut writer =
+            EncryptingWriter::with_chunk_size(Vec::new(), cipher.clone(), MAX_CHUNK_LEN);
+        writer.write_all(&vec![7u8; MAX_CHUNK_LEN]).unwrap();
+        let encrypted = writer.finish().unwrap();
+
+        let (_, frames) = split_frames(&encrypted);
+        assert_eq!(frames[0].len() - 4, MAX_FRAME_LEN);
+        let mut out = AllSevens(0);
+        decrypt_stream(&mut Cursor::new(&encrypted), &mut out, &cipher).unwrap();
+        assert_eq!(out.0, MAX_CHUNK_LEN);
+    }
+
+    #[test]
+    fn a_keyring_without_the_writers_key_reports_the_unknown_key_id() {
+        let writer_cipher = test_cipher();
+        let stream = chunked_stream(&writer_cipher, 1);
+        let reader_provider =
+            Arc::new(StaticKeyProvider::single("k2", KeyMaterial::generate().unwrap()).unwrap());
+        let reader = Cipher::aes_256_gcm(reader_provider);
+
+        let err = decrypt_stream(&mut Cursor::new(&stream), &mut Vec::new(), &reader).unwrap_err();
+        assert!(err.message().contains("unknown key_id 'k1'"), "got: {err}");
+    }
+
+    #[test]
+    fn a_key_provider_outage_keeps_its_retryable_class_while_decrypting() {
+        use crate::crypto::keys::probe::ProbeProvider;
+
+        let provider = Arc::new(ProbeProvider::new("k1", KeyMaterial::generate().unwrap()));
+        let cipher = Arc::new(Cipher::aes_256_gcm(provider.clone()));
+        let stream = chunked_stream(&cipher, 2);
+
+        provider.set_down(true);
+        let err = decrypt_stream(&mut Cursor::new(&stream), &mut Vec::new(), &cipher).unwrap_err();
+        assert!(
+            err.is_retryable(),
+            "a KMS outage must stay retryable: {err}"
+        );
+
+        provider.set_down(false);
+        decrypt_stream(&mut Cursor::new(&stream), &mut Vec::new(), &cipher).unwrap();
     }
 }

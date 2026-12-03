@@ -1,17 +1,26 @@
 //! Persistent state client for the service runners: config files, processor
-//! priors, and source cursors.
+//! priors, source cursors, checkpoints and seek requests.
 //!
 //! One local, unreplicated redb file, declared by a `store "redb"` block. It
 //! is standalone/stream-mode persistence: cluster mode has no `store` block,
 //! because its application state is the raft-replicated `cluster-app.redb`
 //! under `node.data_dir`.
 //!
-//! Three tables, all `&str -> &[u8]`:
+//! Five tables, all `&str -> &[u8]`:
 //!
 //! - `crate::config`: config name to the raw (pre-substitution) KDL bytes.
 //! - `saci_priors`: `"{workflow_id}/{node_id}"` to a runtime's opaque state blob.
 //! - `saci_cursors`: `"{workflow_id}/{source_id}"` to a postcard-encoded
 //!   [`SourceCursorMeta`].
+//! - `saci_checkpoints`: `"{workflow_id}/{unix_ms:020}"` to one workflow-wide
+//!   snapshot: every source's cursor and replay position, and every processor's
+//!   state, taken together at an arrival boundary. At most [`MAX_CHECKPOINTS`]
+//!   per workflow.
+//! - `saci_cursor_seeks`: `"{workflow_id}/{source_id}"` to the seek a cursor
+//!   reset queued for that source, and what came of it.
+//!
+//! A cursor or prior save writes its current row only; a checkpoint is the one
+//! history, written at most every [`CHECKPOINT_INTERVAL`].
 //!
 //! There is no no-op twin: `service` implies `distributed`, which supplies
 //! redb, so the real implementation is always compiled and the only switch a
@@ -23,14 +32,17 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::SaciResult;
 use crate::error::SaciError;
-use crate::inspector_wire::{CursorResetReport, CursorSnapshot, WorkflowCursorsReport};
+use crate::inspector_wire::{
+    CursorResetReport, CursorSnapshot, SeekState, SourceSeek, WorkflowCursorsReport,
+};
+use crate::io::{SeekOutcome, SeekTarget};
 
 /// Config name to the raw KDL bytes it was loaded from.
 const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_config");
@@ -38,17 +50,19 @@ const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_co
 const PRIORS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_priors");
 /// `"{workflow_id}/{source_id}"` to a postcard-encoded [`SourceCursorMeta`].
 const CURSORS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_cursors");
-/// `"{workflow_id}/{source_id}/{ts_ms:020}"` to a historical postcard-encoded [`SourceCursorMeta`].
-const CURSOR_HISTORY_TABLE: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("saci_cursor_history");
-/// `"{workflow_id}/{node_id}/{ts_ms:020}"` to a historical processor state blob.
-const PRIOR_HISTORY_TABLE: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("saci_prior_history");
+/// `"{workflow_id}/{unix_ms:020}"` to a postcard-encoded [`StoredCheckpoint`].
+const CHECKPOINTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_checkpoints");
+/// `"{workflow_id}/{source_id}"` to a postcard-encoded [`StoredSeek`].
+const SEEKS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("saci_cursor_seeks");
 
-/// Maximum retained historical snapshots per `(workflow_id, node_id)`.
-const MAX_HISTORY_PER_NODE: usize = 64;
+/// The shortest gap between two checkpoints of one workflow.
+pub(crate) const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 
-fn now_unix_ms() -> u64 {
+/// Checkpoints kept per workflow: two hours of activity at [`CHECKPOINT_INTERVAL`].
+const MAX_CHECKPOINTS: usize = 24;
+
+/// Unix milliseconds now.
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -68,6 +82,24 @@ pub struct SourceCursorMeta {
     /// Unix milliseconds of the last cursor write.
     pub last_batch_at_ms: u64,
 }
+
+/// What a checkpoint stores: each source's cursor and replay position, then each
+/// processor's state blob.
+type StoredCheckpoint = (
+    Vec<(String, SourceCursorMeta, Option<Vec<u8>>)>,
+    Vec<(String, Vec<u8>)>,
+);
+
+/// Where a queued seek stands, as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredState {
+    Pending,
+    Rewound(String),
+    Unsupported(String),
+}
+
+/// A queued seek: where to move the source, and what became of the request.
+type StoredSeek = (u64, Option<Vec<u8>>, StoredState);
 
 /// Handle to the local redb state file declared by `store "redb"`.
 pub struct RedbStateClient {
@@ -119,7 +151,7 @@ impl RedbStateClient {
             .await
     }
 
-    /// Persist a processor's state blob and record a timestamped history entry.
+    /// Persist a processor's state blob: the current row only, no history.
     ///
     /// # Errors
     ///
@@ -130,36 +162,12 @@ impl RedbStateClient {
         node_id: &str,
         blob: &[u8],
     ) -> SaciResult<()> {
-        let db = Arc::clone(&self.db);
-        let key = join(workflow_id, node_id);
-        let hist_prefix = format!("{key}/");
-        let hist_key = format!("{hist_prefix}{:020}", now_unix_ms());
-        let value = blob.to_vec();
-        blocking("prior", move || {
-            let db = lock(&db)?;
-            let txn = db
-                .begin_write()
-                .map_err(|e| SaciError::store(format!("redb begin_write: {e}")))?;
-            {
-                let mut table = txn
-                    .open_table(PRIORS_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open prior table: {e}")))?;
-                table
-                    .insert(key.as_str(), value.as_slice())
-                    .map_err(|e| SaciError::store(format!("redb put prior {key}: {e}")))?;
-            }
-            {
-                let mut htable = txn
-                    .open_table(PRIOR_HISTORY_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open prior history: {e}")))?;
-                htable
-                    .insert(hist_key.as_str(), value.as_slice())
-                    .map_err(|e| SaciError::store(format!("redb put prior history: {e}")))?;
-                prune_prefix(&mut htable, &hist_prefix)?;
-            }
-            txn.commit()
-                .map_err(|e| SaciError::store(format!("redb commit: {e}")))
-        })
+        self.put(
+            PRIORS_TABLE,
+            join(workflow_id, node_id),
+            blob.to_vec(),
+            "prior",
+        )
         .await
     }
 
@@ -212,7 +220,7 @@ impl RedbStateClient {
         Ok(Some(meta))
     }
 
-    /// Persist a source's cursor and record a timestamped history entry.
+    /// Persist a source's cursor: the current row only, no history.
     ///
     /// # Errors
     ///
@@ -225,36 +233,8 @@ impl RedbStateClient {
     ) -> SaciResult<()> {
         let bytes = postcard::to_allocvec(&meta)
             .map_err(|e| SaciError::store(format!("redb encode cursor: {e}")))?;
-        let db = Arc::clone(&self.db);
-        let key = join(workflow_id, source_id);
-        let hist_prefix = format!("{key}/");
-        let hist_key = format!("{hist_prefix}{:020}", meta.last_batch_at_ms);
-        blocking("cursor", move || {
-            let db = lock(&db)?;
-            let txn = db
-                .begin_write()
-                .map_err(|e| SaciError::store(format!("redb begin_write: {e}")))?;
-            {
-                let mut table = txn
-                    .open_table(CURSORS_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open cursor table: {e}")))?;
-                table
-                    .insert(key.as_str(), bytes.as_slice())
-                    .map_err(|e| SaciError::store(format!("redb put cursor {key}: {e}")))?;
-            }
-            {
-                let mut htable = txn
-                    .open_table(CURSOR_HISTORY_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open cursor history: {e}")))?;
-                htable
-                    .insert(hist_key.as_str(), bytes.as_slice())
-                    .map_err(|e| SaciError::store(format!("redb put cursor history: {e}")))?;
-                prune_prefix(&mut htable, &hist_prefix)?;
-            }
-            txn.commit()
-                .map_err(|e| SaciError::store(format!("redb commit: {e}")))
-        })
-        .await
+        self.put(CURSORS_TABLE, join(workflow_id, source_id), bytes, "cursor")
+            .await
     }
 
     /// Remove a source's persisted cursor.
@@ -284,8 +264,139 @@ impl RedbStateClient {
         .await
     }
 
-    /// Inspect current source cursors, persisted processor state IDs, and
-    /// available historical checkpoint timestamps for `workflow_id`.
+    /// Record one workflow-wide checkpoint at `unix_ms` and drop the checkpoints
+    /// beyond the newest `MAX_CHECKPOINTS` of that workflow, in one transaction.
+    ///
+    /// `sources` are `(source id, cursor, replay position)` and `priors` are
+    /// `(processor id, state blob)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Store`] on a redb or encode failure.
+    pub async fn save_checkpoint(
+        &self,
+        workflow_id: &str,
+        unix_ms: u64,
+        sources: &[(&str, SourceCursorMeta, Option<&[u8]>)],
+        priors: &[(&str, &[u8])],
+    ) -> SaciResult<()> {
+        let bytes = postcard::to_allocvec(&(sources, priors))
+            .map_err(|e| SaciError::store(format!("redb encode checkpoint: {e}")))?;
+        let db = Arc::clone(&self.db);
+        let wf = workflow_id.to_string();
+        let key = checkpoint_key(&wf, unix_ms);
+        blocking("checkpoint", move || {
+            let db = lock(&db)?;
+            let txn = db
+                .begin_write()
+                .map_err(|e| SaciError::store(format!("redb begin_write: {e}")))?;
+            {
+                let mut table = txn
+                    .open_table(CHECKPOINTS_TABLE)
+                    .map_err(|e| SaciError::store(format!("redb open checkpoint table: {e}")))?;
+                table
+                    .insert(key.as_str(), bytes.as_slice())
+                    .map_err(|e| SaciError::store(format!("redb put checkpoint {key}: {e}")))?;
+                // Newest first, so the excess is found without counting the whole set.
+                let (lo, hi) = checkpoint_range(&wf);
+                let mut excess = Vec::new();
+                for entry in table
+                    .range(lo.as_str()..=hi.as_str())
+                    .map_err(|e| SaciError::store(format!("redb range checkpoints: {e}")))?
+                    .rev()
+                {
+                    let (k, _) = entry
+                        .map_err(|e| SaciError::store(format!("redb iter checkpoints: {e}")))?;
+                    if checkpoint_ts(&wf, k.value()).is_some() {
+                        excess.push(k.value().to_string());
+                    }
+                }
+                for stale in excess.into_iter().skip(MAX_CHECKPOINTS) {
+                    table
+                        .remove(stale.as_str())
+                        .map_err(|e| SaciError::store(format!("redb prune checkpoint: {e}")))?;
+                }
+            }
+            txn.commit()
+                .map_err(|e| SaciError::store(format!("redb commit: {e}")))
+        })
+        .await
+    }
+
+    /// The seek a cursor reset queued for `source_id`, or `None` once the source
+    /// applied it (or none was queued).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Store`] on a redb or decode failure.
+    pub async fn pending_seek(
+        &self,
+        workflow_id: &str,
+        source_id: &str,
+    ) -> SaciResult<Option<SeekTarget>> {
+        let Some(bytes) = self
+            .get(SEEKS_TABLE, join(workflow_id, source_id), "seek")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (unix_ms, position, state) = decode_seek(&bytes)?;
+        Ok((state == StoredState::Pending).then_some(SeekTarget { unix_ms, position }))
+    }
+
+    /// Record what the source answered to its queued seek, so it is not applied twice.
+    /// A source with no queued seek is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Store`] on a redb or encode failure.
+    pub async fn finish_seek(
+        &self,
+        workflow_id: &str,
+        source_id: &str,
+        outcome: &SeekOutcome,
+    ) -> SaciResult<()> {
+        let key = join(workflow_id, source_id);
+        let Some(bytes) = self.get(SEEKS_TABLE, key.clone(), "seek").await? else {
+            return Ok(());
+        };
+        let (unix_ms, position, _) = decode_seek(&bytes)?;
+        let state = match outcome {
+            SeekOutcome::Rewound { position } => StoredState::Rewound(position.clone()),
+            SeekOutcome::Unsupported(reason) => StoredState::Unsupported((*reason).to_string()),
+        };
+        let bytes = postcard::to_allocvec(&(unix_ms, position, state))
+            .map_err(|e| SaciError::store(format!("redb encode seek: {e}")))?;
+        self.put(SEEKS_TABLE, key, bytes, "seek").await
+    }
+
+    /// Where each of `source_ids`' seek stands, in the order given; a source with no
+    /// queued seek is omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Store`] on a redb or decode failure.
+    pub async fn seek_states(
+        &self,
+        workflow_id: &str,
+        source_ids: &[String],
+    ) -> SaciResult<Vec<SourceSeek>> {
+        let db = Arc::clone(&self.db);
+        let wf = workflow_id.to_string();
+        let sources = source_ids.to_vec();
+        blocking("seek states", move || {
+            let db = lock(&db)?;
+            let txn = db
+                .begin_read()
+                .map_err(|e| SaciError::store(format!("redb begin_read: {e}")))?;
+            read_seeks(&txn, &wf, &sources)
+        })
+        .await
+    }
+
+    /// Inspect current source cursors, persisted processor state IDs, retained
+    /// checkpoint timestamps and the state of each source's queued seek for
+    /// `workflow_id`.
     ///
     /// # Errors
     ///
@@ -349,60 +460,54 @@ impl RedbStateClient {
                 Err(e) => return Err(SaciError::store(format!("redb open prior table: {e}"))),
             }
 
-            let mut checkpoints = std::collections::BTreeSet::new();
-            let active_sources: std::collections::HashSet<&str> =
-                sources.iter().map(String::as_str).collect();
-            let active_processors: std::collections::HashSet<&str> =
-                processors.iter().map(String::as_str).collect();
-            for (table_def, allowed) in [
-                (CURSOR_HISTORY_TABLE, &active_sources),
-                (PRIOR_HISTORY_TABLE, &active_processors),
-            ] {
-                match txn.open_table(table_def) {
-                    Ok(table) => {
-                        let wf_prefix = format!("{wf}/");
-                        for entry in table
-                            .range(wf_prefix.as_str()..)
-                            .map_err(|e| SaciError::store(format!("redb range history: {e}")))?
-                        {
-                            let (k, _) = entry
-                                .map_err(|e| SaciError::store(format!("redb iter history: {e}")))?;
-                            let ks = k.value();
-                            if !ks.starts_with(&wf_prefix) {
-                                break;
-                            }
-                            let rest = &ks[wf_prefix.len()..];
-                            if let Some((node_id, ts_str)) = rest.rsplit_once('/')
-                                && allowed.contains(node_id)
-                                && let Ok(ts) = ts_str.parse::<u64>()
-                            {
-                                checkpoints.insert(ts);
-                            }
+            let mut checkpoints_unix_ms = Vec::new();
+            match txn.open_table(CHECKPOINTS_TABLE) {
+                Ok(table) => {
+                    let (lo, hi) = checkpoint_range(&wf);
+                    for entry in table
+                        .range(lo.as_str()..=hi.as_str())
+                        .map_err(|e| SaciError::store(format!("redb range checkpoints: {e}")))?
+                    {
+                        let (k, _) = entry
+                            .map_err(|e| SaciError::store(format!("redb iter checkpoints: {e}")))?;
+                        if let Some(ts) = checkpoint_ts(&wf, k.value()) {
+                            checkpoints_unix_ms.push(ts);
                         }
                     }
-                    Err(redb::TableError::TableDoesNotExist(_)) => {}
-                    Err(e) => {
-                        return Err(SaciError::store(format!("redb open history table: {e}")));
-                    }
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(e) => {
+                    return Err(SaciError::store(format!("redb open checkpoint table: {e}")));
                 }
             }
 
             Ok(WorkflowCursorsReport {
-                workflow: wf,
+                workflow: wf.clone(),
                 cursors,
                 processors_with_state,
-                checkpoints_unix_ms: checkpoints.into_iter().collect(),
+                checkpoints_unix_ms,
+                seeks: read_seeks(&txn, &wf, &sources)?,
             })
         })
         .await
     }
 
-    /// Reset or time-travel source cursors and processor priors for `workflow_id`.
+    /// Reset or time-travel source cursors and processor priors for `workflow_id`,
+    /// and queue a seek for every target source.
     ///
-    /// - If `items_processed` is `Some(n)`, sets each target source's cursor to `n`.
-    /// - Else if `to_unix_ms` is `Some(ts)`, restores the latest historical snapshot
-    ///   at or before `ts` (or resets to `0` at `ts` when no snapshot precedes `ts`).
-    /// - Else clears the cursor(s) to origin.
+    /// The checkpoint is the newest one that satisfies every target given:
+    /// `to_unix_ms = T` wants a timestamp at or before `T`, `items_processed = N` wants
+    /// every target source's count at or below `N`. A checkpoint restores each target's
+    /// cursor and replay position and, with `reset_priors`, every processor's state;
+    /// each source is then queued a seek to the checkpoint's time and position.
+    ///
+    /// With no checkpoint the cursor becomes `{N or 0, T or now}`, the priors are cleared
+    /// and the seek is `{T or 0, no position}`. With neither target the cursors and priors
+    /// are cleared and every source is queued a seek to its origin.
+    ///
+    /// The reset only writes rows. A running runner overwrites them, so the supervisor
+    /// stops the runner first; the report lists every seek as `pending` until the restarted
+    /// workflow applies it.
     ///
     /// # Errors
     ///
@@ -428,73 +533,81 @@ impl RedbStateClient {
                 .begin_write()
                 .map_err(|e| SaciError::store(format!("redb begin_write: {e}")))?;
 
-            let mut restored_checkpoint: Option<u64> = None;
+            let chosen = if to_unix_ms.is_some() || items_processed.is_some() {
+                pick_checkpoint(&txn, &wf, &targets, to_unix_ms, items_processed)?
+            } else {
+                None
+            };
+
             let mut result_cursors = Vec::new();
             let mut priors_reset = Vec::new();
-
+            let mut seeks = Vec::with_capacity(targets.len());
             {
                 let mut ctable = txn
                     .open_table(CURSORS_TABLE)
                     .map_err(|e| SaciError::store(format!("redb open cursor table: {e}")))?;
-                let mut chist = txn
-                    .open_table(CURSOR_HISTORY_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open cursor history: {e}")))?;
-
+                let mut stable = txn
+                    .open_table(SEEKS_TABLE)
+                    .map_err(|e| SaciError::store(format!("redb open seek table: {e}")))?;
                 for sid in &targets {
                     let key = join(&wf, sid);
-                    let hist_prefix = format!("{key}/");
-                    if let Some(items) = items_processed {
-                        let meta = SourceCursorMeta {
-                            items_processed: items,
-                            last_batch_at_ms: to_unix_ms.unwrap_or_else(now_unix_ms),
-                        };
-                        let bytes = postcard::to_allocvec(&meta)
-                            .map_err(|e| SaciError::store(format!("redb encode cursor: {e}")))?;
-                        ctable
-                            .insert(key.as_str(), bytes.as_slice())
-                            .map_err(|e| SaciError::store(format!("redb put cursor: {e}")))?;
-                        let hist_key = format!("{hist_prefix}{:020}", meta.last_batch_at_ms);
-                        chist
-                            .insert(hist_key.as_str(), bytes.as_slice())
-                            .map_err(|e| {
-                                SaciError::store(format!("redb put cursor history: {e}"))
-                            })?;
-                        prune_prefix(&mut chist, &hist_prefix)?;
-                        result_cursors.push(CursorSnapshot {
-                            source: sid.clone(),
-                            items_processed: meta.items_processed,
-                            last_batch_at_ms: meta.last_batch_at_ms,
-                        });
-                    } else if let Some(target_ts) = to_unix_ms {
-                        let best = find_latest_before(&chist, &hist_prefix, target_ts)?;
-                        let meta = match best {
-                            Some((ts, bytes)) => {
-                                restored_checkpoint =
-                                    Some(restored_checkpoint.map_or(ts, |prev| prev.max(ts)));
-                                postcard::from_bytes::<SourceCursorMeta>(&bytes).map_err(|e| {
-                                    SaciError::store(format!("redb decode cursor: {e}"))
-                                })?
+                    // What the cursor row becomes, and where the source is told to resume.
+                    let (cursor, seek): (Option<SourceCursorMeta>, (u64, Option<Vec<u8>>)) =
+                        match &chosen {
+                            Some((ts, (sources, _))) => {
+                                let entry = sources.iter().find(|(id, _, _)| id == sid);
+                                (
+                                    Some(entry.map_or(
+                                        SourceCursorMeta {
+                                            items_processed: 0,
+                                            last_batch_at_ms: *ts,
+                                        },
+                                        |(_, meta, _)| *meta,
+                                    )),
+                                    (*ts, entry.and_then(|(_, _, p)| p.clone())),
+                                )
                             }
-                            None => SourceCursorMeta {
-                                items_processed: 0,
-                                last_batch_at_ms: target_ts,
-                            },
+                            None if to_unix_ms.is_some() || items_processed.is_some() => (
+                                Some(SourceCursorMeta {
+                                    items_processed: items_processed.unwrap_or(0),
+                                    last_batch_at_ms: to_unix_ms.unwrap_or_else(now_unix_ms),
+                                }),
+                                (to_unix_ms.unwrap_or(0), None),
+                            ),
+                            None => (None, (0, None)),
                         };
-                        let bytes = postcard::to_allocvec(&meta)
-                            .map_err(|e| SaciError::store(format!("redb encode cursor: {e}")))?;
-                        ctable
-                            .insert(key.as_str(), bytes.as_slice())
-                            .map_err(|e| SaciError::store(format!("redb put cursor: {e}")))?;
-                        result_cursors.push(CursorSnapshot {
-                            source: sid.clone(),
-                            items_processed: meta.items_processed,
-                            last_batch_at_ms: meta.last_batch_at_ms,
-                        });
-                    } else {
-                        ctable
-                            .remove(key.as_str())
-                            .map_err(|e| SaciError::store(format!("redb delete cursor: {e}")))?;
+                    match cursor {
+                        Some(meta) => {
+                            let bytes = postcard::to_allocvec(&meta).map_err(|e| {
+                                SaciError::store(format!("redb encode cursor: {e}"))
+                            })?;
+                            ctable
+                                .insert(key.as_str(), bytes.as_slice())
+                                .map_err(|e| SaciError::store(format!("redb put cursor: {e}")))?;
+                            result_cursors.push(CursorSnapshot {
+                                source: sid.clone(),
+                                items_processed: meta.items_processed,
+                                last_batch_at_ms: meta.last_batch_at_ms,
+                            });
+                        }
+                        None => {
+                            ctable.remove(key.as_str()).map_err(|e| {
+                                SaciError::store(format!("redb delete cursor: {e}"))
+                            })?;
+                        }
                     }
+                    let queued: StoredSeek = (seek.0, seek.1, StoredState::Pending);
+                    let bytes = postcard::to_allocvec(&queued)
+                        .map_err(|e| SaciError::store(format!("redb encode seek: {e}")))?;
+                    stable
+                        .insert(key.as_str(), bytes.as_slice())
+                        .map_err(|e| SaciError::store(format!("redb put seek: {e}")))?;
+                    seeks.push(SourceSeek {
+                        source: sid.clone(),
+                        state: SeekState::Pending,
+                        position: None,
+                        reason: None,
+                    });
                 }
             }
 
@@ -502,27 +615,17 @@ impl RedbStateClient {
                 let mut ptable = txn
                     .open_table(PRIORS_TABLE)
                     .map_err(|e| SaciError::store(format!("redb open prior table: {e}")))?;
-                let phist = txn
-                    .open_table(PRIOR_HISTORY_TABLE)
-                    .map_err(|e| SaciError::store(format!("redb open prior history: {e}")))?;
-
                 for pid in &processors {
                     let key = join(&wf, pid);
-                    if let Some(target_ts) = to_unix_ms
-                        && items_processed.is_none()
-                    {
-                        let prefix = format!("{key}/");
-                        if let Some((ts, blob)) = find_latest_before(&phist, &prefix, target_ts)? {
-                            restored_checkpoint =
-                                Some(restored_checkpoint.map_or(ts, |prev| prev.max(ts)));
-                            ptable
-                                .insert(key.as_str(), blob.as_slice())
-                                .map_err(|e| SaciError::store(format!("redb put prior: {e}")))?;
-                            priors_reset.push(pid.clone());
-                            continue;
-                        }
-                    }
-                    if ptable
+                    let saved = chosen
+                        .as_ref()
+                        .and_then(|(_, (_, priors))| priors.iter().find(|(id, _)| id == pid));
+                    if let Some((_, blob)) = saved {
+                        ptable
+                            .insert(key.as_str(), blob.as_slice())
+                            .map_err(|e| SaciError::store(format!("redb put prior: {e}")))?;
+                        priors_reset.push(pid.clone());
+                    } else if ptable
                         .remove(key.as_str())
                         .map_err(|e| SaciError::store(format!("redb delete prior: {e}")))?
                         .is_some()
@@ -539,7 +642,8 @@ impl RedbStateClient {
                 workflow: wf,
                 cursors: result_cursors,
                 priors_reset,
-                restored_checkpoint_unix_ms: restored_checkpoint,
+                restored_checkpoint_unix_ms: chosen.map(|(ts, _)| ts),
+                seeks,
             })
         })
         .await
@@ -607,63 +711,106 @@ fn join(workflow_id: &str, node_id: &str) -> String {
     format!("{workflow_id}/{node_id}")
 }
 
-/// Keep at most `MAX_HISTORY_PER_NODE` entries under `prefix`.
-fn prune_prefix(
-    table: &mut redb::Table<'_, &'static str, &'static [u8]>,
-    prefix: &str,
-) -> SaciResult<()> {
-    let mut keys = Vec::new();
-    for entry in table
-        .range(prefix..)
-        .map_err(|e| SaciError::store(format!("redb range history: {e}")))?
-    {
-        let (k, _) = entry.map_err(|e| SaciError::store(format!("redb iter history: {e}")))?;
-        let ks = k.value();
-        if !ks.starts_with(prefix) {
-            break;
-        }
-        keys.push(ks.to_string());
-    }
-    if keys.len() > MAX_HISTORY_PER_NODE {
-        let excess = keys.len() - MAX_HISTORY_PER_NODE;
-        for k in keys.into_iter().take(excess) {
-            table
-                .remove(k.as_str())
-                .map_err(|e| SaciError::store(format!("redb prune history: {e}")))?;
-        }
-    }
-    Ok(())
+/// `"{workflow_id}/{unix_ms:020}"`.
+fn checkpoint_key(workflow_id: &str, unix_ms: u64) -> String {
+    format!("{workflow_id}/{unix_ms:020}")
 }
 
-/// Find the newest `(timestamp_ms, value)` under `prefix` with `ts <= target_ts`.
-fn find_latest_before(
-    table: &redb::Table<'_, &'static str, &'static [u8]>,
-    prefix: &str,
-    target_ts: u64,
-) -> SaciResult<Option<(u64, Vec<u8>)>> {
-    let mut best: Option<(u64, Vec<u8>)> = None;
-    for entry in table
-        .range(prefix..)
-        .map_err(|e| SaciError::store(format!("redb range history: {e}")))?
-    {
-        let (k, v) = entry.map_err(|e| SaciError::store(format!("redb iter history: {e}")))?;
-        let ks = k.value();
-        if !ks.starts_with(prefix) {
-            break;
-        }
-        let Some(ts_str) = ks.strip_prefix(prefix) else {
+/// The inclusive key range holding every checkpoint of `workflow_id`: `'0'` follows `'/'`.
+fn checkpoint_range(workflow_id: &str) -> (String, String) {
+    (format!("{workflow_id}/"), format!("{workflow_id}0"))
+}
+
+/// The timestamp of checkpoint key `key`, when it is one of `workflow_id`'s own: a workflow
+/// whose id extends this one (`a/b` beside `a`) shares the key range but not the format.
+fn checkpoint_ts(workflow_id: &str, key: &str) -> Option<u64> {
+    let rest = key.strip_prefix(workflow_id)?.strip_prefix('/')?;
+    (rest.len() == 20 && rest.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| rest.parse().ok())
+        .flatten()
+}
+
+fn decode_seek(bytes: &[u8]) -> SaciResult<StoredSeek> {
+    postcard::from_bytes(bytes).map_err(|e| SaciError::store(format!("redb decode seek: {e}")))
+}
+
+/// Every one of `sources`' queued seeks, in the order given.
+fn read_seeks(
+    txn: &redb::ReadTransaction,
+    workflow_id: &str,
+    sources: &[String],
+) -> SaciResult<Vec<SourceSeek>> {
+    let table = match txn.open_table(SEEKS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(SaciError::store(format!("redb open seek table: {e}"))),
+    };
+    let mut out = Vec::new();
+    for sid in sources {
+        let key = join(workflow_id, sid);
+        let Some(value) = table
+            .get(key.as_str())
+            .map_err(|e| SaciError::store(format!("redb get seek: {e}")))?
+        else {
             continue;
         };
-        let Ok(ts) = ts_str.parse::<u64>() else {
-            continue;
+        let (_, _, state) = decode_seek(value.value())?;
+        let (state, position, reason) = match state {
+            StoredState::Pending => (SeekState::Pending, None, None),
+            StoredState::Rewound(position) => (SeekState::Rewound, Some(position), None),
+            StoredState::Unsupported(reason) => (SeekState::Unsupported, None, Some(reason)),
         };
-        if ts <= target_ts {
-            best = Some((ts, v.value().to_vec()));
-        } else {
-            break;
-        }
+        out.push(SourceSeek {
+            source: sid.clone(),
+            state,
+            position,
+            reason,
+        });
     }
-    Ok(best)
+    Ok(out)
+}
+
+/// The newest checkpoint of `workflow_id` that satisfies every target given, newest first.
+fn pick_checkpoint(
+    txn: &redb::WriteTransaction,
+    workflow_id: &str,
+    targets: &[String],
+    to_unix_ms: Option<u64>,
+    items_processed: Option<u64>,
+) -> SaciResult<Option<(u64, StoredCheckpoint)>> {
+    let table = txn
+        .open_table(CHECKPOINTS_TABLE)
+        .map_err(|e| SaciError::store(format!("redb open checkpoint table: {e}")))?;
+    let (lo, hi) = checkpoint_range(workflow_id);
+    for entry in table
+        .range(lo.as_str()..=hi.as_str())
+        .map_err(|e| SaciError::store(format!("redb range checkpoints: {e}")))?
+        .rev()
+    {
+        let (k, v) = entry.map_err(|e| SaciError::store(format!("redb iter checkpoints: {e}")))?;
+        let Some(ts) = checkpoint_ts(workflow_id, k.value()) else {
+            continue;
+        };
+        if to_unix_ms.is_some_and(|t| ts > t) {
+            continue;
+        }
+        let checkpoint: StoredCheckpoint = postcard::from_bytes(v.value())
+            .map_err(|e| SaciError::store(format!("redb decode checkpoint: {e}")))?;
+        if let Some(n) = items_processed {
+            let within = targets.iter().all(|sid| {
+                checkpoint
+                    .0
+                    .iter()
+                    .find(|(id, _, _)| id == sid)
+                    .is_none_or(|(_, meta, _)| meta.items_processed <= n)
+            });
+            if !within {
+                continue;
+            }
+        }
+        return Ok(Some((ts, checkpoint)));
+    }
+    Ok(None)
 }
 
 fn lock(db: &Mutex<Database>) -> SaciResult<std::sync::MutexGuard<'_, Database>> {
@@ -692,6 +839,39 @@ mod tests {
         (client, dir)
     }
 
+    fn meta(items: u64, at: u64) -> SourceCursorMeta {
+        SourceCursorMeta {
+            items_processed: items,
+            last_batch_at_ms: at,
+        }
+    }
+
+    /// Checkpoints at 1000 (10 items, position `p1`, prior `s1`) and 2000 (25, `p2`, `s2`).
+    async fn two_checkpoints(client: &RedbStateClient) {
+        client
+            .save_checkpoint(
+                "w",
+                1_000,
+                &[("a", meta(10, 1_000), Some(b"p1"))],
+                &[("n", b"s1")],
+            )
+            .await
+            .unwrap();
+        client
+            .save_checkpoint(
+                "w",
+                2_000,
+                &[("a", meta(25, 2_000), Some(b"p2"))],
+                &[("n", b"s2")],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(ToString::to_string).collect()
+    }
+
     /// A read against a file no write has touched yet reports "nothing
     /// persisted", not an error: the table is created by the first write.
     #[tokio::test]
@@ -699,6 +879,12 @@ mod tests {
         let (client, _dir) = client();
         assert_eq!(client.load_prior("w", "n").await.unwrap(), None);
         assert_eq!(client.load_source_cursor("w", "s").await.unwrap(), None);
+        let report = client
+            .inspect_workflow("w", &strings(&["s"]), &[])
+            .await
+            .unwrap();
+        assert!(report.checkpoints_unix_ms.is_empty() && report.seeks.is_empty());
+        assert_eq!(client.pending_seek("w", "s").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -733,14 +919,13 @@ mod tests {
     #[tokio::test]
     async fn cursor_roundtrips() {
         let (client, _dir) = client();
-        let meta = SourceCursorMeta {
-            items_processed: 7,
-            last_batch_at_ms: 1_700_000_000_000,
-        };
-        client.save_source_cursor("w", "s", meta).await.unwrap();
+        client
+            .save_source_cursor("w", "s", meta(7, 1_700_000_000_000))
+            .await
+            .unwrap();
         assert_eq!(
             client.load_source_cursor("w", "s").await.unwrap(),
-            Some(meta)
+            Some(meta(7, 1_700_000_000_000))
         );
     }
 
@@ -766,57 +951,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inspect_workflow_ignores_orphaned_history_and_explicit_reset_records_snapshot() {
+    async fn checkpoints_prune_only_the_oldest_excess() {
         let (client, _dir) = client();
-        client
-            .save_source_cursor(
-                "w",
-                "active_src",
-                SourceCursorMeta {
-                    items_processed: 5,
-                    last_batch_at_ms: 1_000,
-                },
-            )
+        for ts in 1..=(MAX_CHECKPOINTS as u64 + 3) {
+            client.save_checkpoint("w", ts, &[], &[]).await.unwrap();
+        }
+        client.save_checkpoint("w2", 1, &[], &[]).await.unwrap();
+        // A workflow whose id extends `w` shares `w`'s key range and keeps its own checkpoints.
+        client.save_checkpoint("w/x", 1, &[], &[]).await.unwrap();
+
+        let w = client.inspect_workflow("w", &[], &[]).await.unwrap();
+        assert_eq!(
+            w.checkpoints_unix_ms,
+            (4..=MAX_CHECKPOINTS as u64 + 3).collect::<Vec<_>>()
+        );
+        for other in ["w2", "w/x"] {
+            let report = client.inspect_workflow(other, &[], &[]).await.unwrap();
+            assert_eq!(report.checkpoints_unix_ms, vec![1], "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_write_no_history() {
+        let (client, _dir) = client();
+        for i in 0..100 {
+            client
+                .save_prior("w", "n", format!("s{i}").as_bytes())
+                .await
+                .unwrap();
+            client
+                .save_source_cursor("w", "a", meta(i, 1_000 + i))
+                .await
+                .unwrap();
+        }
+        let report = client
+            .inspect_workflow("w", &strings(&["a"]), &strings(&["n"]))
             .await
             .unwrap();
-        client
-            .save_source_cursor(
-                "w",
-                "removed_src",
-                SourceCursorMeta {
-                    items_processed: 99,
-                    last_batch_at_ms: 9_999,
-                },
-            )
-            .await
-            .unwrap();
-        client
-            .save_prior("w", "removed_proc", b"old")
-            .await
-            .unwrap();
+        assert!(report.checkpoints_unix_ms.is_empty());
+        assert_eq!(report.cursors[0].items_processed, 99);
+    }
+
+    #[tokio::test]
+    async fn reset_to_time_restores_checkpoint_and_queues_seek() {
+        let (client, _dir) = client();
+        two_checkpoints(&client).await;
+        client.save_prior("w", "n", b"live").await.unwrap();
 
         let report = client
-            .inspect_workflow("w", &["active_src".to_string()], &[])
-            .await
-            .unwrap();
-        assert_eq!(report.checkpoints_unix_ms, vec![1_000]);
-
-        let reset = client
             .reset_workflow(
                 "w",
-                &["active_src".to_string()],
-                &[],
-                Some(2_500),
-                Some(42),
-                false,
+                &strings(&["a"]),
+                &strings(&["n", "gone"]),
+                Some(1_500),
+                None,
+                true,
             )
             .await
             .unwrap();
-        assert_eq!(reset.cursors[0].items_processed, 42);
-        let report_after = client
-            .inspect_workflow("w", &["active_src".to_string()], &[])
+        assert_eq!(report.restored_checkpoint_unix_ms, Some(1_000));
+        assert_eq!(report.cursors[0].items_processed, 10);
+        assert_eq!(report.priors_reset, strings(&["n"]));
+        assert_eq!(report.seeks[0].state, SeekState::Pending);
+        assert_eq!(
+            client.load_prior("w", "n").await.unwrap(),
+            Some(b"s1".to_vec())
+        );
+        assert_eq!(
+            client.pending_seek("w", "a").await.unwrap(),
+            Some(SeekTarget {
+                unix_ms: 1_000,
+                position: Some(b"p1".to_vec())
+            })
+        );
+        assert_eq!(
+            client
+                .load_source_cursor("w", "a")
+                .await
+                .unwrap()
+                .unwrap()
+                .items_processed,
+            10
+        );
+        // The newer checkpoint stays.
+        let after = client
+            .inspect_workflow("w", &strings(&["a"]), &[])
             .await
             .unwrap();
-        assert_eq!(report_after.checkpoints_unix_ms, vec![1_000, 2_500]);
+        assert_eq!(after.checkpoints_unix_ms, vec![1_000, 2_000]);
+    }
+
+    #[tokio::test]
+    async fn reset_by_items_picks_newest_not_above() {
+        let (client, _dir) = client();
+        two_checkpoints(&client).await;
+        let reset = |n: u64| {
+            let client = &client;
+            async move {
+                client
+                    .reset_workflow("w", &strings(&["a"]), &[], None, Some(n), false)
+                    .await
+                    .unwrap()
+                    .restored_checkpoint_unix_ms
+            }
+        };
+        assert_eq!(reset(30).await, Some(2_000));
+        assert_eq!(reset(24).await, Some(1_000));
+    }
+
+    #[tokio::test]
+    async fn reset_before_every_checkpoint_seeks_by_time() {
+        let (client, _dir) = client();
+        two_checkpoints(&client).await;
+        client.save_prior("w", "n", b"live").await.unwrap();
+
+        let report = client
+            .reset_workflow(
+                "w",
+                &strings(&["a"]),
+                &strings(&["n"]),
+                Some(500),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.restored_checkpoint_unix_ms, None);
+        assert_eq!(client.load_prior("w", "n").await.unwrap(), None);
+        assert_eq!(
+            client.pending_seek("w", "a").await.unwrap(),
+            Some(SeekTarget {
+                unix_ms: 500,
+                position: None
+            })
+        );
+        let cursor = client.load_source_cursor("w", "a").await.unwrap().unwrap();
+        assert_eq!((cursor.items_processed, cursor.last_batch_at_ms), (0, 500));
+    }
+
+    #[tokio::test]
+    async fn reset_to_origin_queues_an_origin_seek() {
+        let (client, _dir) = client();
+        two_checkpoints(&client).await;
+        client
+            .save_source_cursor("w", "a", meta(25, 2_000))
+            .await
+            .unwrap();
+        client.save_prior("w", "n", b"live").await.unwrap();
+
+        client
+            .reset_workflow("w", &strings(&["a"]), &strings(&["n"]), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(client.load_source_cursor("w", "a").await.unwrap(), None);
+        assert_eq!(client.load_prior("w", "n").await.unwrap(), None);
+        assert!(
+            client
+                .pending_seek("w", "a")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_origin()
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_seek_settles_once() {
+        let (client, _dir) = client();
+        client
+            .reset_workflow("w", &strings(&["a", "b"]), &[], None, None, false)
+            .await
+            .unwrap();
+        client
+            .finish_seek(
+                "w",
+                "a",
+                &SeekOutcome::Rewound {
+                    position: "offset 7".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .finish_seek("w", "b", &SeekOutcome::Unsupported("no position"))
+            .await
+            .unwrap();
+        assert_eq!(client.pending_seek("w", "a").await.unwrap(), None);
+        let seeks = client
+            .seek_states("w", &strings(&["a", "b"]))
+            .await
+            .unwrap();
+        assert_eq!(seeks[0].state, SeekState::Rewound);
+        assert_eq!(seeks[0].position.as_deref(), Some("offset 7"));
+        assert_eq!(seeks[1].state, SeekState::Unsupported);
+        assert_eq!(seeks[1].reason.as_deref(), Some("no position"));
+        // A source with no queued seek is not invented.
+        client
+            .finish_seek("w", "never", &SeekOutcome::Unsupported("x"))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.seek_states("w", &strings(&["never"])).await.unwrap(),
+            Vec::new()
+        );
     }
 }

@@ -122,11 +122,13 @@ use crate::connector::mariadb::connection::{
 };
 use crate::connector::mariadb::metrics::Instruments;
 use crate::connector::mariadb::offsets::{BinlogOffset, OffsetStore};
+use crate::connector::mariadb::source::cursor::NO_STORED_POSITION;
 use crate::connector::mariadb::types::{
     Access, CatalogColumn, Family, ResolvedColumn, validate_columns,
 };
 use crate::connector::mariadb::values::{Cell, ColumnBuilder};
 use crate::connector::schema::FieldSpec;
+use crate::io::{SeekOutcome, SeekTarget};
 
 /// How long closing a stream may take before it is abandoned.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1750,6 +1752,17 @@ impl BinlogReader {
     }
 
     async fn setup(&mut self) -> Result<(), SaciError> {
+        self.ensure_control().await?;
+        if !self.loaded {
+            self.load_position().await?;
+            self.loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Connect the control session and prepare it, as far as it is not
+    /// already: the preflight, the catalog reads and the offset table.
+    async fn ensure_control(&mut self) -> Result<(), SaciError> {
         if self.control.is_none() {
             self.session_ready = false;
             let session = match self.connector.connect_with_retry().await {
@@ -1770,11 +1783,68 @@ impl BinlogReader {
             self.prepare().await?;
             self.session_ready = true;
         }
-        if !self.loaded {
-            self.load_position().await?;
-            self.loaded = true;
-        }
         Ok(())
+    }
+
+    /// The committed position as a token for [`seek`](Self::seek): its
+    /// offset-table text.
+    pub(crate) fn position(&self) -> Option<Vec<u8>> {
+        let position = self.committed.as_ref()?;
+        Some(position.to_offset().to_string().into_bytes())
+    }
+
+    /// Move the stored position to `target`, so the first poll streams from
+    /// there.
+    ///
+    /// A token is written back as the offset row. The origin deletes the row,
+    /// and the first poll then starts as a source that never ran does: from
+    /// the snapshot, or from `mode.initial`. `loaded` stays false either way,
+    /// so that poll reads the row this left.
+    pub(crate) async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        if self.loaded {
+            return Err(SaciError::generic(format!(
+                "{WHAT}: seek must run before the first poll"
+            )));
+        }
+        if let Err(e) = self.ensure_control().await {
+            self.control = None;
+            self.session_ready = false;
+            return Err(e);
+        }
+        let position = if let Some(token) = &target.position {
+            let text = std::str::from_utf8(token).map_err(|_| not_a_position())?;
+            let offset = BinlogOffset::parse(text).map_err(|_| not_a_position())?;
+            // The mode a position names must be the mode this source reads.
+            Position::from_offset(offset.clone(), self.position_mode).map_err(|reason| {
+                SaciError::generic(format!(
+                    "{WHAT}: the stored position is not usable: {reason}"
+                ))
+            })?;
+            let session = self.control.as_mut().expect("a control session");
+            if let Err(e) = self
+                .offsets
+                .store_binlog(&mut session.conn, session.flavor, &offset)
+                .await
+            {
+                self.instruments.error("offset");
+                self.control = None;
+                self.session_ready = false;
+                return Err(e);
+            }
+            offset.to_string()
+        } else if target.is_origin() {
+            let session = self.control.as_mut().expect("a control session");
+            if let Err(e) = self.offsets.delete(&mut session.conn).await {
+                self.instruments.error("offset");
+                self.control = None;
+                self.session_ready = false;
+                return Err(e);
+            }
+            "the snapshot, or mode.initial".to_string()
+        } else {
+            return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+        };
+        Ok(SeekOutcome::Rewound { position })
     }
 
     /// Preflight, resolve the table, create the offset and history tables.
@@ -2590,6 +2660,12 @@ fn handle_rows(
         }
     }
     Ok(Handled::Continue)
+}
+
+fn not_a_position() -> SaciError {
+    SaciError::generic(format!(
+        "{WHAT}: the stored position is not a binlog position"
+    ))
 }
 
 #[cfg(test)]

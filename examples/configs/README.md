@@ -16,8 +16,8 @@ workflow 'orders': wasm node 'transform' needs the wasmtime processor host, whic
 
 The file still parses; the refusal names the missing flag. `standalone_plugin.kdl` declares a
 `plugin` node instead, which needs `plugin-host`. The `server` feature does not carry it.
-`redb.kdl`, `redb_connector.kdl`, `dlq.kdl` and `opentelemetry_metrics.kdl` declare no processor
-node.
+`redb.kdl`, `redb_connector.kdl`, `dlq.kdl`, `governance.kdl`, `lakehouse_delta.kdl`,
+`opentelemetry_metrics.kdl` and `otlp_observability.kdl` declare no processor node.
 
 Each `connector="..."` also needs the feature that registers it. `server` carries `service`,
 `wasm-host` and the seven self-contained connectors (`connector-channel`, `connector-file`,
@@ -36,7 +36,8 @@ five codecs. The table lists what to enable beside it:
 | `clickhouse.kdl` | `connector-clickhouse,wasm-host` |
 | `s3.kdl` | `connector-s3,codec-csv,wasm-host` |
 | `lakehouse_delta.kdl` | `connector-file,codec-parquet` |
-| `cluster.kdl` | `service-cluster,wasm-host`; it declares no source, sink or codec |
+| `governance.kdl` | `server` (file, csv and the redb dlq); it declares no processor node |
+| `cluster.kdl` | `service-cluster,wasm-host`; its `orders` DAG also needs `connector-file,codec-csv`, which `server` carries |
 | `kafka.kdl` | `connector-kafka,wasm-host` |
 | `nats.kdl` | `connector-nats,wasm-host` |
 | `tcp.kdl` | `connector-tcp,wasm-host` |
@@ -196,6 +197,8 @@ source or sink always names its `codec`: there is no implicit default format.
 | `udp` | Live datagrams off a bound socket, one message each, stream mode only | `bind`, `field` lines | `connector-udp` |
 | `peer` | Batches pushed by a `peer` sink in another service, stream mode only | `bind`, `field` lines | `connector-peer` |
 | `otlp-metrics` | Listens for OTLP/HTTP metrics, or reads a url, in Protobuf or JSON; listening is stream mode only | `bind`, `field` lines for a projection other than the canonical ten columns | `connector-otlp` |
+| `otlp-logs` | Listens for OTLP/HTTP logs, or reads a url, in Protobuf or JSON; listening is stream mode only | `bind`, `field` lines for a projection other than the canonical columns | `connector-otlp` |
+| `otlp-traces` | Listens for OTLP/HTTP traces, or reads a url, in Protobuf or JSON; listening is stream mode only | `bind`, `field` lines for a projection other than the canonical columns | `connector-otlp` |
 | `channel` | In-process channel (testing/internal) | `field` lines | `connector-channel` |
 
 ### Sinks
@@ -215,6 +218,8 @@ source or sink always names its `codec`: there is no implicit default format.
 | `udp` | Sends one datagram per message to every `connect` peer, fire and forget | `connect`, `field` lines | `connector-udp` |
 | `peer` | Dials a `peer` source in another service, first reachable of `connect` wins | `connect`, `field` lines | `connector-peer` |
 | `otlp-metrics` | One OTLP/HTTP export per batch, in Protobuf or JSON | `url`, `field` lines for a projection other than the canonical ten columns | `connector-otlp` |
+| `otlp-logs` | One OTLP/HTTP logs export per batch, in Protobuf or JSON | `url`, `field` lines for a projection other than the canonical columns | `connector-otlp` |
+| `otlp-traces` | One OTLP/HTTP traces export per batch, in Protobuf or JSON | `url`, `field` lines for a projection other than the canonical columns | `connector-otlp` |
 | `channel` | In-process channel (testing/internal) | `field` lines | `connector-channel` |
 
 ### Retry
@@ -243,8 +248,9 @@ override changes its settings. The set of configs shows the keys:
 - `http.kdl`, `s3.kdl` and the `standalone*` configs run `once`, which builds no controller
   for any source, so they declare no block.
 - A stream-mode source builds no controller either, so the stream-mode configs here declare none.
-- `cluster.kdl` declares no source, and `ServiceConfig::validate` rejects a `flow_control` block
-  in cluster mode, as it does a `store` block.
+- `cluster.kdl` declares no `flow_control` block. Cluster mode accepts one once a cluster DAG
+  workflow is declared, and it paces that DAG's sources; with only registered-batch workflows
+  `ServiceConfig::validate` refuses it.
 
 Every key, the epoch-paced A/B search and the guards that back off at once are in
 [`docs/content/service/operate/flow-control.md`](../../docs/content/service/operate/flow-control.md).
@@ -276,11 +282,18 @@ an optional table handed to the format's factory.
 Config keys:
 
 - `csv` takes `has_headers` (bool, default `#true`, stream surface only; a message is one record
-  with no header row).
+  with no header row), `delimiter` (one ASCII byte or `"tab"`), `quote`, `escape` and `comment`
+  (one ASCII byte each), `null_value`, `null_regex` and `truncated_rows`.
 - `ndjson` takes `infer_max` (integer, default `1024`).
-- `avro` takes `compression` (one of `null`, `deflate`, `snappy`, `zstd`, default `null`) and
-  `schema_id` (integer, the Confluent registry id).
-- `parquet` and `arrow-ipc` take none.
+- `avro` takes `compression` (one of `null`, `deflate`, `snappy`, `zstd`, default `null`),
+  `schema_id` (integer, the Confluent registry id) and the schema registry keys `registry_url`,
+  `registry_kind`, `subject`, `auto_register`, `compatibility`, `apicurio_group`,
+  `apicurio_id_kind`, `apicurio_eight_byte_id`, `glue_registry_name`, `glue_schema_name`,
+  `aws_region`, `auth_basic_user`, `auth_basic_password` and `auth_bearer_token`.
+- `parquet` takes `compression`, `compression_level`, `max_row_group_size`,
+  `data_page_size_limit`, `dictionary_enabled`, `bloom_filter_enabled`, `bloom_filter_fpp`,
+  `bloom_filter_ndv`, `bloom_filter_columns` and `statistics_enabled`.
+- `arrow-ipc` takes none.
 
 The `file` sink opens its output file as soon as the factory is built, `saci-service validate`
 included, so the parent directory must exist before `validate` or `serve`. A missing file is
@@ -290,12 +303,16 @@ created and existing bytes are kept: rows land after them. `truncate #true` in t
 ### Components and systems
 
 The config file has no way to declare a component or a system. A processor node is supplied one
-of two ways:
+of two ways, and an `operator` node needs neither:
 
 - a `wasm` or `plugin` node names a WASM or native plugin component, which reports its components
   through the `describe()` export;
 - a custom binary hands `ServiceBuilder::runtime` a `PipelineRuntime` keyed by the
   node's declared id, and the node omits `path`.
+
+A declarative `operator "id" kind="..."` node (`filter`, `quality`, `sql`, `exchange` and the other
+kinds) runs a native operator inside the workflow DAG and needs no processor component.
+`governance.kdl` declares a `quality` operator and `cluster.kdl` a `filter`.
 
 A `systems` or `components` node under `workflow` is a parse error.
 
@@ -321,16 +338,18 @@ with `precision` and `scale`.
 | Feature flag | `service` | `service-cluster` |
 | Consensus | None | Raft (openraft), replicating the application state |
 | `store` block | Optional | Rejected, validation error if declared |
-| `source` nodes allowed | Yes | No, validation error if declared |
-| `sink` nodes allowed | Yes | No, validation error if declared |
-| `link` nodes allowed | Yes | No, validation error if declared |
-| Ingestion mechanism | `Source` trait (file/channel) | `PartitionSource` (distributed pull) |
+| `source`, `sink`, `link` and `operator` nodes | Yes | In a cluster DAG workflow, which needs at least one `source`; not in a registered-batch workflow |
+| Ingestion mechanism | `Source` trait (file/channel) | Cluster DAG: every voter reads its own `Source`. Registered batch: `PartitionSource` (distributed pull) |
 | Crash recovery | Restart from source | Checkpoint + lease semantics |
 | Minimum nodes | 1 | 1 (1-node Raft is valid for testing) |
 
-A cluster workflow declares exactly one processor node (`wasm` or `plugin`) and nothing else. The
-distributed runner ingests through `PartitionSource` and checkpoints its output, so there is no
-local sink to declare.
+A cluster-mode workflow is either a DAG or a registered-batch workflow. A DAG declares at least
+one `source` and runs on every voter, with `link ... partition_by` shuffling rows between voters.
+A registered-batch workflow declares exactly one processor node (`wasm` or `plugin`) and no
+source, sink, link or operator: the distributed runner ingests through `PartitionSource` and
+checkpoints its output, so there is no local sink to declare. A config holds at most one
+registered-batch workflow. `cluster.kdl` declares both kinds: `events` is registered-batch and
+`orders` is a DAG.
 
 Raft replicates cluster state, not a `store` block. Master batches, row-range claims and
 checkpoints live in `cluster-app.redb` under the node's `data_dir`, beside `raft-log.redb`,
@@ -378,7 +397,7 @@ it exits 1.
 | File | Description |
 |------|-------------|
 | `standalone.kdl` | runnable single-node config using built-in types |
-| `cluster.kdl` | runnable cluster template; needs `service-cluster` |
+| `cluster.kdl` | runnable cluster template with a registered-batch and a DAG workflow; needs `service-cluster` |
 | `standalone_wasm.kdl` | standalone config that loads a WASM processor pipeline |
 | `extension_example.kdl` | non-runnable template showing user-defined types |
 | `standalone_settle.kdl` | runs the stateful settlement WASM processor from `examples/wasm/settle/` |
@@ -395,6 +414,9 @@ it exits 1.
 | `udp.kdl` | runnable config driving UDP at both ends, fire and forget with a liveness probe |
 | `saci.kdl` | runnable config linking two SACI services, listens and dials |
 | `opentelemetry_metrics.kdl` | runnable config receiving OTLP/HTTP metrics and forwarding them, listens and dials |
+| `otlp_observability.kdl` | runnable config forwarding OTLP/HTTP logs and traces |
+| `lakehouse_delta.kdl` | runnable config writing a partitioned Delta Lake table with merge and compaction |
+| `governance.kdl` | runnable config with corrupt-record isolation, quality rules, schema evolution and lineage |
 | `http.kdl` | runnable config driving HTTP at both ends, needs an endpoint |
 | `http_push.kdl` | runnable config accepting pushed HTTP documents, listens and dials |
 | `redb.kdl` | standalone config backed by a local redb store |

@@ -35,6 +35,8 @@ mod backfill;
 #[cfg(feature = "service")]
 mod builder;
 #[cfg(feature = "service")]
+mod checkpoint;
+#[cfg(feature = "service")]
 pub mod cli;
 #[cfg(feature = "service")]
 mod operator_builder;

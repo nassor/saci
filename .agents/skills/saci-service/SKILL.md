@@ -27,9 +27,11 @@ description: Use when changing, operating, testing or documenting the saci-servi
   `cargo xtask ui`.
 - `src/inspector_wire.rs` (`saci::inspector_wire`, feature `metrics`): the inspector's JSON
   contract, `Topology`, `Snapshot`, `SpanRecord` and friends, the lifecycle plane's
-  `WorkflowRunState`, `WorkflowStatus`, `ServiceLifecycleReport`, `BackfillRequest`,
+  `WorkflowRunState`, `WorkflowStatus` (with `BackfillStatus` while a backfill runs),
+  `ServiceLifecycleReport`, `BackfillRequest`,
   `BackfillReport`, `CursorSnapshot`, `WorkflowCursorsReport`, `CursorResetRequest`,
-  `CursorResetReport`, and `ReloadReport`, plus the dead letter queue's
+  `CursorResetReport` (both reports carry `seeks: Vec<SourceSeek>` with a `SeekState` of `pending`,
+  `rewound` or `unsupported`), and `ReloadReport`, plus the dead letter queue's
   `DlqSummary`, `DlqGroup`, `DlqTrigger`, `DlqReplayReport` and `DlqReplayRequest`, and the cluster
   control plane's `ClusterMemberWire`, `ClusterMembersResponse`, `ClusterJoinRequest`,
   `ClusterLeaveRequest`, `ClusterRebalanceRequest` and `ClusterMutationResponse`. serde only, so
@@ -74,9 +76,12 @@ and `service-cluster` stay opt-in because a cluster node is a deliberate deploym
   registers in `ServiceBuilder::new()` only when `service` is also on; without `service` the
   feature is a library module.
   `tls` is enabled by the connectors that speak rustls (`connector-http`, `connector-peer`,
-  `connector-tcp`, `connector-otlp`, `connector-postgresql`), while `connector-mariadb` and
-  `connector-clickhouse` compile rustls directly. `crypto` enables `saci::crypto` (whole-payload
-  and field-level AEAD) and is included in `server`.
+  `connector-tcp`, `connector-otlp`, `connector-postgresql`) and by `codec-avro`, which takes only
+  its `rustls` dependency (the registry client is a `reqwest` client that installs the `ring`
+  provider itself and uses none of `saci::tls`'s helpers), while `connector-mariadb` and
+  `connector-clickhouse` compile rustls
+  directly. `crypto` enables `saci::crypto` (whole-payload and field-level AEAD) and is included
+  in `server`.
   `connector-kafka`, `connector-nats` and `connector-udp` imply `codec-ndjson` and
   `connector-tcp` implies
   `codec-arrow-ipc`, so the connector feature alone is runnable. No connector resolves a
@@ -192,17 +197,25 @@ itself and applied into each node's own redb file.
   acks unprocessed rows.
 - `RunnerConfig::max_claim_releases` (default 8; 0 behaves as 1): every release-instead-of-ack
   counts against the batch (`release_and_count`): hydration, accumulator shard load, lease
-  renewal failure before or during the run, a processor error, and a checkpoint or state save
-  after the run. Arms that continue then back off (`back_off`) 100 ms doubling to a 5 s cap,
-  raced against shutdown; the processor error and the pre-run renewal failure release, count
-  and return `Err`. Two save refusals release without counting: a `SaciError::Configuration`
-  (state over the store's cap), logged once per batch as `runner state exceeds the checkpoint
-  cap; the batch is retried, not poisoned`, and a stale accumulator refusal
+  renewal failure before or during the run, a processor error, and a stage checkpoint, processor
+  state or accumulator save after the run. After the run the stage checkpoint, the processor state
+  and the accumulator are encoded and size-checked before the first write, then written in that
+  order, the accumulator last, so a release never follows a save that already added the batch to
+  the window chain; neither in-memory chain (`progress.state`, `progress.accumulator`) moves until
+  every write landed. A world that registers no `WindowAccumulator` skips the chain resume, the
+  shard load and the accumulator save. Arms that continue then back off (`back_off`) 100 ms
+  doubling to a 5 s cap, raced against shutdown; the processor error and the pre-run renewal
+  failure release, count and return `Err`. Two save refusals release without counting: a
+  `SaciError::Configuration` from the processor state or the accumulator (over the store's cap),
+  logged once per batch as `runner state exceeds the checkpoint cap; the batch is retried, not
+  poisoned`, and a stale accumulator refusal
   (`is_stale_accumulator_refusal`, text `accumulator checkpoint refused`), which also clears the
-  in-memory accumulator. Renewals, saves and the ack go through `retry_leaderless`: a
-  `SaciError::Distributed` (the store maps a leaderless `NoBatchAvailable` to it, and
-  `forward_proposal` a leader it cannot connect to or that closes unanswered, through
-  `send_pooled_rpc`'s `RpcError::unreached`) is retried every `Lease::pause` (250 ms, less for
+  in-memory accumulator. A stage checkpoint over the cap counts toward poisoning, because its size
+  is the batch's own rows and a retry cannot shrink it. Renewals, saves and the ack go through
+  `retry_leaderless`: a `SaciError::Distributed` (the store maps a leaderless `NoBatchAvailable`
+  and its own 30 s propose timeout to it, and `forward_proposal` a leader it cannot connect to,
+  that closes or resets the connection unanswered (through `send_pooled_rpc`'s
+  `RpcError::unreached`) or that answers `server-side client_write timeout`) is retried every `Lease::pause` (250 ms, less for
   short leases) until the lease deadline, which each renewal moves; the ack first moves it to at
   least `ACK_RETRY_WINDOW` (30 s) ahead, since the state machine accepts an ack until the sweep
   reclaims the claim. A save still `Distributed` at the deadline releases without counting, and
@@ -223,7 +236,10 @@ itself and applied into each node's own redb file.
 - `accumulator_store` and `processor_state_store`: free functions that park the window accumulator and
   the runtime state blob under reserved `stage_idx` sentinels (`ACCUMULATOR_STAGE_SENTINEL`,
   `PROCESSOR_STATE_STAGE_SENTINEL`). `save_accumulator_state(store, claim_id, data, supersedes,
-  consumed_shard)` goes through `CheckpointStore::save_accumulator_checkpoint`, whose trait
+  consumed_shard)` encodes through `encode_accumulator_state` (which refuses a payload at the store
+  cap and answers `None` for a dataset with no accumulator; `check_state_size` is the same cap
+  check for a state blob, run before the runner's first write), then goes through
+  `CheckpointStore::save_accumulator_checkpoint`, whose trait
   default is a plain `save_checkpoint`; `RedbSharedStore` proposes one
   `ConsensusCommand::SaveAccumulator` instead. `load_accumulator_shard(store, ordinal)` returns a
   re-sharded batch and its `created_at`, which the runner hands back as
@@ -272,7 +288,11 @@ replicates:
   `RedbSharedStore::poisoned_batches`. A poisoned batch is never claimable:
   `find_first_pending_claim` skips it, `apply_claim_row_range` answers `batch_id {id} is
   poisoned` (which `claim_next_batch` turns into `Ok(None)`), and `restore_state` re-queues only
-  `Active` batches.
+  `Active` batches. `RegisterMasterBatch` of a poisoned id answers `ConsensusResponse::Error`
+  (`batch {id} is poisoned; register its data under a new batch id`), while a live id registered
+  again is overwritten, so a retried proposal stays harmless. `AckClaim` of a claim its own
+  instance already completed answers `ClaimAcked` again, since a forwarded ack can apply twice
+  across an election; another instance's ack stays refused.
   `SNAPSHOT_VERSION` is 3: a `SnapshotChunk::Meta` carries every `arrow_sm_meta` entry except
   the applied and membership watermarks (`dump_state` returns it as a fifth element,
   `restore_state` takes it last), and a version 2 snapshot is refused
@@ -299,7 +319,12 @@ replicates:
   waits (`Wait::replication` to `replication_lag_threshold`) for the non-blocking `add_learner`'s
   learner before promoting it. `start` refuses a `membership_change_timeout` not below
   `PROPOSAL_FORWARD_READ_TIMEOUT` (35 s). `apply_local_join`/`apply_local_leave` validate `addr`
-  (`distributed::peer_addr::validate_peer_addr`, re-exported by `service::config`) and run their
+  (`distributed::peer_addr::validate_peer_addr`, re-exported by `service::config`: a
+  `host:port` whose host is an IP that is not unspecified (`::ffff:0.0.0.0` included) or a DNS
+  name of ASCII letters, digits, `.` and `-` whose last label does not start with a digit, which
+  keeps out `0:9000`, `127.1:9000` and `010.0.0.1:9000` that the system resolver reads as IPv4)
+  and compare addresses with `same_addr` (equal parsed socket addresses, so IPv6 spellings agree,
+  otherwise equal up to ASCII case), and run their
   preconditions under `MembershipCtx::membership_lock` (held until `add_learner`/
   `change_membership` returns); `promoting` makes a re-sent voter join wait instead of spawning;
   a voter `leave` is a `Conflict` unless a majority of the remaining voters has a heartbeat ack
@@ -314,7 +339,9 @@ replicates:
   set), `join_member`, `remove_member` and `membership_ctx`. `shared_peers` starts from
   `ArrowRaftDriverConfig::peers`, and `initialize` and `sync_membership_caches` keep a configured
   peer's address over the one the membership advertises (the Toxiproxy chaos harness routes every
-  edge through a proxy that way); only an unlisted id takes the advertised address. Membership calls return
+  edge through a proxy that way); only an unlisted id takes the advertised address, and the exchange
+  ring follows the same rule, falling back to the cached address of a member whose advertised one is
+  empty. The removal notice goes to a configured peer's address too. Membership calls return
   `MembershipError` (`NotLeader`, `NoLeader`, `NotMember`, `LastVoter`, `Conflict`, `Timeout`,
   `InProgress`, `InvalidAddr`, `Raft`, `Transport`); openraft's `InProgress`/
   `UncommittedLeaderLog` map to `InProgress`, which `join_through_seeds` does not treat as an
@@ -371,14 +398,18 @@ replicates:
   RPC writes under `RPC_WRITE_TIMEOUT`). An append answer crosses the wire as `AppendReply`
   (`transport/wire.rs`), a serde mirror of openraft's `AppendResult` with every variant and field
   named (accepted log id, conflict `log_id` and `ConflictHint::log_ids`, higher vote), because
-  openraft gives `AppendResult` no serde on purpose; no openraft v1 or deprecated type is used.
+  openraft gives `AppendResult` no serde on purpose; no openraft v1 or deprecated type is used. The
+  peer wire format (`RpcEnvelope`, `RpcResponse`, the snapshot chunks) has no compatibility
+  across releases: every node of a cluster runs one release, and an upgrade stops them all first.
 - `exchange` (`src/distributed/exchange.rs`): `ExchangeRouter`, the peer-to-peer Arrow IPC
   shuffle that bypasses Raft. `enqueue_partitioned` partitions a batch over the ring, pushes the
   local slice to the local inbox and queues remote slices, chunked by `split_batch_for_frame` to
   `DEFAULT_EXCHANGE_CHUNK_BYTES` (4 MiB), in a per-workflow, per-target outbox; Broadcast
   encodes once and shares the bytes (`ExchangeEnvelope::ipc_bytes` is an `Arc<Vec<u8>>`, so a
-  send copies no payload). `split_batch_for_frame` estimates from the slice's own buffers and
-  compacts dictionary columns before halving; a single row larger than the chunk size is one
+  send copies no payload). `split_batch_for_frame` first compacts a dictionary column whose
+  dictionary holds more values than the batch has rows (the IPC writer sends a slice's whole
+  dictionary, so a small slice of a large dictionary would encode far larger than its rows), then
+  estimates from the slice's own buffers and compacts again before halving; a single row larger than the chunk size is one
   payload, and `route` refuses any payload over `MAX_EXCHANGE_IPC_BYTES` (12 MiB less 64 KiB,
   what a 16 MiB frame carries after base64) before queueing anything, so a batch routes all or
   nothing. `with_max_chunk_bytes` clamps to `1024..=MAX_EXCHANGE_IPC_BYTES`. `shuffle_batch` is
@@ -392,8 +423,14 @@ replicates:
   rows a stage drained were already acknowledged to their senders. Every node of a workflow
   must use the same stage id; an undeclared operator
   stage is accepted and wakes every processor. `flush_outbox(wf)` re-routes entries queued under
-  an older ring hash, then sends each target's queue strictly in order, with exponential backoff
-  from 50 ms to a 5 s cap per failing target; it never holds the outbox lock across an await.
+  an older ring hash, then sends to every due target concurrently and each target's queue strictly
+  in order, with exponential backoff from 50 ms to a 5 s cap per failing target; it never holds
+  the outbox lock across an await. A target's queue has one sender at a time: a flush marks the
+  target `in_flight` (an `InFlight` guard clears it however the flush ends, a drop included) and a
+  second flush skips a target already being sent to, so one frozen peer holds back no other
+  target. `has_flushable(wf)` is true while some target is idle, due and non-empty, or an entry
+  waits under an older ring. An empty batch queues nothing, but a `hash` mode whose key columns
+  the batch lacks is refused whether or not it has rows.
   `flush_target` sends a clone of the queue head and pops it only after the ack, when the head
   still carries that sequence, so a dropped flush future loses nothing. Every failed send calls
   `exchange_send_failure` (`saci_exchange_send_failures_total`); the `exchange send failed`
@@ -424,15 +461,44 @@ replicates:
   `.with_lease_ttl_millis(cluster.lease_ttl_ms)`, whose config default is 30000 ms. A propose is
   bounded by `CLUSTER_PROPOSE_TIMEOUT` (30 s)
 - `RedbStateClient` (`src/service/redb_state.rs`, `service` feature): the standalone/stream
-  persistence path. Config bytes, processor priors and source cursors (plus bounded timestamped
-  snapshot history in `cursor_history` and `prior_history` tables for time-travel rollback via
-  `inspect_workflow`/`reset_workflow`/`delete_source_cursor`) live in one local unreplicated
-  redb file declared by `store "redb"`. Stream mode persists cursors and priors whenever a store
-  is configured; `interval`/`cron`/`once` *persistence* is opt-in via
-  `store "redb" { batch_resume #true }`. In-memory prior threading between passes follows the
-  same flag, except for a processor node declaring a `window` block, which threads
-  unconditionally: a backlog reaches such a node over several passes, and it accumulates
-  across passes by definition (`service/standalone.rs`, `service/windowing.rs`)
+  persistence path, one local unreplicated redb file declared by `store "redb"`, in five tables:
+  `saci_config` (raw KDL bytes), `saci_priors` (`{workflow}/{node}` to a processor's state blob),
+  `saci_cursors` (`{workflow}/{source}` to `SourceCursorMeta`), `saci_checkpoints`
+  (`{workflow}/{unix_ms:020}` to one workflow-wide snapshot: every source's cursor and replay
+  position, then every processor's state) and `saci_cursor_seeks` (`{workflow}/{source}` to the seek
+  a cursor reset queued and what became of it: `Pending`, `Rewound` or `Unsupported`). A cursor or
+  prior save writes its current row only, so a saved cursor costs no history row; a checkpoint is
+  the one history. `save_checkpoint` keeps the newest 24 per workflow (`MAX_CHECKPOINTS`).
+  `Checkpointer` (`src/service/checkpoint.rs`) takes one at most every 5 minutes
+  (`CHECKPOINT_INTERVAL`; the first one an interval after the run starts), between arrivals with
+  no carried tail, and logs a failed write and goes on. The stream runner checkpoints whenever a
+  store is configured; the standalone runner only with `batch_resume`, since that is what persists
+  processor state. `apply_seeks` runs before the first poll in both runners, whatever
+  `batch_resume` says: it hands each source its queued seek (`pending_seek`), records the answer
+  (`finish_seek`), logs a source that reports `Unsupported` and runs it from its own position, and
+  fails the start on a seek error, which stays queued for the next start. `reset_workflow`
+  restores the newest checkpoint at or before `to_unix_ms` (and, with `items_processed`, one
+  where every target source's count is at or below it): it rewrites each target's cursor, with
+  `reset_priors` every processor's state, and queues a seek to the checkpoint's time and position;
+  with no checkpoint it sets the cursor to the given targets, clears the priors and queues a seek
+  to the time or the origin. It only writes rows, so the supervisor stops the runner first.
+  `inspect_workflow` reports cursors, processors with state, retained checkpoint times and each
+  source's seek state; `delete_source_cursor` and `delete_prior` remove single rows.
+  Stream mode persists cursors and priors whenever a store is configured; `interval`/`cron`/`once`
+  *persistence* is opt-in via `store "redb" { batch_resume #true }`. In-memory state carry between
+  passes follows the same flag, except for a processor node declaring a `window` block and an
+  `operator` node whose descriptor says `stateful` (`interval_join`, `lookup_join`, a stateful
+  `deduplicate` or `unique`, and so on), which carry
+  unconditionally: a backlog reaches such a node over several passes, and it accumulates across
+  passes by definition (`service/standalone.rs`, `service/windowing.rs`)
+- `NodeState` (`src/service/runner.rs`): the state one processor node carries from batch to
+  batch, shared by the standalone, stream and cluster DAG runners. A runtime whose
+  `keeps_live_state()` is true holds the state itself: `seed` calls `restore_live_state` with a
+  persisted blob, `run` calls `run_live` with no encode (and `restore_live_state(None)` first when
+  the node carries nothing), and `persistable` calls `encode_live_state`, which runs only when a
+  save is about to write (`save_prior`, a checkpoint through `carried_blobs`). Any other runtime
+  gets `run_batch` with the blob its previous run returned as `prior`. A cluster DAG node keeps its
+  `NodeState` in memory and persists none.
 
 ## Service layer (`src/service/`, `src/service/cli/`, `src/bin/saci-service/`)
 
@@ -454,8 +520,15 @@ Key types:
   `AlertEvent`, `AlertEventKind`, `WebhookTargetSpec`, `SlackTargetSpec`, `PagerDutyTargetSpec`)
 - `RunMode::Cron { expr, timezone }` and per-workflow `WorkflowSpec.run`: standalone workflows
   accept 5-field/6-field cron expressions and standard macros (`@hourly`, `@daily`, etc.) with
-  UTC, fixed offsets, or IANA timezones (built-in DST rules plus `/usr/share/zoneinfo` TZif fallback
-  in `cron.rs`). `WorkflowSpec.run: Option<RunMode>` overrides the service-wide `run` node per
+  UTC (`UTC`, `GMT`, `Z`, `Etc/UTC`, any case), fixed offsets (`+HH:MM` and shorter spellings), or
+  any IANA zone of the tz database compiled into the binary (`chrono-tz` through
+  `arrow_array::timezone::Tz`, so a host without tzdata behaves like any other; IANA names are
+  case-sensitive). A local time a spring-forward skips never fires; at a fall-back a schedule with
+  a fixed hour fires once, at its first pass, and one with `*` in the hour field fires every real
+  hour. The runner fixes the target once per wait and compares it with the system clock every
+  100 ms slice, so a step forward past it fires at once and a step back waits it out; a pass that
+  overruns its tick waits for the next match, and a schedule with no fire time within 9 years
+  stops the workflow with a configuration error. `WorkflowSpec.run: Option<RunMode>` overrides the service-wide `run` node per
   workflow in standalone mode (refused in cluster mode), letting a single config mix `"stream"`,
   `"cron"`, `"interval"`, `"continuous"`, and `"once"` workflows; `FlowPlan::from_config` resolves
   per-workflow `FlowSettings` defaults from `workflow.run.as_ref().or(standalone_run)`
@@ -463,22 +536,37 @@ Key types:
   supporting `webhook`, `slack`, and `pagerduty` targets with `events` filter, per-target/global
   `cooldown_ms` deduplication, and `timeout_ms`. Non-blocking dispatcher wired into `Healer`
   (`HealExhausted`), `DeadLetterQueue` (`DlqRecorded`, `DlqLost`), and `run_supervised`
-  (`WorkflowFailed`), and updated live on hot-reload via `AlertDispatcher::update_config`
+  (`WorkflowFailed`), and updated live on hot-reload via `AlertDispatcher::update_config`. `flush(timeout)`
+  waits until every event emitted so far (a cooled-down one included) is delivered or dropped and
+  returns whether the queue emptied; `serve` calls it at exit for at most 5 seconds
+  (`ALERT_FLUSH_BUDGET`, and within the shutdown deadline), so a `workflow_failed` from a runner
+  that just exited still leaves. A delivery error names the target id, never the URL (Slack and
+  PagerDuty URLs are secrets).
 - `LineageConfig`, `LineageDispatcher`, and `src/service/lineage.rs`: optional top-level `lineage`
   block (`enabled`, `endpoint`, `api_key`, `namespace`, `job_prefix`, `emit_on` = `"lifecycle"` |
   `"pass"`, `timeout_ms`) computing dataset and transitive `ColumnLineageDatasetFacet` provenance
   across sources, operators, wasm/plugin processors, and sinks, serving `GET /api/lineage` and
   `GET /api/workflows/{id}/lineage` (`src/service/http/lineage.rs`) and asynchronously posting
   OpenLineage v2 `START`/`RUNNING`/`COMPLETE`/`FAIL`/`ABORT` events with per-source/per-sink
-  `rowCount` statistics (`emit_pass_with_node_rows`/`emit_complete_with_node_rows`). Updated on
+  `rowCount` statistics (`emit_pass_with_node_rows`/`emit_complete_with_node_rows`), carried in
+  `LineageDataset::input_facets` and `output_facets` (`inputStatistics`/`outputStatistics`), not in
+  the dataset `facets`. A dataset's namespace is its connector's URI (`kafka://orders`, from
+  `connector_uri`), so two connectors that name their resource alike stay distinct.
+  `wants_pass_events()` is true while lineage is enabled with `emit_on "pass"`, kept current by
+  `update_config`; a runner checks it before it builds per-pass row counts. Updated on
   reload via `LineageDispatcher::update_config` and `update_workflow_nodes`.
 - `ServiceEncryptionConfig` (`encryption { active_key "..." key "..." env|file|hex|base64 ... }`):
   optional top-level keyring and default AEAD algorithm (`aes-256-gcm` or `chacha20-poly1305`).
   Consumed by `codec.encryption` (`CodecEncryptionConfig`), `source.decrypt`, and `sink.encrypt`
   (`NodeCryptoConfig`, supporting `fields` or `mode="payload"`, `encoding="binary"|"base64"`, and
-  per-node algorithm/key overrides). When `source.decrypt` or `sink.encrypt` is set,
+  per-node algorithm/key overrides on `sink.encrypt` only: a `source.decrypt` block reads the
+  algorithm and key id from each envelope, so it refuses `algorithm` and `active_key`). When `source.decrypt` or `sink.encrypt` is set,
   `ServiceBuilder` rewrites the declared `field` entries to the wire type (`binary`/`utf8`) before
-  constructing the inner `Rebuilder` and wraps outside `HealingSource`/`HealingSink`. Embedders can
+  constructing the inner `Rebuilder` and wraps outside `HealingSource`/`HealingSink`. A sink whose
+  codec encrypts (`sink_rebuild`) answers `Rebuild::No`: it is sealed once at finish, so a rebuild
+  would append a second, unfinished stream, and `resolve_heal` refuses a local `heal` block on it
+  and skips an inherited one. `KeySpec`'s `Debug` prints inline `hex`/`base64` key material as
+  `[REDACTED]`. Embedders can
   also supply a provider programmatically via `ServiceBuilder::key_provider`. All four blocks parse
   unconditionally; when `crypto` is disabled, `validate_build_capabilities` and `ServiceBuilder`
   refuse them naming `--features crypto`.
@@ -496,7 +584,9 @@ Key types:
   then a host starting with `[` without a closing `]` around an `Ipv6Addr` (`{addr:?} has an
   unclosed or invalid IPv6 bracket`) and an unbracketed host containing `:` (`{addr:?}: an IPv6
   host must be bracketed, e.g. [::1]:9000`), a port that is not plain digits without a leading
-  zero, and a non-IP host with characters other than ASCII alphanumerics, `.` and `-`.
+  zero, a non-IP host with characters other than ASCII alphanumerics, `.` and `-`, a non-IP host
+  whose last label starts with a digit (`0:9000`, `127.1:9000`, `0x0a.0.0.1:9000`: the system
+  resolver reads them as IPv4), and an unspecified IP including `::ffff:0.0.0.0`.
   `ServiceConfig::validate` then refuses two peers sharing an addr (compared ignoring ASCII
   case), a `listen_addr` equal to another peer's addr, a listed node whose `listen_addr` differs
   from its own `ip:port` peer addr (a hostname peer addr is not compared), a listed node with a
@@ -516,13 +606,17 @@ Key types:
   `on_violation`, `quarantine_into`, `diagnostics`, and bounded `max_keys` on stateful `unique`,
   `sort`, `top_n`, `unnest`, `join`, `interval_join`, `lookup_join`, `deduplicate`, and
   `exchange` / `repartition` / `shuffle` backed by `ExchangeSystem`) built by
-  `src/service/operator_builder.rs` (`connector = "operator:<kind>"`) with automatic in-memory
-  state carry in standalone runs for stateful kinds and per-branch `BranchPayloads` row-split
+  `src/service/operator_builder.rs` (`connector = "operator:<kind>"`), each a `Pipeline` runtime.
+  The build checks column references against the input schema, refuses a `route` or `quality`
+  output link whose branch label is missing or not declared, refuses an out-of-range numeric
+  option instead of clamping it, and names the workflow and the operator in every error. The
+  stateful kinds (`interval_join`, `lookup_join`, a stateful `deduplicate`, `window`, and `quality`
+  with a stateful `unique` rule) are built on `Pipeline::live_state`, so the runners hold their
+  state in memory (`NodeState`) and encode it only to persist it, with per-branch `BranchPayloads` row-split
   delivery via `RuntimeOutput`. Source-side corrupt records drained under `on_corrupt="dlq"` are
   stored in `DeadLetterQueue` under `corrupt:<source_id>` (retained for inspection/purge, skipped
   by replay without auto-replay churn). `#[serde(deny_unknown_fields)]` means a key the service
-  cannot honour is a parse error, not a silently dropped section.
-  error, not a silently dropped section. The `wasm` and `plugin` fields, and the `window`
+  cannot honour is a parse error, not a silently dropped section. The `wasm` and `plugin` fields, and the `window`
   block either carries, are declared unconditionally, like `ServiceMode::Cluster`: the schema
   is the same in every build, so a node whose host is compiled out, or a `window` block in a
   build without the windowing engine, is a named feature refusal
@@ -714,13 +808,23 @@ Key types:
   its leader at startup), `RebalanceGate`, `eviction_confirmed`, `EvictionProbe { after,
   interval }` (default `EVICTION_PROBE_AFTER` 10 s, `EVICTION_PROBE_INTERVAL` 5 s, both private),
   `probe_due`, `eviction_verdict`, and
-  `contact_proven(&RaftMetrics)` (`last_leader_contact` set, or leader with
-  `last_quorum_acked`, or leader as the only voter), `published_role(view, proven)` (an unproven
+  `contact_proven(&RaftMetrics)` (`last_leader_contact` set, or `leading_proven`: leader with
+  `last_quorum_acked`, or leader as the only voter), `member_confirmed` and
+  `membership_confirmed(replies, node_id, needed)` (at least `needed` replies, the
+  `confirmation_quorum` of the own-log voters with this node counted when it is one, and among
+  those at the highest term a peer that leads in its own view and lists this node as voter or
+  learner, so a deposed leader answering alone settles nothing),
+  `published_role(view, proven)` (an unproven
   `Voter`/`Learner` publishes `Pending`, so a restarted node runs nothing until the leader
-  replicates to it; `proven` latches in the watcher),
+  replicates to it; the watcher passes `proven && confirmed`: both latch, and `confirmed` starts
+  true on a first start and false when `had_marker`, becoming true on a `Member` verdict or once
+  `leading_proven`, because a heartbeat the leader began before it removed this node can land
+  after the node restarted, and contact alone would publish a removed node as a voter),
   `spawn_membership_watcher(.., probe: EvictionProbe, had_marker)` (`had_marker` =
   `bootstrap.lock` existed at start), spawned unconditionally and held in an
-  `AbortOnDropHandle`: every 500 ms it resyncs the exchange ring
+  `AbortOnDropHandle`: it takes a probe's verdict the moment it lands (a `select!` arm, so a
+  restarted member waits one round trip, not a tick; no verdict waits for the next tick, so a
+  refused connect cannot spin), and every 500 ms it resyncs the exchange ring
   when voters or addresses change (skipped once `evicted` is set, so the ring a notice installed
   stays), publishes the role on a `watch`, and, under `auto_rebalance` on the leader, runs the
   rebalance proposal in a spawned task. `RebalanceGate::due(&mut self, width, now)` tracks the
@@ -728,18 +832,26 @@ Key types:
   (`SaciError::Configuration`, logged `auto-rebalance refused; not retrying until the voter
   count changes` at `error`) and backs other failures off 1 s doubling to
   60 s (`auto-rebalance failed; retrying with backoff` at `warn`, first failure only), both on
-  `saci::cluster`. `probe_due(role, leaderless_for, since_last_probe, cfg, had_marker)` (given the role of the
-  node's own view, not the published one): a `Pending` node with `had_marker` probes every
-  `cfg.after`; a `Voter` probes
+  `saci::cluster`. `probe_due(role, leaderless_for, since_last_probe, cfg, had_marker, confirmed)` (given the role of the
+  node's own view, not the published one): a `Voter` or `Learner` that has not `confirmed` its
+  membership probes at once and every pass (see `membership_confirmed` above); after that a
+  `Pending` node with `had_marker` probes every `cfg.after`; a `Voter` probes
   once leaderless for `cfg.after`, then every `cfg.interval`; a `Learner` every `cfg.after`
-  whatever it sees of a leader. The probe sends `MembershipQuery` to every other voter at once
-  (`join_all`) and `eviction_verdict(replies, asked, node_id)` answers `Some` only when more than
+  whatever it sees of a leader. The probe (`ask_membership(peers, node_id, confirm:
+  Option<usize>)`, peers at their configured address first, `probe_peers`) sends
+  `MembershipQuery` to every other voter at once and ends with `MembershipVerdict::Member` as
+  soon as the replies so far satisfy `membership_confirmed` (only when `confirm` holds the
+  `confirmation_quorum`, so a silent peer holds nothing up), else with
+  `eviction_verdict(replies, asked, node_id)` once every
+  peer answered or failed: `Some` only when more than
   half of the asked voters replied and a reply at the highest term is `eviction_confirmed` (the
   replying node is the leader in its own view and lists this node neither as voter nor as
-  learner), so a deposed leader's lower-term view never evicts. On a verdict the watcher pins
+  learner), so a deposed leader's lower-term view never evicts. On a `Removed` verdict the watcher pins
   the ring to that membership (`pin_exchange_members`) and sets `evicted`. After publishing
   `Removed` it keeps running until cancel: every `REMOVED_RING_REFRESH` (1 s) it asks the pinned
-  ring's other members and re-pins when the verdict's voters differ, so a node that joined during
+  ring's other members and re-pins when the verdict's voter ids differ from the ring's (ids, not
+  addresses: the ring keeps the addresses this node was configured with, which the survivors never
+  advertise), so a node that joined during
   the drain receives the removed node's outbox. `wait_for_raft_settled(handle,
   election_timeout_ms)` runs no probe (a node its own log lists as a voter starts as a
   `Follower`, so the first poll returns) and returns early once `evicted` is set. A driver
@@ -757,24 +869,30 @@ Key types:
   sources on every voter, polling each in an owned future raced only against the stop token, so
   a blocked source stalls nothing; it arms a source only when its outbox is empty and the role is
   `Voter`, and paces sources with `FlowController` exactly like `continuous`. While the outbox
-  holds more than `outbox_high_water` (`OUTBOX_HIGH_WATER`, 64 MiB) a pass admits no source rows,
-  skips links into and runs no processor that `feeds_exchange` (computed in `from_built` in
-  reverse topological order: an outbound `partition_by` edge, an `operator:exchange`/
-  `repartition`/`shuffle` connector, a `native` runtime, or a processor downstream that feeds it)
-  and no `entry_point` processor (one no edge targets), except a `local_exchange` operator (an
-  `operator:exchange`/`repartition`/`shuffle` node whose every edge has no `partition_by` and
-  targets a sink or a non-feeder) while `has_pending_for_processor` holds rows for it, since only
-  it drains that inbox; every other processor and every sink
-  link still moves, and a drain pass ignores the limit. An entry-point processor runs on every
-  non-drain pass, rows or not, and returns `ProcessorRun::Idle` when it delivered nothing, so an
-  idle generator does not spin the loop. Every pass, drain passes included, flushes through
-  `kick_flush`, which spawns `flush_outbox` into `flush_task` (an `AbortOnDropHandle`) when none
-  is running, so a frozen peer never blocks a pass or uses up the drain budget; the drain loop's
-  no-progress sleep waits for the background send, and `finish` aborts what is left. `kick_flush` and
-  `finish` first reap a finished `flush_task` with `now_or_never` and log a `JoinError` as
+  holds more than `outbox_high_water` (`OUTBOX_HIGH_WATER`, 64 MiB) a pass admits no source rows
+  and runs no processor that `feeds_exchange` (computed in `from_built` in reverse topological
+  order: an outbound `partition_by` edge, an `operator:exchange`/`repartition`/`shuffle`
+  connector, a `native` runtime, or a processor downstream that feeds it) or is an `entry_point`
+  (one no edge targets), unless it owns rows: a link drained rows into it in this pass (`inbound`)
+  or `has_pending_for_processor` holds rows for its exchange stage. Every link drains, gated or
+  not, because the peer that filled a link's inbox may itself be gated on its outbox waiting for
+  this node, so the overshoot is one inbox per stage; every sink link still moves, and a drain
+  pass ignores the limit. The high water is read once per step. An entry-point processor runs on
+  every non-drain pass, rows or not, and returns `ProcessorRun::Idle` when it delivered nothing,
+  so an idle generator does not spin the loop. Every pass, drain passes included, flushes through
+  `kick_flush`, which spawns `flush_outbox` into the `flush_tasks` `JoinSet` whenever
+  `ExchangeRouter::has_flushable` says a target is idle and due, so a frozen peer blocks neither a
+  pass, the drain budget nor the other peers' sends (each target has one sender at a time); the
+  drain loop's no-progress sleep waits for the background sends, and `finish` aborts what is left
+  and waits for the tasks to drop, which frees their targets. `kick_flush` and `finish` first
+  reap finished tasks with `try_join_next` and log a `JoinError` as
   `exchange flush task failed` (`error`, `saci::cluster`). `interrupt` and the drain deadline
-  are checked only before a processor run starts; a started `run_batch` is never dropped (a
-  native stage holds the dataset in `spawn_blocking`). The cluster DAG records no processor
+  are checked before a processor run touches its dataset, so a run cut short there has advanced no
+  watermark; a started `run_batch` is never dropped (a
+  native stage holds the dataset in `spawn_blocking`). A node runs through its `NodeState`, which
+  the DAG keeps in memory and never persists. A routing decision that names a branch no link
+  carries is logged as `routing decision names a branch no link carries (continuing)` (`warn`,
+  `saci::cluster`) and otherwise ignored. The cluster DAG records no processor
   series itself (the runtime does, as in standalone). A peer slice for a sink whose component
   differs from the edge's is refused through `fan-out append error (continuing)`. The runner
   counts and continues past source, processor and append errors (`fan-out append error
@@ -787,7 +905,9 @@ Key types:
   `count_dropped_batch` (node `errors`, `batches_failed`, `iteration_errors`, `pass_error`). It
   delivers processor-to-processor edges with the same
   component selection as `forward_into_evolved`/`forward_with_branch_override`, and inserts only
-  `DistributedExchangeResource` (never `KeyPartition`). On stop it closes the workflow on the
+  `DistributedExchangeResource` (never `KeyPartition`), and only for a processor whose runtime may
+  embed the exchange (`wants_exchange_resource`: a `native` runtime or an
+  `exchange`/`repartition`/`shuffle` operator; wasm, plugin and sql nodes never read it). On stop it closes the workflow on the
   router, drains for up to `DRAIN_BUDGET` (10 s) without replaying dead letters, finishes sinks,
   and finishes sources only when everything drained (else it logs `undelivered rows at shutdown;
   sources not finished` at `error` on `saci::cluster` with `outbox_rows`, `inbox_rows` and
@@ -810,8 +930,11 @@ Key types:
   `ClusterSlot` that `run_cluster_workflows` fills, exist in every build); `MembershipError` maps to 404
   `NotMember`, 400 `LastVoter`, 409 `Conflict`, 503 `NoLeader`, 504 `Timeout` and `InProgress`, 400 `InvalidAddr`, 502 otherwise;
   a bad join `addr` or a non-UUID instance id is 400; a join for a node id and address the
-  membership does not list first probes `request_membership(addr)` for 5 s and answers 400
-  `nothing answers the SACI peer protocol` on failure; the three request structs are
+  membership does not list and whose id is not a removed one (`ClusterController::removed_members`,
+  a `spawn_blocking` read of the replica, so a removed node need not be listening to be refused
+  with 409) first probes `request_membership(addr)` for 5 s and answers 400
+  `nothing answers the SACI peer protocol` on failure; a failed probe and a refusal at an address
+  that is no member's `forget_peer_pools` of that address, a member's pools stay; the three request structs are
   `deny_unknown_fields`; for join/leave axum answers 400 for invalid JSON, 415 without
   `content-type: application/json` and 422 for JSON missing or adding fields; `rebalance`
   reads raw bytes: empty is `{}`, a body without a JSON `content-type` is 415, a bad or
@@ -964,8 +1087,8 @@ Key types:
   `Rebuilder` is the single connector-construction path: `build_source_node`/`build_sink_node`
   build the initial instance through it too, so a heal cannot drift from the first build. It
   captures `Arc<Registry>` plus the node's `connector` name, `config`, bound codec, channel
-  bridge and `Option<RetryMode>` (`None` for a stream-mode source, matching
-  `sources_take_retry_wrapper`).
+  bridge and `Option<RetryMode>` (`None` when the workflow's effective run mode is `stream`, so
+  a stream-mode source gets no `RetryingSource` wrapper; see `retry_sources` in `builder.rs`).
   Which nodes are reached is the connector's answer, not a list here: `builder::resolve_heal`
   consults `Connector::rebuild(role, &config)` for that node's own config.
   A `Rebuild::No` on a node that declares its **own** `heal` block is a load-time configuration error
@@ -1035,17 +1158,50 @@ Key types:
   hands to every build, so the control plane and the runner read one summary. A library embedder
   with no registry gets a private `DlqShared`. See
   `docs/content/service/operate/dead-letter-queue.md`.
-- Backfill & live hot-reload (`src/service/backfill.rs`, `src/service/serve.rs`, `src/service/lifecycle.rs`):
-  `parameterize_workflow` substitutes `${start_date}`, `${end_date}`, and custom `${KEY}` params
-  into workflow configs while forcing `RunMode::Once`; `apply_time_window` wraps sources with
-  `TimeWindowSource` to filter batches against `time_field` within `[start_date, end_date]`. In
+- Backfill, cursor reset & live hot-reload (`src/service/backfill.rs`, `src/service/serve.rs`,
+  `src/service/lifecycle.rs`): `parameterize_workflow` substitutes `${start_date}`, `${end_date}`,
+  and custom `${KEY}` params into workflow configs while forcing `RunMode::Once`;
+  `apply_time_window` wraps sources with `TimeWindowSource` to filter batches against `time_field`
+  within `[start_date, end_date]` (a batch wholly outside the window comes back empty, so the
+  runner can drain the inner source's corrupt records; it forwards `set_skip_corrupt`,
+  `drain_corrupt`, `seek` and `position`). `prepare_backfill` builds the second instance beside
+  the live one under its own namespace: workflow id `backfill/{id}`, node ids `{node}#backfill`,
+  so its processor state, metrics and checkpoints never meet the live workflow's, and with no
+  dead letter queue, inspector or lineage. `--reset-state` clears that namespace's priors first;
+  otherwise it continues from the previous backfill's. `backfill_conflicts` answers
+  `LifecycleError::Conflict` (HTTP 409) when a node has the same id, connector and config as a
+  live one and `exclusive_reason` says instances of its connector exclude each other. That
+  classifier (`builder.rs`) answers per built-in connector and role: `channel` always, `file`
+  sinks, `redb`, listening sources (`tcp`/`udp`/`peer`, `http-listen`, a push `otlp-*` source)
+  yes; `file` sources, `kafka`, `nats`, the databases, `s3`, `http`, `clickhouse`, `tcp`/`udp`/
+  `peer` sinks and pull or sink OTLP no; any connector this crate does not ship is assumed
+  exclusive. A backfill runs beside the live runner and survives its stops, restarts and
+  reloads; a second request while one runs is also a 409. `saci-service backfill --local` runs
+  one backfill from `--config` through `prepare_backfill(None, ..)` and coordinates with nothing.
+  A cursor reset (`LifecycleRegistry::reset_cursors`, `SupervisorAction::ResetCursors`) is applied
+  by the workflow's supervisor while no runner exists: a `Running`, `Pausing` or `Paused` workflow
+  is stopped, reset and restarted, a `Stopped` or `Failed` one is reset where it stands, and a
+  second reset while one is pending answers `Conflict`. In
   standalone mode, `serve` runs `run_standalone_with_reload` with a `FuturesUnordered` supervisor
-  loop, servicing both `POST /api/reload` (`POST /api/service/reload`) and Unix `SIGHUP`:
-  comparing workflow JSON specs + `.wasm`/`.so` artifact mtimes + global settings, pre-building
-  added workflows before mutating running state, draining removed workflows, live-reloading updated
-  workflows while leaving unchanged workflows running uninterrupted, syncing `DlqRegistry`
-  (`sync_with_config`) and `AlertDispatcher` (`update_config`), updating `Topology`, and persisting
-  reloaded KDL bytes to `RedbStateClient`.
+  loop, servicing both `POST /api/reload` (`POST /api/service/reload`) and Unix `SIGHUP`. A reload
+  compares workflow JSON specs + `.wasm`/`.so` artifact mtimes + global settings, then runs in
+  stages: factory settings and the dead letter queue registry follow the new config; every added
+  and changed workflow is built before anything stops (an error answers 400 and
+  `restore_settings` puts the factory back); a changed workflow whose new definition needs what
+  the running instance holds (`reload_blockers`: an exclusive connector resource, a plugin
+  library path, a `dlq` store) cannot be built beside it, so it is sent as
+  `ReloadPlan { spec, swap: Swap::StopFirst { previous, settings } }`: the supervisor stops the
+  old runner, builds, and on a build error restores the settings, restarts `previous` and answers
+  the reload with that error, while earlier stop-first swaps are swapped back, newest first; every
+  other changed workflow is sent as `Swap::Prebuilt`, which the supervisor swaps in with no build
+  after its old runner stops, and a `Stopped` workflow keeps the new definition for its next start
+  and stays stopped. With the control plane off (`http { control #false }`) there is no supervisor,
+  and `swap_unsupervised` does the same stop, build and restart-previous on a build error. Past
+  that point the reload is committed: removed workflows drain, added ones
+  start, `DlqRegistry` (`sync_with_config`), `AlertDispatcher` (`update_config`) and lineage
+  follow, `Topology` updates, and the reloaded KDL bytes persist to `RedbStateClient`. A step that
+  fails after the commit is collected, the remaining steps still run, and the reload then returns
+  the collected errors as its error.
 - HTTP control plane: `/health`, `/ready`, `/metrics`, `/status` (axum-backed, prefers dynamic
   `LifecycleRegistry::standalone_entries()` with fallback to `state.standalone_stats`), plus the inspector's
   `/api/*` and `/ui` when `observability.inspector.enabled` is set, plus `GET /api/workflows`,
@@ -1064,6 +1220,14 @@ Key types:
   moves the rest, which is the whole point of one operator action over a per-workflow script.
   `/api/service/` is a separate path rather than a reserved id, because `pause` is a legal
   declared workflow id. `/status`'s standalone entries carry `state` when the registry is present.
+  `POST .../backfill` answers `200` with the report once the backfill ends (no server timeout),
+  `400` for a parameter, build or run error, `404`, `409` for a backfill already running or one
+  that would share an exclusive resource with the live workflow, and `503` when the supervisor is
+  gone or shutdown interrupted it; `GET /api/workflows` lists a running backfill under `backfill`
+  (`WorkflowStatus::backfill`). `POST .../cursors/reset` answers `200` with a `CursorResetReport`
+  (every `seeks` entry `pending`; `GET .../cursors` shows `rewound` or `unsupported` once the
+  restarted workflow applied them), `404`, `409` for a reset already in progress, and `503`
+  with no `store "redb"`.
 - Dead letter routes (`src/service/http/dlq.rs`): `GET /api/dlq` and
   `GET /api/workflows/{id}/dlq` merged when `ServiceState::dlq` is `Some`, which `serve` sets
   from a non-empty `DlqRegistry`; `POST /api/workflows/{id}/dlq/{replay,purge}` merged only
@@ -1454,8 +1618,9 @@ both sides on the next `cargo xtask ui`.
   a parquet `http` sink. All four sinks POST to one endpoint served by `integrity_check`, the
   `saci` example that is publisher, verifier and lifecycle driver at once: it recomputes
   every derived field and FNV-1a checksum from what it published and exits non-zero on any
-  mismatch. Both stream-half workflows hold a Channel node, so the control plane answers 409 to
-  stop/start/restart and only pause/resume; audit holds none and restarts cleanly.
+  mismatch. Both stream-half workflows hold a Channel node and are rebuildable, so the verifier
+  asserts `restartable` for them and pauses and resumes `settle`, but stops and starts only
+  `audit`, because a stop redelivers a batch and the row counts are exact.
   `integrity_check` runs BEFORE both services and refuses with exit 2 while either control plane
   answers `/health`: its startup reset deletes the Kafka topic, the consumer group, the JetStream
   messages, the audit table and the replication slot, and a logical slot cannot capture WAL written
@@ -1503,8 +1668,8 @@ adds or renames a config block or key (`ServiceConfig`, or a type under `src/ser
 `lineage.rs`); changes the
 service's Rust API (`ServiceBuilder`'s chain, `BuiltWorkflow`, `BuiltWorkflowBuilder`, `RunOptions`,
 `WorkflowStats`, `serve`, `ServeOptions`, `ServeExit`, `ServiceConfig::from_kdl`, `PipelineRuntime::run_batch`);
-changes `serve.rs`, `runner.rs` (the code `standalone.rs` and `stream.rs` share) or a runner, the
-lifecycle transition table, flow control's search or guards, the healing state machine, the dead
+changes `serve.rs`, `runner.rs` (the code `standalone.rs` and `stream.rs` share, `NodeState` included) or a runner, `checkpoint.rs`, a table of `redb_state.rs`, the
+lifecycle transition table, `ReloadPlan`/`Swap`, `prepare_backfill`, `exclusive_reason`, flow control's search or guards, the healing state machine, the dead
 letter queue's store table, envelope or replay triggers, or a
 control-plane route or status code; adds, removes or re-attributes a metric series; changes a span
 name or level; changes an inspector buffer, cap or snapshot shape; changes `saci::inspector_wire`;

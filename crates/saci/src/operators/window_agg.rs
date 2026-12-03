@@ -6,7 +6,6 @@
 //! or an internal fallback when driven standalone) and emits finalized rows to
 //! `target_component` once the event-time watermark passes each window's end.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array};
@@ -14,6 +13,7 @@ use arrow_schema::{DataType, Field, Schema};
 use arrow_select::filter::filter_record_batch;
 use arrow_select::take::take;
 use async_trait::async_trait;
+use fnv::FnvHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::component::Component;
@@ -23,9 +23,12 @@ use crate::sdk::State;
 use crate::system::{System, SystemMeta};
 use crate::window::{WindowSpec, sliding_ids, tumbling_id};
 
-use super::aggregate::{AggregateSpec, aggregate_output_field, evaluate_aggregate_spec_for_groups};
-use super::hash::compute_row_keys;
-use super::time::{RecordBatchWrap, batch_to_ipc, concat_non_empty, ipc_to_batch, to_ms_array};
+use super::aggregate::{
+    AggregateSpec, GroupRows, aggregate_output_field, evaluate_aggregate_spec_for_groups,
+};
+use super::hash::intern_row_keys;
+use super::state::{StateRow, decode_buffer, encode_buffer, row_mut};
+use super::time::{concat_non_empty, to_ms_array};
 
 /// Window metadata columns emitted before grouping keys and aggregate outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,21 +54,73 @@ impl Default for WindowColumns {
     }
 }
 
-/// Checkpointable state for [`WindowAggregateSystem`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Checkpointable state for [`WindowAggregateSystem`], one row per operator
+/// instance.
+///
+/// The buffered rows stay in memory as an Arrow batch and are encoded as Arrow
+/// IPC only when the state is serialized. Each system owns the row whose
+/// `operator` equals its [`state_id`](WindowAggregateSystem::state_id).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "WindowAggregateWire")]
 pub struct WindowAggregateState {
+    /// The state id of the system this row belongs to.
+    pub operator: String,
     /// Highest event-time timestamp observed across batches (ms since epoch).
     pub watermark_ms: i64,
-    /// Rows belonging to still-open windows, encoded as an Arrow IPC stream.
-    pub buffered_ipc: Vec<u8>,
+    /// Rows belonging to still-open windows.
+    pub buffered: Option<RecordBatch>,
 }
 
 impl Default for WindowAggregateState {
     fn default() -> Self {
         Self {
+            operator: String::new(),
             watermark_ms: i64::MIN,
-            buffered_ipc: Vec::new(),
+            buffered: None,
         }
+    }
+}
+
+impl StateRow for WindowAggregateState {
+    fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    fn set_operator(&mut self, id: &str) {
+        id.clone_into(&mut self.operator);
+    }
+}
+
+/// The checkpoint form: the buffered rows as Arrow IPC bytes, empty for none.
+#[derive(Serialize, Deserialize)]
+struct WindowAggregateWire {
+    operator: String,
+    watermark_ms: i64,
+    #[serde(with = "serde_bytes")]
+    buffered_ipc: Vec<u8>,
+}
+
+impl Serialize for WindowAggregateState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WindowAggregateWire {
+            operator: self.operator.clone(),
+            watermark_ms: self.watermark_ms,
+            buffered_ipc: encode_buffer(self.buffered.as_ref())
+                .map_err(serde::ser::Error::custom)?,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<WindowAggregateWire> for WindowAggregateState {
+    type Error = String;
+
+    fn try_from(wire: WindowAggregateWire) -> Result<Self, String> {
+        Ok(Self {
+            operator: wire.operator,
+            watermark_ms: wire.watermark_ms,
+            buffered: decode_buffer(&wire.buffered_ipc)?,
+        })
     }
 }
 
@@ -77,8 +132,9 @@ impl Component for WindowAggregateState {
     fn schema() -> Arc<Schema> {
         use serde_arrow::schema::{SchemaLike as _, TracingOptions};
         let sample = WindowAggregateState {
+            operator: "x".to_string(),
             watermark_ms: 0,
-            buffered_ipc: vec![0],
+            buffered: None,
         };
         let fields =
             Vec::<arrow_schema::FieldRef>::from_samples(&[sample], TracingOptions::default())
@@ -92,6 +148,10 @@ impl Component for WindowAggregateState {
 /// Accumulates incoming rows across batches using [`WindowAggregateState`],
 /// evicts/emits closed windows once `window_end_ms <= watermark_ms`, and handles
 /// late arrivals within `allowed_lateness_ms`.
+///
+/// Each system owns the state row named by its [`state_id`](Self::state_id),
+/// `window:{source}>{target}:{time field}` by default; two aggregators sharing
+/// all three need an explicit id.
 #[derive(Debug)]
 pub struct WindowAggregateSystem {
     source_component: &'static str,
@@ -102,6 +162,7 @@ pub struct WindowAggregateSystem {
     allowed_lateness_ms: i64,
     aggregates: Vec<AggregateSpec>,
     columns: WindowColumns,
+    state_id: String,
     fallback_state: Mutex<WindowAggregateState>,
 }
 
@@ -140,6 +201,7 @@ impl WindowAggregateSystem {
         for agg in &aggregates {
             agg.validate()?;
         }
+        let state_id = format!("window:{source_component}>{target_component}:{time_field}");
         Ok(Self {
             source_component: intern_component_name(source_component),
             target_component: intern_component_name(target_component),
@@ -152,6 +214,7 @@ impl WindowAggregateSystem {
             allowed_lateness_ms: 0,
             aggregates,
             columns: WindowColumns::default(),
+            state_id,
             fallback_state: Mutex::new(WindowAggregateState::default()),
         })
     }
@@ -160,6 +223,13 @@ impl WindowAggregateSystem {
     /// watermark are dropped. Negative values are clamped to `0`.
     pub fn allowed_lateness_ms(mut self, ms: i64) -> Self {
         self.allowed_lateness_ms = ms.max(0);
+        self
+    }
+
+    /// Name the [`WindowAggregateState`] row this system owns, replacing the
+    /// default `window:{source}>{target}:{time field}`.
+    pub fn state_id(mut self, id: impl Into<String>) -> Self {
+        self.state_id = id.into();
         self
     }
 
@@ -229,15 +299,17 @@ impl WindowAggregateSystem {
         Ok(Arc::new(Schema::new(fields)))
     }
 
+    /// Aggregate the windows `input` closes over `state`, and work out the
+    /// watermark and buffer to keep. Reads `state`, changes nothing.
     fn execute_with_state(
         &self,
         input: &RecordBatch,
         host_watermark_ms: Option<i64>,
-        state: &mut WindowAggregateState,
-    ) -> SaciResult<RecordBatch> {
+        state: &WindowAggregateState,
+    ) -> SaciResult<(RecordBatch, WindowCommit)> {
         let out_schema = self.output_schema(input.schema_ref())?;
         let prev_watermark_ms = state.watermark_ms;
-        let buffered_batch = ipc_to_batch(&state.buffered_ipc)?;
+        let buffered_batch = state.buffered.clone();
 
         let time_idx = input
             .schema_ref()
@@ -268,12 +340,11 @@ impl WindowAggregateSystem {
             new_watermark_ms = new_watermark_ms.max(hwm);
         }
 
-        let threshold =
-            if prev_watermark_ms == i64::MIN || self.allowed_lateness_ms >= prev_watermark_ms {
-                i64::MIN
-            } else {
-                prev_watermark_ms - self.allowed_lateness_ms
-            };
+        let threshold = if prev_watermark_ms == i64::MIN {
+            i64::MIN
+        } else {
+            prev_watermark_ms.saturating_sub(self.allowed_lateness_ms)
+        };
 
         let new_valid = if valid_input.num_rows() > 0 {
             let ts_arr = to_ms_array(valid_input.column(time_idx))?;
@@ -301,8 +372,14 @@ impl WindowAggregateSystem {
 
         let buffered_len = buffered_batch.as_ref().map_or(0, RecordBatch::num_rows);
         if buffered_len == 0 && new_valid.num_rows() == 0 {
-            state.watermark_ms = new_watermark_ms;
-            return Ok(RecordBatch::new_empty(out_schema));
+            // Nothing buffered and nothing new: only the watermark moves.
+            return Ok((
+                RecordBatch::new_empty(out_schema),
+                WindowCommit {
+                    watermark_ms: new_watermark_ms,
+                    buffered: None,
+                },
+            ));
         }
 
         let combined = match buffered_batch {
@@ -314,8 +391,9 @@ impl WindowAggregateSystem {
         };
 
         let combined_ts = to_ms_array(combined.column(time_idx))?;
+        let n_rows = combined.num_rows();
         let row_keys = if self.key_fields.is_empty() {
-            vec![(0_i64, String::new()); combined.num_rows()]
+            None
         } else {
             let key_cols: SaciResult<Vec<&ArrayRef>> = self
                 .key_fields
@@ -328,20 +406,23 @@ impl WindowAggregateSystem {
                     Ok(combined.column(idx))
                 })
                 .collect();
-            compute_row_keys(&key_cols?)?
+            Some(intern_row_keys(&key_cols?, None)?)
         };
+        // A keyless aggregator is one key, id 0.
+        let key_id = |row: usize| row_keys.as_ref().map_or(0, |keys| keys.ids[row]);
+        let n_keys = row_keys.as_ref().map_or(1, |keys| keys.keys.len());
 
         let mut closed_groups: Vec<ClosedWindowGroup> = Vec::new();
-        let mut group_index: HashMap<(i64, String), usize> = HashMap::new();
+        let mut group_index: FnvHashMap<(i64, u32), usize> = FnvHashMap::default();
         let mut open_row_indices: Vec<u32> = Vec::new();
 
         match &self.spec {
             WindowSpec::Tumbling { size_ms, offset_ms } => {
-                for (r, (_h, key)) in row_keys.iter().enumerate() {
+                for r in 0..n_rows {
                     let ts = combined_ts.value(r);
                     let wid = tumbling_id(ts, *size_ms, *offset_ms);
-                    let start_ms = wid * *size_ms + *offset_ms;
-                    let end_ms = start_ms + *size_ms;
+                    let start_ms = wid.saturating_mul(*size_ms).saturating_add(*offset_ms);
+                    let end_ms = start_ms.saturating_add(*size_ms);
                     if end_ms <= new_watermark_ms {
                         push_closed_row(
                             &mut closed_groups,
@@ -349,7 +430,7 @@ impl WindowAggregateSystem {
                             wid,
                             start_ms,
                             end_ms,
-                            key.clone(),
+                            key_id(r),
                             r as u32,
                         );
                     } else {
@@ -362,17 +443,13 @@ impl WindowAggregateSystem {
                 slide_ms,
                 offset_ms,
             } => {
-                for (r, (_h, key)) in row_keys.iter().enumerate() {
+                for r in 0..n_rows {
                     let is_buffered = r < buffered_len;
                     let ts = combined_ts.value(r);
-                    let mut ids: Vec<i64> =
-                        sliding_ids(ts, *size_ms, *slide_ms, *offset_ms).collect();
-                    ids.sort_unstable();
-                    ids.dedup();
                     let mut has_open = false;
-                    for wid in ids {
-                        let start_ms = wid * *slide_ms + *offset_ms;
-                        let end_ms = start_ms + *size_ms;
+                    for wid in sliding_ids(ts, *size_ms, *slide_ms, *offset_ms) {
+                        let start_ms = wid.saturating_mul(*slide_ms).saturating_add(*offset_ms);
+                        let end_ms = start_ms.saturating_add(*size_ms);
                         // Buffered rows already contributed to any window that
                         // closed at `prev_watermark_ms`, so only emit/evaluate
                         // windows that remained open past `prev_watermark_ms`,
@@ -390,7 +467,7 @@ impl WindowAggregateSystem {
                                 wid,
                                 start_ms,
                                 end_ms,
-                                key.clone(),
+                                key_id(r),
                                 r as u32,
                             );
                         } else {
@@ -403,18 +480,14 @@ impl WindowAggregateSystem {
                 }
             }
             WindowSpec::Session { gap_ms } => {
-                let mut key_order: Vec<String> = Vec::new();
-                let mut by_key: HashMap<String, Vec<(i64, u32)>> = HashMap::new();
-                for (r, (_h, k)) in row_keys.iter().enumerate() {
-                    let ts = combined_ts.value(r);
-                    if !by_key.contains_key(k) {
-                        key_order.push(k.clone());
-                    }
-                    by_key.entry(k.clone()).or_default().push((ts, r as u32));
+                // Keys are numbered in order of first appearance, so the key id
+                // is also the tie-break order of the sessions.
+                let mut by_key: Vec<Vec<(i64, u32)>> = vec![Vec::new(); n_keys];
+                for r in 0..n_rows {
+                    by_key[key_id(r) as usize].push((combined_ts.value(r), r as u32));
                 }
 
-                for (key_idx, key) in key_order.into_iter().enumerate() {
-                    let mut entries = by_key.remove(&key).unwrap_or_default();
+                for (key_idx, mut entries) in by_key.into_iter().enumerate() {
                     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
                     let mut i = 0;
                     while i < entries.len() {
@@ -422,12 +495,14 @@ impl WindowAggregateSystem {
                         let mut session_last = entries[i].0;
                         let mut rows = vec![entries[i].1];
                         let mut j = i + 1;
-                        while j < entries.len() && entries[j].0 - session_last <= *gap_ms {
+                        while j < entries.len()
+                            && entries[j].0.saturating_sub(session_last) <= *gap_ms
+                        {
                             session_last = session_last.max(entries[j].0);
                             rows.push(entries[j].1);
                             j += 1;
                         }
-                        let session_end = session_last + *gap_ms;
+                        let session_end = session_last.saturating_add(*gap_ms);
                         if session_end <= new_watermark_ms {
                             rows.sort_unstable();
                             closed_groups.push(ClosedWindowGroup {
@@ -447,27 +522,31 @@ impl WindowAggregateSystem {
             }
         }
 
-        state.watermark_ms = new_watermark_ms;
-        if open_row_indices.is_empty() {
-            state.buffered_ipc.clear();
-        } else {
-            let take_idx = UInt32Array::from(open_row_indices);
-            let cols: SaciResult<Vec<ArrayRef>> = combined
-                .columns()
-                .iter()
-                .map(|c| {
-                    take(c.as_ref(), &take_idx, None).map_err(|e| {
-                        SaciError::generic(format!("WindowAggregate buffer take: {e}"))
+        let buffered =
+            if open_row_indices.is_empty() {
+                None
+            } else {
+                let take_idx = UInt32Array::from(open_row_indices);
+                let cols: SaciResult<Vec<ArrayRef>> = combined
+                    .columns()
+                    .iter()
+                    .map(|c| {
+                        take(c.as_ref(), &take_idx, None).map_err(|e| {
+                            SaciError::generic(format!("WindowAggregate buffer take: {e}"))
+                        })
                     })
-                })
-                .collect();
-            let open_batch = RecordBatch::try_new(combined.schema(), cols?)
-                .map_err(|e| SaciError::generic(format!("WindowAggregate buffer batch: {e}")))?;
-            state.buffered_ipc = batch_to_ipc(&RecordBatchWrap(&open_batch))?;
-        }
+                    .collect();
+                Some(RecordBatch::try_new(combined.schema(), cols?).map_err(|e| {
+                    SaciError::generic(format!("WindowAggregate buffer batch: {e}"))
+                })?)
+            };
+        let commit = WindowCommit {
+            watermark_ms: new_watermark_ms,
+            buffered,
+        };
 
         if closed_groups.is_empty() {
-            return Ok(RecordBatch::new_empty(out_schema));
+            return Ok((RecordBatch::new_empty(out_schema), commit));
         }
 
         closed_groups.sort_by(|a, b| {
@@ -504,6 +583,7 @@ impl WindowAggregateSystem {
             }
         }
         let group_rows: Vec<Vec<u32>> = closed_groups.into_iter().map(|g| g.rows).collect();
+        let group_rows = GroupRows::new(&group_rows);
         for agg in &self.aggregates {
             cols.push(evaluate_aggregate_spec_for_groups(
                 agg,
@@ -512,33 +592,47 @@ impl WindowAggregateSystem {
             )?);
         }
 
-        RecordBatch::try_new(out_schema, cols)
-            .map_err(|e| SaciError::generic(format!("WindowAggregateSystem output batch: {e}")))
+        let out = RecordBatch::try_new(out_schema, cols)
+            .map_err(|e| SaciError::generic(format!("WindowAggregateSystem output batch: {e}")))?;
+        Ok((out, commit))
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
         let input = data.batch_named(self.source_component)?.clone();
-        #[cfg(feature = "windows")]
         let host_wm = data
             .get_resource::<crate::windows::WindowWatermark>()
             .map(|w| w.0);
-        #[cfg(not(feature = "windows"))]
-        let host_wm = None;
 
         let out = if let Some(state_res) = data.get_resource_mut::<State<WindowAggregateState>>() {
-            if state_res.rows.is_empty() {
-                state_res.rows.push(WindowAggregateState::default());
-            }
-            self.execute_with_state(&input, host_wm, &mut state_res.rows[0])?
+            let row = row_mut(&mut state_res.rows, &self.state_id);
+            let (out, commit) = self.execute_with_state(&input, host_wm, row)?;
+            commit.apply(row);
+            out
         } else {
             let mut guard = self
                 .fallback_state
                 .lock()
                 .map_err(|_| SaciError::generic("WindowAggregateSystem fallback state poisoned"))?;
-            self.execute_with_state(&input, host_wm, &mut guard)?
+            let (out, commit) = self.execute_with_state(&input, host_wm, &guard)?;
+            commit.apply(&mut guard);
+            out
         };
 
         data.put_batch_named(self.target_component, out)
+    }
+}
+
+/// What one aggregation pass leaves in its state, computed before any of it is
+/// applied.
+struct WindowCommit {
+    watermark_ms: i64,
+    buffered: Option<RecordBatch>,
+}
+
+impl WindowCommit {
+    fn apply(self, state: &mut WindowAggregateState) {
+        state.watermark_ms = self.watermark_ms;
+        state.buffered = self.buffered;
     }
 }
 
@@ -552,18 +646,18 @@ struct ClosedWindowGroup {
 
 fn push_closed_row(
     closed_groups: &mut Vec<ClosedWindowGroup>,
-    group_index: &mut HashMap<(i64, String), usize>,
+    group_index: &mut FnvHashMap<(i64, u32), usize>,
     wid: i64,
     start_ms: i64,
     end_ms: i64,
-    key: String,
+    key_id: u32,
     row_idx: u32,
 ) {
-    if let Some(&idx) = group_index.get(&(wid, key.clone())) {
+    if let Some(&idx) = group_index.get(&(wid, key_id)) {
         closed_groups[idx].rows.push(row_idx);
     } else {
         let idx = closed_groups.len();
-        group_index.insert((wid, key), idx);
+        group_index.insert((wid, key_id), idx);
         closed_groups.push(ClosedWindowGroup {
             window_id: wid,
             start_ms,
@@ -592,7 +686,7 @@ impl System for WindowAggregateSystem {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
@@ -803,5 +897,113 @@ mod tests {
         assert_eq!(b2.column(2).as_string::<i32>().value(0), "AAPL");
         assert_eq!(b2.column(3).as_primitive::<Int64Type>().value(0), 3);
         assert!((b2.column(4).as_primitive::<Float64Type>().value(0) - 17.0).abs() < 1e-9);
+    }
+
+    /// A pipeline running one aggregator `sys` over `Sale`, writing `out`.
+    fn runtime_for(sys: WindowAggregateSystem, out: &str) -> Box<dyn PipelineRuntime> {
+        let out_schema = sys.output_schema(&sale_schema()).unwrap();
+        let mut p = Pipeline::new("w").state::<WindowAggregateState>();
+        p.data_mut().register_schema("Sale", sale_schema()).unwrap();
+        p.data_mut().register_schema(out, out_schema).unwrap();
+        Box::new(p.system(sys))
+    }
+
+    #[tokio::test]
+    async fn sliding_excludes_windows_not_containing_the_row() {
+        // Windows of [10_000 id, +25_000): a row at 29_000 is in ids 2
+        // ([20_000, 45_000)) and 1 ([10_000, 35_000)) but not in id 0
+        // ([0, 25_000)).
+        let sys = WindowAggregateSystem::new(
+            "Sale",
+            "Out",
+            "timestamp_ms",
+            WindowSpec::sliding(25_000, 10_000),
+            ["symbol"],
+            vec![AggregateSpec::count_all().alias("count")],
+        )
+        .unwrap()
+        .window_id_field(Some("window_id"));
+        let rt = runtime_for(sys, "Out");
+
+        let mut ds1 = rt.template_dataset();
+        ds1.append_record_batch("Sale", sales_batch(&[(29_000, "AAPL", 1.0)]))
+            .unwrap();
+        let out1 = rt.run_batch(&mut ds1, None).await.unwrap();
+
+        let mut ds2 = rt.template_dataset();
+        ds2.append_record_batch("Sale", sales_batch(&[(100_000, "GOOG", 1.0)]))
+            .unwrap();
+        rt.run_batch(&mut ds2, out1.state.as_deref()).await.unwrap();
+        let out = ds2.batch_named("Out").unwrap();
+        assert_eq!(out.column(0).as_primitive::<Int64Type>().values(), &[1, 2]);
+        assert_eq!(out.column(4).as_primitive::<Int64Type>().values(), &[1, 1]);
+    }
+
+    #[tokio::test]
+    async fn tumbling_at_i64_max_does_not_panic() {
+        let sys = WindowAggregateSystem::new(
+            "Sale",
+            "Out",
+            "timestamp_ms",
+            WindowSpec::tumbling(1_000),
+            ["symbol"],
+            vec![AggregateSpec::count_all().alias("count")],
+        )
+        .unwrap();
+        let rt = runtime_for(sys, "Out");
+        let mut ds = rt.template_dataset();
+        ds.append_record_batch("Sale", sales_batch(&[(i64::MAX, "AAPL", 1.0)]))
+            .unwrap();
+        rt.run_batch(&mut ds, None).await.unwrap();
+        let out = ds.batch_named("Out").unwrap();
+        assert_eq!(out.num_rows(), 1);
+        // The window end saturates instead of wrapping.
+        assert_eq!(out.column(1).as_primitive::<Int64Type>().value(0), i64::MAX);
+    }
+
+    #[tokio::test]
+    async fn late_row_dropped_when_watermark_is_zero() {
+        let sys = WindowAggregateSystem::new(
+            "Sale",
+            "Out",
+            "timestamp_ms",
+            WindowSpec::tumbling(1_000),
+            ["symbol"],
+            vec![AggregateSpec::count_all().alias("count")],
+        )
+        .unwrap()
+        .allowed_lateness_ms(5);
+        let rt = runtime_for(sys, "Out");
+
+        let mut ds1 = rt.template_dataset();
+        ds1.append_record_batch("Sale", sales_batch(&[(0, "AAPL", 1.0)]))
+            .unwrap();
+        let out1 = rt.run_batch(&mut ds1, None).await.unwrap();
+
+        // The watermark is 0 and the lateness budget 5: -100 is beyond it, so
+        // the row is dropped instead of closing window [-1000, 0).
+        let mut ds2 = rt.template_dataset();
+        ds2.append_record_batch("Sale", sales_batch(&[(-100, "AAPL", 1.0)]))
+            .unwrap();
+        rt.run_batch(&mut ds2, out1.state.as_deref()).await.unwrap();
+        assert_eq!(ds2.batch_named("Out").unwrap().num_rows(), 0);
+    }
+
+    #[test]
+    fn window_state_roundtrips_through_record_batch() {
+        let state = WindowAggregateState {
+            operator: "window_agg:x".to_string(),
+            watermark_ms: 9_000,
+            buffered: Some(sales_batch(&[(1000, "a", 1.0), (2000, "b", 2.0)])),
+        };
+        let cold = WindowAggregateState {
+            operator: "window_agg:y".to_string(),
+            ..WindowAggregateState::default()
+        };
+        let batch = WindowAggregateState::to_record_batch(&[state.clone(), cold.clone()]).unwrap();
+        assert_eq!(
+            WindowAggregateState::from_record_batch(&batch).unwrap(),
+            [state, cold]
+        );
     }
 }

@@ -22,7 +22,11 @@ use crate::connector::partition::{
     PartitionFilter, augment_batch_with_partitions, extract_hive_partitions,
 };
 use crate::connector::s3::config::S3SourceConfig;
-use crate::connector::table_format::{ObjectTableStorage, TableFormatSourceConfig, load_snapshot};
+use crate::connector::schema::at_least_one;
+use crate::connector::table_format::{
+    DataFileEntry, FileReadPlan, LoadScope, ObjectTableStorage, TableFormatSourceConfig,
+    TableSnapshot, file_read_plan, join_encoded, load_snapshot,
+};
 use crate::error::SaciError;
 use crate::io::{CorruptRecord, Source};
 use crate::schema::{EvolutionPolicy, evolve_batch};
@@ -35,6 +39,9 @@ struct PendingObject {
     location: Path,
     partitions: Vec<(String, Option<String>)>,
     schema_evolution: bool,
+    /// The table snapshot and the file's entry in it, for a table read: the
+    /// per-file read plan is built from them just before the object is read.
+    table: Option<(Arc<TableSnapshot>, DataFileEntry)>,
 }
 
 /// Object-store [`Source`] (`s3`, `gcs`, `azure`). The codec decodes; this
@@ -43,10 +50,13 @@ struct PendingObject {
 pub struct S3Source {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
+    /// The table root as an absolute URI, for the table format's file paths.
+    table_uri: String,
     codec: Arc<dyn Codec>,
     declared: Arc<Schema>,
     schema_from: SchemaFrom,
     compression: FileCompression,
+    max_decompressed_bytes: u64,
     hive_partitioning: bool,
     partition_filter: Option<PartitionFilter>,
     table_format: Option<TableFormatSourceConfig>,
@@ -71,30 +81,8 @@ impl S3Source {
         schema: Arc<Schema>,
         codec: Arc<dyn Codec>,
     ) -> Result<Self, SaciError> {
-        if let Some(tf) = &config.table_format {
-            tf.validate("S3Source")?;
-        }
         let store = config.connection.build_store("S3Source")?;
-        let partition_filter = config
-            .partition_filter
-            .as_deref()
-            .map(PartitionFilter::parse)
-            .transpose()?;
-        Ok(Self {
-            store,
-            prefix: Path::from(config.prefix),
-            codec,
-            declared: schema,
-            schema_from: config.schema_from,
-            compression: config.compression,
-            hive_partitioning: config.hive_partitioning,
-            partition_filter,
-            table_format: config.table_format,
-            pending: None,
-            current: None,
-            skip_corrupt: Arc::new(AtomicBool::new(false)),
-            corrupt: Arc::new(Mutex::new(Vec::new())),
-        })
+        Self::over_store(store, config, schema, codec)
     }
 
     #[cfg(test)]
@@ -104,8 +92,22 @@ impl S3Source {
         schema: Arc<Schema>,
         codec: Arc<dyn Codec>,
     ) -> Result<Self, SaciError> {
+        Self::over_store(store, config, schema, codec)
+    }
+
+    fn over_store(
+        store: Arc<dyn ObjectStore>,
+        config: S3SourceConfig,
+        schema: Arc<Schema>,
+        codec: Arc<dyn Codec>,
+    ) -> Result<Self, SaciError> {
+        at_least_one(
+            "S3Source",
+            "max_decompressed_bytes",
+            config.max_decompressed_bytes,
+        )?;
         if let Some(tf) = &config.table_format {
-            tf.validate("S3Source")?;
+            tf.validate_for_source("S3Source", codec.format(), config.compression)?;
         }
         let partition_filter = config
             .partition_filter
@@ -114,11 +116,13 @@ impl S3Source {
             .transpose()?;
         Ok(Self {
             store,
+            table_uri: config.connection.table_uri(&config.prefix),
             prefix: Path::from(config.prefix),
             codec,
             declared: schema,
             schema_from: config.schema_from,
             compression: config.compression,
+            max_decompressed_bytes: config.max_decompressed_bytes,
             hive_partitioning: config.hive_partitioning,
             partition_filter,
             table_format: config.table_format,
@@ -128,14 +132,14 @@ impl S3Source {
             corrupt: Arc::new(Mutex::new(Vec::new())),
         })
     }
-}
 
-fn join_prefix(prefix: &Path, rel: &str) -> Path {
-    let mut p = prefix.clone();
-    for seg in rel.split('/').filter(|s| !s.is_empty()) {
-        p = p.join(seg);
+    fn table_storage(&self) -> ObjectTableStorage {
+        ObjectTableStorage::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+            self.table_uri.clone(),
+        )
     }
-    p
 }
 
 fn relative_to_prefix(prefix: &Path, location: &Path) -> String {
@@ -174,29 +178,33 @@ impl Source for S3Source {
         if self.pending.is_none() {
             let mut objects = Vec::new();
             if let Some(tf) = &self.table_format {
-                let storage = ObjectTableStorage::new(Arc::clone(&self.store), self.prefix.clone());
-                let snap = load_snapshot(&storage, tf.kind, tf.version, tf.timestamp_as_of).await?;
-                let schema_hint = snap.schema.as_deref().unwrap_or(self.declared.as_ref());
-                for entry in snap.files {
-                    let parts: Vec<(String, Option<String>)> = entry
-                        .partition_values
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
+                let storage = self.table_storage();
+                let snap = load_snapshot(
+                    &storage,
+                    tf.kind,
+                    tf.version,
+                    tf.timestamp_as_of,
+                    LoadScope::Rows(self.partition_filter.as_ref()),
+                    None,
+                )
+                .await?;
+                let schema_hint = snap
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&self.declared));
+                let snap = Arc::new(snap);
+                for entry in &snap.files {
+                    let parts = entry.partition_pairs();
                     if let Some(f) = &self.partition_filter
-                        && !f.matches_stats(
-                            &parts,
-                            &entry.min_values,
-                            &entry.max_values,
-                            Some(schema_hint),
-                        )?
+                        && !f.matches_columns(&parts, &entry.columns, Some(schema_hint.as_ref()))?
                     {
                         continue;
                     }
                     objects.push(PendingObject {
-                        location: join_prefix(&self.prefix, &entry.path),
+                        location: join_encoded(&self.prefix, &entry.path)?,
                         partitions: parts,
                         schema_evolution: tf.schema_evolution,
+                        table: Some((Arc::clone(&snap), entry.clone())),
                     });
                 }
             } else {
@@ -235,6 +243,7 @@ impl Source for S3Source {
                             Vec::new()
                         },
                         schema_evolution: false,
+                        table: None,
                     });
                 }
             }
@@ -266,7 +275,24 @@ impl Source for S3Source {
             };
             let location = obj.location.clone();
             let partitions = obj.partitions.clone();
-            let schema_evolution = obj.schema_evolution;
+            let table = obj.table.clone();
+            // The file's way back to the table's logical shape: Delta column
+            // mapping and deletion vectors, Iceberg field ids and row deletes.
+            let plan = match &table {
+                Some((snap, entry)) => file_read_plan(&self.table_storage(), snap, entry).await?,
+                None => FileReadPlan::Plain,
+            };
+            let table_read = table.is_some();
+            // An Iceberg conformer already yields the table's shape; a
+            // column-mapped Delta file lacks the columns it never held.
+            let schema_evolution = obj.schema_evolution || matches!(plan, FileReadPlan::Delta(_));
+            let target = match &table {
+                Some((snap, _)) if self.declared.fields().is_empty() => snap
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| Arc::clone(&self.declared)),
+                _ => Arc::clone(&self.declared),
+            };
 
             // 4. Stream the object into an unnamed tempfile.
             let result = self
@@ -303,7 +329,11 @@ impl Source for S3Source {
             let _ = (&location, size);
 
             // 5. Decompress if needed and open the reader off the executor.
-            let declared_arg = if self.codec.format() == "csv" {
+            // A table's data files are self-describing Parquet: the read plan and
+            // `shape_batch` bring them to the target schema.
+            let declared_arg = if table_read {
+                None
+            } else if self.codec.format() == "csv" {
                 Some(Arc::clone(&self.declared))
             } else if schema_evolution || !partitions.is_empty() {
                 None
@@ -315,11 +345,13 @@ impl Source for S3Source {
             };
             let codec = Arc::clone(&self.codec);
             let compression = self.compression;
+            let max_decompressed_bytes = self.max_decompressed_bytes;
             let key_hint = location.to_string();
             let partitions_bg = partitions.clone();
             let skip_corrupt = self.skip_corrupt.load(Ordering::Relaxed);
             let (mut reader, object_schema) = tokio::task::spawn_blocking(move || {
-                let mut decompressed = decompress_file(spool, compression, Some(&key_hint))?;
+                let mut decompressed =
+                    decompress_file(spool, compression, Some(&key_hint), max_decompressed_bytes)?;
                 let effective_declared = match declared_arg {
                     Some(ref full) if codec.format() == "csv" && !partitions_bg.is_empty() => {
                         Some(crate::connector::partition::resolve_partitioned_csv_schema(
@@ -339,7 +371,7 @@ impl Source for S3Source {
             .await
             .map_err(|e| SaciError::generic(format!("S3Source: spawn_blocking panic: {e}")))??;
 
-            if self.schema_from == SchemaFrom::Payload && !schema_evolution {
+            if self.schema_from == SchemaFrom::Payload && !schema_evolution && !table_read {
                 let matches = if partitions.is_empty() {
                     object_schema.fields() == self.declared.fields()
                 } else {
@@ -362,7 +394,7 @@ impl Source for S3Source {
             // 6. Decode off the executor, feeding a bounded channel.
             let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
             let corrupt_bg = Arc::clone(&self.corrupt);
-            let declared_bg = Arc::clone(&self.declared);
+            let mut plan = plan;
             std::thread::spawn(move || {
                 loop {
                     let res = reader.next_batch();
@@ -375,24 +407,17 @@ impl Source for S3Source {
                     match res {
                         Ok(None) => break,
                         Ok(Some(batch)) => {
-                            let processed = if !partitions.is_empty() {
-                                augment_batch_with_partitions(
-                                    batch,
-                                    Some(&declared_bg),
-                                    &partitions,
-                                )
-                            } else {
-                                Ok(batch)
-                            }
-                            .and_then(|b| {
-                                if schema_evolution {
-                                    evolve_batch(&b, &declared_bg, EvolutionPolicy::compatible())
-                                } else {
-                                    Ok(b)
-                                }
-                            });
-                            match processed {
-                                Ok(final_batch) => {
+                            match shape_batch(
+                                &mut plan,
+                                batch,
+                                &target,
+                                &partitions,
+                                schema_evolution,
+                                table_read,
+                            ) {
+                                // Every row of the batch was deleted.
+                                Ok(None) => {}
+                                Ok(Some(final_batch)) => {
                                     if tx.blocking_send(Ok(final_batch)).is_err() {
                                         break;
                                     }
@@ -423,6 +448,34 @@ fn render_fields(fields: &Fields) -> String {
         .join(", ")
 }
 
+/// One decoded batch to the shape the pipeline sees: the table read plan
+/// (column mapping, deleted rows), then the partition columns, then evolution
+/// onto `target`. `None` when every row of the batch is deleted.
+fn shape_batch(
+    plan: &mut FileReadPlan,
+    batch: RecordBatch,
+    target: &Arc<Schema>,
+    partitions: &[(String, Option<String>)],
+    schema_evolution: bool,
+    table: bool,
+) -> Result<Option<RecordBatch>, SaciError> {
+    let Some(batch) = plan.apply(batch)? else {
+        return Ok(None);
+    };
+    let batch = if partitions.is_empty() {
+        batch
+    } else {
+        augment_batch_with_partitions(batch, Some(target), partitions)?
+    };
+    if schema_evolution {
+        evolve_batch(&batch, target, EvolutionPolicy::compatible()).map(Some)
+    } else if table && batch.schema_ref().fields() != target.fields() {
+        evolve_batch(&batch, target, EvolutionPolicy::strict()).map(Some)
+    } else {
+        Ok(Some(batch))
+    }
+}
+
 #[cfg(all(test, feature = "codec-parquet"))]
 mod tests {
     use arrow_schema::Schema;
@@ -445,21 +498,17 @@ mod tests {
             .await
             .expect("seed put succeeds");
 
-        let mut source = S3Source {
+        let mut source = S3Source::from_store(
             store,
-            prefix: Path::from("prefix"),
-            codec: Arc::new(ParquetCodec::new()),
-            declared: Arc::new(Schema::empty()),
-            schema_from: SchemaFrom::Payload,
-            compression: FileCompression::None,
-            hive_partitioning: false,
-            partition_filter: None,
-            table_format: None,
-            pending: None,
-            current: None,
-            skip_corrupt: Arc::new(AtomicBool::new(false)),
-            corrupt: Arc::new(Mutex::new(Vec::new())),
-        };
+            S3SourceConfig {
+                prefix: "prefix".to_string(),
+                schema_from: SchemaFrom::Payload,
+                ..Default::default()
+            },
+            Arc::new(Schema::empty()),
+            Arc::new(ParquetCodec::new()),
+        )
+        .expect("source");
 
         source
             .next_batch()
@@ -504,13 +553,10 @@ mod tests {
         let mut source = S3Source::from_store(
             store,
             S3SourceConfig {
-                connection: Default::default(),
                 prefix: "lake".to_string(),
                 schema_from: SchemaFrom::Payload,
-                compression: FileCompression::None,
                 hive_partitioning: true,
-                partition_filter: None,
-                table_format: None,
+                ..Default::default()
             },
             declared,
             Arc::new(ParquetCodec::new()),
@@ -523,5 +569,58 @@ mod tests {
             .expect_err("payload schema mismatch must fail even when hive_partitioning=#true");
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("unexpected"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn an_object_expanding_past_the_ceiling_is_refused() {
+        use std::io::Write;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        store
+            .put(
+                &Path::from("lake/bomb.parquet.gz"),
+                PutPayload::from(gz.finish().unwrap()),
+            )
+            .await
+            .unwrap();
+        let mut source = S3Source::from_store(
+            store,
+            S3SourceConfig {
+                prefix: "lake".to_string(),
+                schema_from: SchemaFrom::Payload,
+                compression: FileCompression::Auto,
+                max_decompressed_bytes: 1024,
+                ..Default::default()
+            },
+            Arc::new(Schema::empty()),
+            Arc::new(ParquetCodec::new()),
+        )
+        .expect("source");
+        let err = source
+            .next_batch()
+            .await
+            .expect_err("a bomb must fail instead of filling the disk");
+        assert!(
+            err.message().contains("max_decompressed_bytes"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn zero_ceiling_is_a_configuration_error() {
+        let Err(err) = S3Source::from_store(
+            Arc::new(InMemory::new()),
+            S3SourceConfig {
+                max_decompressed_bytes: 0,
+                ..Default::default()
+            },
+            Arc::new(Schema::empty()),
+            Arc::new(ParquetCodec::new()),
+        ) else {
+            panic!("zero is refused");
+        };
+        assert_eq!(err.category(), "configuration");
     }
 }

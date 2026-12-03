@@ -1,6 +1,6 @@
 +++
 title = "otlp-logs"
-description = "The otlp-logs connector speaks OTLP/HTTP logs in and out: a source that listens for exporters or reads a url, a sink that posts to a collector, and the thirteen-column Arrow view both share."
+description = "The otlp-logs connector speaks OTLP/HTTP logs in and out: a source that listens for exporters or reads a url, a sink that posts to a collector, and the fourteen-column Arrow view both share."
 template = "subpage.html"
 weight = 14
 [[extra.facts]]
@@ -84,7 +84,7 @@ the sink can take rows from anywhere.
 - The `connector-otlp` feature (`--features server,connector-otlp`).
 - `run "stream"` whenever a listening source is declared (a `stop_at_end` pull source reaches EOF
   and runs in batch modes too).
-- `field` lines only when the pipeline projects or narrows away from the canonical thirteen columns.
+- `field` lines only when the pipeline projects or narrows away from the canonical fourteen columns.
 
 No `codec` node is declared: an OTLP request is already the wire format.
 
@@ -104,9 +104,13 @@ source "logs_in" connector="otlp-logs" component="LogRecord" {
 }
 ```
 
-`bind` defaults to `127.0.0.1:4318` and `path` defaults to `/v1/logs`. The listener accepts
-HTTP/1.1 and HTTP/2 over plain TCP or TLS/mTLS (`tls { cert_file ...; key_file ...;
-client_ca_file ... }`).
+`bind` defaults to `127.0.0.1:4318` and `path` defaults to `/v1/logs`. A `mode kind="push"` block
+that names no `path` takes the same default. The listener accepts HTTP/1.1 and HTTP/2 over plain
+TCP or TLS/mTLS (`tls { cert_file ...; key_file ...; client_ca_file ... }`).
+
+A request may carry `content-encoding: gzip`, which is what the OpenTelemetry Collector sends by
+default. Any other encoding answers `415`, a body that inflates past `max_body_bytes` answers
+`413`, and a body that is not valid gzip answers `400`.
 
 ## 2. A url instead of a listener
 
@@ -116,7 +120,6 @@ Set `mode kind="pull"` to fetch an OTLP/HTTP endpoint once (`stop_at_end #true`)
 source "logs_in" connector="otlp-logs" component="LogRecord" {
     config {
         mode kind="pull" url="http://127.0.0.1:8888/v1/logs" stop_at_end=#true
-        buffer 64
     }
 }
 ```
@@ -139,6 +142,17 @@ sink "logs_out" connector="otlp-logs" component="LogRecord" {
 `encoding` selects `"protobuf"` (default) or `"json"`. Rows are grouped into `ResourceLogs` and
 `ScopeLogs` by `resource_attributes`, `scope_name`, and `scope_version`.
 
+The sink reads a canonical text column only as `utf8`, and refuses `largeutf8` and the other string
+types, naming the column. A time, severity or flags column must be a number or a timestamp.
+`body_type` `"json"` sends `body` as a structured value, and any value other than `"string"` or
+`"json"` is an error.
+
+A record whose trace or span id is not 16 or 8 bytes reads those columns as null, which is how OTLP
+defines an id of the wrong length. The attributes of a record's instrumentation scope have no column
+of their own. They travel in `attributes` under the key `otel.scope` as an object with `name`,
+`version` and `attributes`, and the sink restores them. `scope_name` and `scope_version` win over
+the embedded name and version when both are set.
+
 ## 4. Validate and run
 
 `examples/configs/otlp_observability.kdl` runs an `otlp-logs` workflow alongside an `otlp-traces`
@@ -151,7 +165,7 @@ saci-service validate --config examples/configs/otlp_observability.kdl --connect
 saci-service serve --config examples/configs/otlp_observability.kdl
 ```
 
-## Canonical schema (13 columns)
+## Canonical schema (14 columns)
 
 | Column | Type | Null | What it holds |
 |---|---|---|---|
@@ -159,7 +173,8 @@ saci-service serve --config examples/configs/otlp_observability.kdl
 | `observed_timestamp` | uint64 | yes | observed time in Unix nanoseconds when non-zero |
 | `severity_number` | int32 | no | numeric OTLP severity (`0`–`24`) |
 | `severity_text` | utf8 | yes | severity label (`"INFO"`, `"ERROR"`, etc.) |
-| `body` | utf8 | yes | log body string or JSON-serialized structured `AnyValue` |
+| `body` | utf8 | yes | the log body string, or the JSON text of a structured body when `body_type` is `"json"` |
+| `body_type` | utf8 | yes | `"json"` when `body` holds the JSON text of a non-string body, null or `"string"` when it is the string body itself |
 | `trace_id` | utf8 | yes | 32-char lowercase hex W3C trace ID |
 | `span_id` | utf8 | yes | 16-char lowercase hex W3C span ID |
 | `flags` | uint32 | yes | W3C trace flags when non-zero |

@@ -79,9 +79,9 @@ variables.
 | `cluster join --node-id N --addr HOST:PORT` | Adds node `N` at its peer (Raft and exchange) address and promotes it to voter. `--learner` keeps it a non-voting learner. Accepts `--url URL`. |
 | `cluster leave --node-id N` | Removes node `N` from the membership. Accepts `--url URL`. |
 | `cluster rebalance` | Releases claims and reshards accumulator state across the current voters. Repeatable `--removed-instance UUID`, the `instance=` value `cluster members` printed for a departed node, releases its active claims at once. Accepts `--url URL`. |
-| `backfill WORKFLOW` | Run a parameterized historical backfill (`run "once"` over `[--start, --end]`) against a running service or locally with `--local`. Accepts `--time-field`, repeatable `--param KEY=VALUE`, `--reset-state`, and `--url URL`. |
-| `cursor list WORKFLOW` | Print current source cursors, timestamped checkpoint snapshots, and processor priors from `/api/workflows/{id}/cursors`. Accepts `--url URL`. |
-| `cursor reset WORKFLOW` | Roll back source cursors and priors to a checkpoint (`--to TIMESTAMP` or `--to-unix-ms MS`) or reset to origin (`--source ID`, `--items-processed N`, `--keep-priors`). |
+| `backfill WORKFLOW` | Run a parameterized historical backfill beside the live workflow (`run "once"` over `[--start, --end]`) against a running service or locally with `--local`. Accepts `--time-field`, repeatable `--param KEY=VALUE`, `--reset-state`, and `--url URL`. |
+| `cursor list WORKFLOW` | Print current source cursors, checkpoint timestamps, the processors holding state, and each source's last seek from `/api/workflows/{id}/cursors`. Accepts `--url URL`. |
+| `cursor reset WORKFLOW` | Restore the checkpoint at or before a time (`--to TIMESTAMP` or `--to-unix-ms MS`) and re-deliver source data after it, or reset to origin (`--source ID`, `--items-processed N`, `--keep-priors`). |
 | `reload` | Live-reload a running service without restarting (`POST /api/reload`). Pass `--file PATH` to upload a replacement KDL file, or omit `--file` to re-read `--config` on disk. |
 
 Every `cluster` subcommand needs `--features server,service-cluster`; without it the command exits 1.

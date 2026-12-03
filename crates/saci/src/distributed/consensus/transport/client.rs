@@ -45,9 +45,9 @@ use super::wire::{ClusterMembershipWire, read_frame, write_frame};
 use super::{
     CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, EXCHANGE_READ_TIMEOUT,
     EXCHANGE_WRITE_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES, POOL_CAPACITY, POOL_MAX_IDLE,
-    PROPOSAL_FORWARD_READ_TIMEOUT, RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse,
-    SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAX_TRANSFER_BYTES, SnapshotChunkMsg, SnapshotFinalMsg,
-    TransportError,
+    PROPOSAL_FORWARD_READ_TIMEOUT, PROPOSAL_TIMEOUT_REFUSAL, RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT,
+    RpcEnvelope, RpcResponse, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAX_TRANSFER_BYTES, SnapshotChunkMsg,
+    SnapshotFinalMsg, TransportError,
 };
 #[cfg(feature = "distributed-raft")]
 use crate::distributed::consensus::driver::MembershipError;
@@ -641,7 +641,15 @@ async fn send_pooled_rpc(
         }
         Ok(Err(e)) => {
             pool.record_failure().await;
-            return Err(RpcError::failed(format!("{label}: read frame: {e}")));
+            let message = format!("{label}: read frame: {e}");
+            // A peer that reset the connection is as gone as one that closed
+            // it: nothing answered, so the caller may retry.
+            return Err(match e.kind() {
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe => RpcError::unreached(message),
+                _ => RpcError::failed(message),
+            });
         }
         Err(_) => {
             pool.record_failure().await;
@@ -706,6 +714,11 @@ pub(crate) async fn forward_proposal(
             Err(SaciError::distributed(
                 "forward_proposal: leadership moved while the proposal was forwarded",
             ))
+        }
+        RpcResponse::ProposalResult { err: Some(msg), .. } if msg == PROPOSAL_TIMEOUT_REFUSAL => {
+            Err(SaciError::distributed(format!(
+                "forward_proposal: the leader did not commit the proposal in time: {msg}"
+            )))
         }
         RpcResponse::ProposalResult { err: Some(msg), .. } => Err(SaciError::generic(format!(
             "forward_proposal: leader returned error: {msg}"
@@ -916,6 +929,12 @@ pub(crate) async fn request_membership(
 pub(crate) async fn forget_peer_pools(addr: &str) {
     FORWARD_PROPOSAL_POOLS.lock().await.remove(addr);
     EXCHANGE_POOLS.lock().await.remove(addr);
+}
+
+/// Whether a forwarding pool is held for `addr`.
+#[cfg(all(test, feature = "distributed-raft"))]
+pub(crate) async fn forward_pool_held(addr: &str) -> bool {
+    FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr)
 }
 
 /// Factory that creates [`TcpNetwork`] instances for each cluster peer, backed
@@ -1329,6 +1348,48 @@ mod tests {
         match result {
             Err(SaciError::Distributed(msg)) => {
                 assert!(msg.contains("connection reset"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader whose side resets the connection instead of closing it is
+    /// unreachable all the same: the runner retries through the election
+    /// rather than release and count the claim.
+    #[tokio::test]
+    async fn forward_proposal_reset_connection_is_distributed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame(&mut stream).await;
+                // Closing with a zero linger sends a reset, not a FIN.
+                let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+                drop(stream);
+            }
+        });
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("read frame"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader that appended the entry but could not commit it in time
+    /// answers with its server-side timeout; the caller retries it as it
+    /// does a client-side one.
+    #[tokio::test]
+    async fn forward_proposal_server_side_timeout_is_distributed() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "server-side client_write timeout");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("timeout"), "{msg}");
             }
             other => panic!("expected a distributed error, got {other:?}"),
         }

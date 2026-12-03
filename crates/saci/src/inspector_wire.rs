@@ -538,6 +538,19 @@ impl WorkflowRunState {
     }
 }
 
+/// A backfill running beside its workflow, as `WorkflowStatus::backfill` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillStatus {
+    /// When the backfill started, Unix milliseconds.
+    pub started_at_unix_ms: u64,
+    /// The requested inclusive lower bound, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    /// The requested inclusive upper bound, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+}
+
 /// One workflow's lifecycle, as `/api/workflows` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStatus {
@@ -560,6 +573,9 @@ pub struct WorkflowStatus {
     /// Why `restartable` is false, for the tooltip on a disabled button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_blocked_reason: Option<String>,
+    /// The backfill running beside this workflow, present only while one runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<BackfillStatus>,
 }
 
 /// One workflow a service-wide verb could not be applied to.
@@ -730,7 +746,8 @@ pub struct BackfillRequest {
     /// Custom parameters substituted into `${KEY}` placeholders and processor configs.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub params: std::collections::BTreeMap<String, String>,
-    /// Run with fresh processor state rather than loading or overwriting persisted priors.
+    /// Clear the backfill's own processor state before running; otherwise it continues from the
+    /// previous backfill's. The live cursors and priors are never read or written.
     #[serde(default)]
     pub reset_state: bool,
 }
@@ -782,8 +799,38 @@ pub struct WorkflowCursorsReport {
     pub cursors: Vec<CursorSnapshot>,
     /// Processor node IDs that currently hold persisted state blobs.
     pub processors_with_state: Vec<String>,
-    /// Available historical checkpoint timestamps in Unix milliseconds (ascending).
+    /// Available checkpoint timestamps in Unix milliseconds (ascending).
     pub checkpoints_unix_ms: Vec<u64>,
+    /// What each source's last cursor reset asked of its connector, and what came of it.
+    #[serde(default)]
+    pub seeks: Vec<SourceSeek>,
+}
+
+/// Where a source's seek request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeekState {
+    /// Queued; the restarted workflow applies it when it starts.
+    Pending,
+    /// The connector moved its position back.
+    Rewound,
+    /// The connector keeps no replayable position, or none at the requested point.
+    Unsupported,
+}
+
+/// One source's seek request after a cursor reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSeek {
+    /// Declared source node ID.
+    pub source: String,
+    /// Where the request stands.
+    pub state: SeekState,
+    /// The position the connector rewound to, when it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    /// Why the connector could not seek, when `state` is `unsupported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Request body for `POST /api/workflows/{id}/cursors/reset`.
@@ -815,9 +862,13 @@ pub struct CursorResetReport {
     pub cursors: Vec<CursorSnapshot>,
     /// Processor IDs whose persisted state was restored or cleared.
     pub priors_reset: Vec<String>,
-    /// Timestamp of the historical checkpoint restored, if time-travel rollback matched one.
+    /// Timestamp of the checkpoint restored, if the reset matched one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_checkpoint_unix_ms: Option<u64>,
+    /// One entry per reset source: `pending` in the reply, because the restarted workflow
+    /// applies the seek. `GET .../cursors` shows the final state.
+    #[serde(default)]
+    pub seeks: Vec<SourceSeek>,
 }
 
 /// Result returned by `POST /api/reload`.

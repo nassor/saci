@@ -3,6 +3,9 @@
 use chrono::{DateTime, Utc};
 use object_store::path::Path;
 
+use crate::connector::table_format::join_encoded;
+use crate::error::SaciError;
+
 /// `{prefix}/{YYYYMMDDTHHMMSS.mmmZ}-{NNNNNN}{suffix}`.
 ///
 /// The timestamp is UTC and fixed-width, so key order is upload order, which is
@@ -12,29 +15,37 @@ use object_store::path::Path;
 /// opened inside one millisecond distinct.
 #[cfg(test)]
 fn object_key(prefix: &str, suffix: &str, opened_at: DateTime<Utc>, seq: u64) -> Path {
-    partitioned_object_key(prefix, "", suffix, opened_at, seq)
+    partitioned_object_key(prefix, "", suffix, opened_at, seq).expect("a test key parses")
 }
 
 /// `{prefix}/{partition_dir}/{YYYYMMDDTHHMMSS.mmmZ}-{NNNNNN}{suffix}` (omitting
 /// `partition_dir` when empty).
+///
+/// `partition_dir` is the Hive directory as [`encode_hive_value`](crate::connector::partition::encode_hive_value)
+/// wrote it, so it is already the final key text: the key keeps it as is rather
+/// than percent-encoding it a second time.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] when the directory or suffix does not form a
+/// valid object key.
 pub(crate) fn partitioned_object_key(
     prefix: &str,
     partition_dir: &str,
     suffix: &str,
     opened_at: DateTime<Utc>,
     seq: u64,
-) -> Path {
+) -> Result<Path, SaciError> {
     let stem = format!(
         "{}-{seq:06}{suffix}",
         opened_at.format("%Y%m%dT%H%M%S%.3fZ")
     );
-    let mut base = Path::from(prefix);
-    if !partition_dir.is_empty() {
-        for seg in partition_dir.split('/').filter(|s| !s.is_empty()) {
-            base = base.join(seg);
-        }
-    }
-    base.join(stem)
+    let rel = if partition_dir.is_empty() {
+        stem
+    } else {
+        format!("{}/{stem}", partition_dir.trim_matches('/'))
+    };
+    join_encoded(&Path::from(prefix), &rel)
 }
 
 #[cfg(test)]
@@ -89,5 +100,15 @@ mod tests {
         );
         let b = object_key("orders", ".csv", opened() + chrono::Duration::seconds(1), 0);
         assert!(a.as_ref() < b.as_ref());
+    }
+
+    #[test]
+    fn partitioned_key_is_single_encoded() {
+        let key = partitioned_object_key("p", "cat=a%2Fb", "", opened(), 0).unwrap();
+        assert_eq!(key.as_ref(), "p/cat=a%2Fb/20250115T104000.123Z-000000");
+        // A directory the hive escaping wrote keeps `#`-free, `%`-escaped text.
+        let key = partitioned_object_key("", "cat=a%23b", ".csv", opened(), 7).unwrap();
+        assert_eq!(key.as_ref(), "cat=a%23b/20250115T104000.123Z-000007.csv");
+        partitioned_object_key("p", "../x", "", opened(), 0).expect_err("no path traversal");
     }
 }

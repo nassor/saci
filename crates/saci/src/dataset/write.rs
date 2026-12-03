@@ -62,6 +62,8 @@ impl Dataset {
     /// maximum row count across all registered components so IPC invariants
     /// hold when an operator grows (for example `Unnest` or `Join`) or shrinks
     /// (for example `Filter`, `Deduplicate`, `GroupBy`, or `TopN`) a component.
+    /// Rows that stay inside that count keep their dead marks; new rows are
+    /// alive.
     ///
     /// # Errors
     ///
@@ -90,7 +92,8 @@ impl Dataset {
     /// from the current dataset.
     ///
     /// Updates [`Dataset::rows`](Self::rows) and the alive bitmap to the
-    /// maximum row count across all registered components.
+    /// maximum row count across all registered components. Rows that stay
+    /// inside that count keep their dead marks; new rows are alive.
     ///
     /// # Errors
     ///
@@ -127,11 +130,27 @@ impl Dataset {
             .map(|c| c.iter().map(RecordBatch::num_rows).sum::<usize>())
             .max()
             .unwrap_or(0);
+        // The bitmap follows the largest component but keeps its dead marks:
+        // an operator that replaces a smaller component must not resurrect
+        // rows another system soft-deleted.
+        match max_rows.cmp(&self.row_count) {
+            std::cmp::Ordering::Equal => {}
+            std::cmp::Ordering::Greater => {
+                let grown = max_rows - self.row_count;
+                self.alive.append_n(grown, true);
+                self.live_count += grown;
+            }
+            std::cmp::Ordering::Less => {
+                self.alive.truncate(max_rows);
+                if self.dead_count > 0 {
+                    self.live_count = self.alive.finish_cloned().count_set_bits();
+                    self.dead_count = max_rows - self.live_count;
+                } else {
+                    self.live_count = max_rows;
+                }
+            }
+        }
         self.row_count = max_rows;
-        self.live_count = max_rows;
-        self.dead_count = 0;
-        self.alive.truncate(0);
-        self.alive.append_n(max_rows, true);
         Ok(())
     }
 
@@ -407,5 +426,54 @@ mod tests {
         let restored = Dataset::read_ipc(&mut &buf[..]).unwrap();
         assert_eq!(restored.rows(), 1);
         assert_eq!(restored.live_rows(), 1);
+    }
+
+    fn orders(n: u64) -> arrow_array::RecordBatch {
+        arrow_array::RecordBatch::try_new(
+            WOrder::schema(),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0..n)) as ArrayRef,
+                Arc::new(Float64Array::from_iter_values((0..n).map(|v| v as f64))) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn set_batch_named_keeps_dead_marks() {
+        use crate::row::Row;
+
+        // A smaller component replaced: the dataset row count is unchanged, so
+        // the dead mark on row 1 survives.
+        let mut ds = Dataset::new();
+        ds.register::<WOrder>().unwrap();
+        ds.append_record_batch("WOrder", orders(4)).unwrap();
+        ds.mark_dead(Row::new(1));
+        let totals = arrow_array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("t", DataType::Float64, false)])),
+            vec![Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef],
+        )
+        .unwrap();
+        ds.put_batch_named("Totals", totals).unwrap();
+        assert_eq!(ds.rows(), 4);
+        assert_eq!(ds.live_rows(), 3);
+        assert!(!ds.is_alive(Row::new(1)));
+
+        // The largest component grows to 6 rows: the two new rows are alive.
+        ds.set_batch_named("WOrder", orders(6)).unwrap();
+        assert_eq!(ds.rows(), 6);
+        assert_eq!(ds.live_rows(), 5);
+        assert!(!ds.is_alive(Row::new(1)));
+        assert!(ds.is_alive(Row::new(5)));
+
+        // It shrinks below a dead row: the count is recomputed from the bitmap.
+        let mut ds = Dataset::new();
+        ds.register::<WOrder>().unwrap();
+        ds.append_record_batch("WOrder", orders(4)).unwrap();
+        ds.mark_dead(Row::new(3));
+        ds.set_batch_named("WOrder", orders(3)).unwrap();
+        assert_eq!(ds.rows(), 3);
+        assert_eq!(ds.live_rows(), 3);
+        assert!(!ds.should_compact());
     }
 }

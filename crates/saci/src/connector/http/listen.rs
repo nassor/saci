@@ -42,7 +42,6 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,21 +68,6 @@ use crate::connector::http::metrics::Instruments;
 /// The connector name every error and metric label of this half carries.
 const WHAT: &str = "HttpListenSource";
 
-/// The certificate, key, and optional client CA a listener terminates TLS with.
-///
-/// `cert_file` and `key_file` are required together: a listener with a
-/// certificate and no key cannot complete a handshake. `client_ca_file` enables
-/// mutual TLS (client certificate verification).
-#[derive(Debug, Clone)]
-pub struct ServerTls {
-    /// The certificate chain to present, PEM.
-    pub cert_file: PathBuf,
-    /// The private key for `cert_file`, PEM.
-    pub key_file: PathBuf,
-    /// Optional CA bundle to require and verify client certificates (mTLS).
-    pub client_ca_file: Option<PathBuf>,
-}
-
 /// What [`HttpListenSource::new`] takes past the schema and the codec.
 #[derive(Debug, Clone)]
 pub struct HttpListenConfig {
@@ -102,8 +86,9 @@ pub struct HttpListenConfig {
     /// Accepted documents that may queue before backpressure reaches the
     /// client. A document is one channel entry however many batches it held.
     pub buffer: usize,
-    /// The certificate and key to terminate TLS with, `None` for cleartext.
-    pub tls: Option<ServerTls>,
+    /// The certificate, key and optional client CA (mutual TLS) to terminate
+    /// TLS with, `None` for cleartext.
+    pub tls: Option<crate::tls::ServerTlsConfig>,
     /// A UDP address to serve HTTP/3 on. Needs `tls`.
     pub quic_bind: Option<String>,
     /// A bearer token every request must carry.
@@ -265,14 +250,14 @@ impl HttpListenSource {
         let (tcp_tls, quic_tls) = match &tls {
             None => (None, None),
             Some(files) => {
-                let shared = crate::tls::ServerTlsConfig {
-                    cert_file: files.cert_file.clone(),
-                    key_file: files.key_file.clone(),
-                    client_ca_file: files.client_ca_file.clone(),
-                };
-                let tcp = crate::tls::load_server_config(WHAT, &shared, &[b"h2", b"http/1.1"])?;
-                let quic = crate::tls::load_server_config(WHAT, &shared, &[b"h3"])?;
-                (Some(tcp), Some(quic))
+                let tcp = crate::tls::load_server_config(WHAT, files, &[b"h2", b"http/1.1"])?;
+                // The QUIC endpoint serves the same certificate and client CA, offering `h3` only.
+                let quic = quic_bind.is_some().then(|| {
+                    let mut quic = (*tcp).clone();
+                    quic.alpn_protocols = vec![b"h3".to_vec()];
+                    Arc::new(quic)
+                });
+                (Some(tcp), quic)
             }
         };
 

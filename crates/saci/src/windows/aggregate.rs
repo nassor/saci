@@ -11,7 +11,7 @@ use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take;
 
-use crate::error::SaciError;
+use crate::error::{SaciError, SaciResult};
 
 use super::function::{ReduceAggregate, WindowContext, WindowFunction};
 use super::sliding::{aggregate_output_name, apply_reduce_aggregate};
@@ -334,8 +334,8 @@ impl WindowedSystem {
 
     /// Aggregate rows `[group_start, group_end)` from the sorted input column.
     fn aggregate_slice(&self, p: SliceParams<'_>) -> Result<RecordBatch, SaciError> {
-        let window_start = p.win_id * p.window_size_ms;
-        let window_end = window_start + p.window_size_ms;
+        let window_start = p.win_id.saturating_mul(p.window_size_ms);
+        let window_end = window_start.saturating_add(p.window_size_ms);
         let ctx = WindowContext {
             window_id: p.win_id,
             window_start,
@@ -345,11 +345,14 @@ impl WindowedSystem {
         };
 
         match &self.function {
-            WindowFunction::Reduce { aggregate, .. } => {
+            WindowFunction::Reduce {
+                aggregate,
+                input_field,
+            } => {
                 let slice = p
                     .sorted_col
                     .slice(p.group_start, p.group_end - p.group_start);
-                let agg_value = apply_reduce_aggregate(*aggregate, &slice)?;
+                let agg_value = apply_reduce_aggregate(*aggregate, &slice, input_field)?;
 
                 let win_id_col: ArrayRef = Arc::new(Int64Array::from(vec![p.win_id]));
                 let key_hash_col: ArrayRef = Arc::new(Int64Array::from(vec![p.key_hash]));
@@ -407,31 +410,34 @@ impl WindowedSystem {
     }
 
     /// Schema published when there are no rows to aggregate: the one a
-    /// non-empty run of the same system publishes.
-    pub(super) fn empty_result_schema(&self) -> Arc<Schema> {
+    /// non-empty run of the same system publishes, built from the same
+    /// `source` schema.
+    ///
+    /// # Errors
+    ///
+    /// A missing aggregate input field is an error here as it is on a
+    /// non-empty run.
+    pub(super) fn empty_result_schema(&self, source: &Schema) -> SaciResult<Arc<Schema>> {
         match &self.function {
             WindowFunction::Reduce {
                 input_field,
                 aggregate,
-            } => self.reduce_schema(*aggregate, input_field, DataType::Float64),
-            WindowFunction::Multi(specs) => {
-                let mut fields = vec![
-                    Field::new("window_id", DataType::Int64, false),
-                    Field::new("key_hash", DataType::Int64, false),
-                ];
-                for spec in specs {
-                    let dt = match &spec.op {
-                        crate::operators::AggregateOp::Count
-                        | crate::operators::AggregateOp::CountAll
-                        | crate::operators::AggregateOp::CountDistinct => DataType::Int64,
-                        crate::operators::AggregateOp::StringAgg { .. } => DataType::Utf8,
-                        _ => DataType::Float64,
-                    };
-                    fields.push(Field::new(spec.output_name(), dt, true));
-                }
-                Arc::new(Schema::new(fields))
+            } => {
+                let field = source.field_with_name(input_field).map_err(|_| {
+                    SaciError::generic(format!(
+                        "WindowedSystem: input field '{input_field}' not found \
+                         in component '{}'",
+                        self.source_component
+                    ))
+                })?;
+                let value_type = match aggregate {
+                    ReduceAggregate::First | ReduceAggregate::Last => field.data_type().clone(),
+                    _ => DataType::Float64,
+                };
+                Ok(self.reduce_schema(*aggregate, input_field, value_type))
             }
-            WindowFunction::Process(_) => Arc::new(Schema::empty()),
+            WindowFunction::Multi(specs) => self.multi_schema(specs, source),
+            WindowFunction::Process(_) => Ok(Arc::new(Schema::empty())),
         }
     }
 }
@@ -645,5 +651,65 @@ mod tests {
             mean.is_nan(),
             "expected NaN when all values are null, got {mean}"
         );
+    }
+
+    /// The schema an empty run publishes is the one a non-empty run publishes,
+    /// including a `First` value typed after its source column and the
+    /// session columns of a `Multi` aggregate.
+    #[tokio::test]
+    async fn empty_run_schema_equals_non_empty_for_first_and_multi() {
+        use crate::operators::AggregateSpec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("timestamp_ms", DataType::Int64, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let full = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![100, 200])) as ArrayRef,
+                Arc::new(arrow_array::StringArray::from(vec!["a", "b"])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let make = |case: usize| {
+            let (function, spec) = if case == 0 {
+                (WindowFunction::first("symbol"), WindowSpec::tumbling(1000))
+            } else {
+                (
+                    WindowFunction::multi(vec![
+                        AggregateSpec::first("symbol"),
+                        AggregateSpec::count_all(),
+                        AggregateSpec::list_agg("price"),
+                    ]),
+                    WindowSpec::session(1000),
+                )
+            };
+            WindowedSystem::new_named("Tick", "timestamp_ms", spec, function).unwrap()
+        };
+        for case in 0..2 {
+            let mut non_empty = Dataset::new();
+            non_empty.register_schema("Tick", schema.clone()).unwrap();
+            non_empty.append_record_batch("Tick", full.clone()).unwrap();
+            make(case).run(&mut non_empty).await.unwrap();
+            let expected = non_empty
+                .get_resource::<WindowResults>()
+                .unwrap()
+                .schema
+                .clone();
+
+            let mut empty = Dataset::new();
+            empty.register_schema("Tick", schema.clone()).unwrap();
+            make(case).run(&mut empty).await.unwrap();
+            let actual = empty
+                .get_resource::<WindowResults>()
+                .unwrap()
+                .schema
+                .clone();
+            assert_eq!(actual, expected);
+        }
     }
 }

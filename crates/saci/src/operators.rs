@@ -15,6 +15,7 @@ pub mod quality;
 pub mod route;
 pub mod sort;
 pub mod sql;
+mod state;
 pub mod time;
 pub mod unnest;
 #[cfg(feature = "windows")]
@@ -26,7 +27,8 @@ pub use deduplicate::{DeduplicateState, DeduplicateSystem, KeepPolicy};
 pub use exchange::DistributedExchangeResource;
 pub use exchange::ExchangeSystem;
 pub use expr::{
-    BinaryOp, Expr, FilterSystem, ProjectItem, ProjectSystem, ScalarFunc, ScalarValue, UnaryOp,
+    BinaryOp, Expr, FilterSystem, MAX_EXPR_DEPTH, ProjectItem, ProjectSystem, ScalarFunc,
+    ScalarValue, UnaryOp,
 };
 pub use group_by::GroupBySystem;
 pub use join::{
@@ -38,9 +40,7 @@ pub use quality::{
 };
 pub use route::{BranchPayloads, BranchRule, RouteMode, RouteSystem};
 pub use sort::{SortKey, SortSystem, TopNSystem};
-pub use sql::{
-    SqlExpr, SqlJoinClause, SqlOrderItem, SqlQuery, SqlSelectItem, SqlSystem, SqlTableRef,
-};
+pub use sql::{SqlJoinClause, SqlOrderItem, SqlQuery, SqlSelectItem, SqlSystem, SqlTableRef};
 pub use unnest::UnnestSystem;
 #[cfg(feature = "windows")]
 pub use window_agg::{WindowAggregateState, WindowAggregateSystem, WindowColumns};

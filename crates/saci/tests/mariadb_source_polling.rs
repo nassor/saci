@@ -10,9 +10,10 @@ mod common;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, UInt64Array};
 use common::Server;
 use mysql_async::prelude::Queryable;
-use saci::io::Source;
+use saci::io::{SeekOutcome, SeekTarget, Source};
 
 common::on_every_server!(
+    an_origin_seek_clears_the_offset_and_rereads_the_table,
     polling_batches_the_table_then_resumes_from_the_persisted_offset,
     a_new_source_resumes_from_the_offset_table,
     initial_now_skips_existing_rows,
@@ -1063,4 +1064,40 @@ async fn a_writer_waiting_on_a_lock_still_holds_a_hole_open(server: &Server) {
         "the waiting insert's row arrives"
     );
     assert_eq!(ids(&before), vec![1], "the row after the hole waits for it");
+}
+
+async fn an_origin_seek_clears_the_offset_and_rereads_the_table(server: &Server) {
+    prices(server, 5).await;
+    let body = format!(
+        "name \"prices\"\nbatch_rows 100\n\n\
+         mode kind=\"polling\" table=\"prices\" cursor_column=\"id\"\n{PRICES_FIELDS}"
+    );
+
+    let mut source = common::source(&server.dsn(), &body);
+    assert_eq!(ids(&common::drain(&mut source).await), vec![1, 2, 3, 4, 5]);
+    // The second cycle commits the first one's offset.
+    assert!(common::drain(&mut source).await.is_empty());
+    assert_eq!(stored_cursor(server, "prices").await.as_deref(), Some("5"));
+
+    let outcome = source
+        .seek(&SeekTarget {
+            unix_ms: 0,
+            position: None,
+        })
+        .await
+        .expect("seek to the origin");
+    assert!(
+        matches!(outcome, SeekOutcome::Rewound { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        stored_cursor(server, "prices").await,
+        None,
+        "the offset row is gone"
+    );
+    assert_eq!(
+        ids(&common::drain(&mut source).await),
+        vec![1, 2, 3, 4, 5],
+        "the table is read again from its first row"
+    );
 }

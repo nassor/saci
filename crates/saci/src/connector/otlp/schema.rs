@@ -49,13 +49,15 @@
 //! `dropped_attributes_count` have no column and no reserved key: a data point
 //! carries none of them through the Arrow view.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::SaciError;
+use arrow_array::builder::{PrimitiveBuilder, StringBuilder};
 use arrow_array::{
-    Array as _, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
 };
@@ -315,10 +317,20 @@ pub fn export_request_to_record_batches(
     request: &ExportMetricsServiceRequest,
     target: Option<&Schema>,
 ) -> Result<(RecordBatch, MetricsConversion), SaciError> {
-    let (rows, rejected) = rows_from_request(request);
     let schema = target.map_or_else(metrics_schema, |schema| Arc::new(schema.clone()));
-    let columns = build_columns(&schema, &rows)?;
-    let batch = RecordBatch::try_new(schema, columns)
+    export_request_onto(request, &schema)
+}
+
+/// [`export_request_to_record_batches`] onto a schema the caller resolved once
+/// and shares across requests, so a source does not rebuild or copy it for
+/// each one.
+pub(crate) fn export_request_onto(
+    request: &ExportMetricsServiceRequest,
+    schema: &Arc<Schema>,
+) -> Result<(RecordBatch, MetricsConversion), SaciError> {
+    let (rows, rejected) = rows_from_request(request);
+    let columns = build_columns(schema, &rows)?;
+    let batch = RecordBatch::try_new(Arc::clone(schema), columns)
         .map_err(|e| SaciError::generic(format!("{WHAT}: cannot build a batch: {e}")))?;
     let conversion = MetricsConversion {
         rows: rows.len(),
@@ -597,14 +609,17 @@ pub(crate) fn attributes_to_json(resource: Option<&Resource>) -> Map<String, Jso
 pub(crate) fn attributes_to_json_from(attributes: &[KeyValue]) -> Map<String, Json> {
     let mut object = Map::with_capacity(attributes.len());
     for attribute in attributes {
-        object.insert(attribute.key.clone(), any_value_to_json(&attribute.value));
+        object.insert(
+            attribute.key.clone(),
+            any_value_to_json(attribute.value.as_ref()),
+        );
     }
     object
 }
 
 /// One OTLP attribute value in its JSON form.
-pub(crate) fn any_value_to_json(value: &Option<AnyValue>) -> Json {
-    let inner = value.as_ref().and_then(|value| value.value.as_ref());
+pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> Json {
+    let inner = value.and_then(|value| value.value.as_ref());
     match inner {
         None => Json::Null,
         Some(any_value::Value::StringValue(text)) => Json::String(text.clone()),
@@ -615,13 +630,13 @@ pub(crate) fn any_value_to_json(value: &Option<AnyValue>) -> Json {
             array
                 .values
                 .iter()
-                .map(|value| any_value_to_json(&Some(value.clone())))
+                .map(|value| any_value_to_json(Some(value)))
                 .collect(),
         ),
         Some(any_value::Value::KvlistValue(list)) => {
             let mut object = Map::with_capacity(list.values.len());
             for entry in &list.values {
-                object.insert(entry.key.clone(), any_value_to_json(&entry.value));
+                object.insert(entry.key.clone(), any_value_to_json(entry.value.as_ref()));
             }
             Json::Object(object)
         }
@@ -825,8 +840,15 @@ pub(crate) fn object_cell(object: &Map<String, Json>) -> Cell {
     if object.is_empty() {
         Cell::Null
     } else {
-        Cell::Text(Json::Object(object.clone()).to_string())
+        Cell::Text(object_text(object))
     }
+}
+
+/// A JSON object as its text, without copying the object first.
+pub(crate) fn object_text(object: &Map<String, Json>) -> String {
+    // A map of string keys and JSON values always serializes, so the default
+    // is unreachable.
+    serde_json::to_string(object).unwrap_or_default()
 }
 
 /// The value a declared column holds for one row: the canonical value of that
@@ -917,7 +939,7 @@ fn build_columns(schema: &Schema, rows: &[Row]) -> Result<Vec<ArrayRef>, SaciErr
                 }
             })
             .collect();
-        columns.push(build_column(field, cells)?);
+        columns.push(build_column(WHAT, field, cells)?);
     }
     Ok(columns)
 }
@@ -929,21 +951,22 @@ fn build_columns(schema: &Schema, rows: &[Row]) -> Result<Vec<ArrayRef>, SaciErr
 /// Returns [`SaciError::Generic`] when a cell cannot be read as the column's
 /// type, when a non-nullable column has a row with no value, or when the
 /// column's type has no representation here.
-pub(crate) fn build_column(field: &Field, cells: Vec<Cell>) -> Result<ArrayRef, SaciError> {
+pub(crate) fn build_column(
+    what: &str,
+    field: &Field,
+    cells: Vec<Cell>,
+) -> Result<ArrayRef, SaciError> {
     let name = field.name().as_str();
     if !field.is_nullable()
         && let Some(index) = cells.iter().position(|cell| *cell == Cell::Null)
     {
-        return Err(SaciError::generic(format!(
-            "{WHAT}: declared column '{name}' is not nullable, and data point {index} has no value \
-             for it"
-        )));
+        return Err(not_nullable(what, name, index));
     }
     // Every conversion below reports why one cell could not be read, and this
     // names the column it belongs to.
     let fail = |reason: String| {
         SaciError::generic(format!(
-            "{WHAT}: declared column '{name}' cannot be filled: {reason}"
+            "{what}: declared column '{name}' cannot be filled: {reason}"
         ))
     };
 
@@ -987,7 +1010,7 @@ pub(crate) fn build_column(field: &Field, cells: Vec<Cell>) -> Result<ArrayRef, 
         }
         other => {
             return Err(SaciError::generic(format!(
-                "{WHAT}: declared column '{name}' has type {other}, which this connector cannot \
+                "{what}: declared column '{name}' has type {other}, which this connector cannot \
                  fill: declare a boolean, an integer, a float, a Utf8 or a Timestamp column"
             )));
         }
@@ -1193,7 +1216,7 @@ impl BatchColumns {
         let schema = batch.schema();
         let find = |names: &[&str]| names.iter().find_map(|name| schema.index_of(name).ok());
         let text = |index: Option<usize>, what: &str| -> Result<Option<usize>, SaciError> {
-            typed(&schema, index, what, DataType::Utf8)
+            typed(SINK_WHAT, &schema, index, what, DataType::Utf8)
         };
         let numeric = |index: Option<usize>, what: &str| -> Result<Option<usize>, SaciError> {
             let Some(index) = index else {
@@ -1268,6 +1291,7 @@ impl BatchColumns {
 
 /// Name a column of the wrong type, or pass it through.
 fn typed(
+    owner: &str,
     schema: &Schema,
     index: Option<usize>,
     what: &str,
@@ -1279,7 +1303,7 @@ fn typed(
     let field = schema.field(index);
     if field.data_type() != &wanted {
         return Err(SaciError::configuration(format!(
-            "{SINK_WHAT}: column '{what}' must be {wanted}, and it is {}",
+            "{owner}: column '{what}' must be {wanted}, and it is {}",
             field.data_type()
         )));
     }
@@ -1471,15 +1495,15 @@ impl SinkRow {
             _ => None,
         };
         let scope = match attributes.remove(reserved::SCOPE) {
-            Some(Json::Object(object)) => Some(scope_from_json(index, object)?),
+            Some(Json::Object(object)) => Some(scope_from_json(SINK_WHAT, index, object)?),
             Some(Json::Null) | None => None,
             Some(other) => {
                 return Err(reserved_type(index, reserved::SCOPE, "an object", &other));
             }
         };
 
-        let attributes = json_into_attributes(&attributes);
-        let resource_attributes = json_into_attributes(&resource_attributes);
+        let attributes = json_into_attribute_list(attributes);
+        let resource_attributes = json_into_attribute_list(resource_attributes);
         finite_attributes(&where_("attributes"), &attributes)?;
         finite_attributes(&where_("resource_attributes"), &resource_attributes)?;
 
@@ -1881,6 +1905,11 @@ fn finite(what: &str, value: f64) -> Result<f64, SaciError> {
 
 /// Refuse a non-finite double anywhere in an attribute list.
 pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(), SaciError> {
+    // Nearly every list is finite, so the labels below are built only for the
+    // one that is not.
+    if !has_non_finite(attributes) {
+        return Ok(());
+    }
     for attribute in attributes {
         let value = attribute
             .value
@@ -1902,6 +1931,34 @@ pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(
         }
     }
     Ok(())
+}
+
+/// [`finite_attributes`] for one column of one row, named only on failure.
+pub(crate) fn finite_attributes_at(
+    row: usize,
+    column: &str,
+    attributes: &[KeyValue],
+) -> Result<(), SaciError> {
+    if !has_non_finite(attributes) {
+        return Ok(());
+    }
+    finite_attributes(&format!("row {row}'s {column}"), attributes)
+}
+
+/// Whether a double anywhere in the list is `NaN` or infinite.
+fn has_non_finite(attributes: &[KeyValue]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| attribute.value.as_ref().is_some_and(any_value_non_finite))
+}
+
+fn any_value_non_finite(value: &AnyValue) -> bool {
+    match value.value.as_ref() {
+        Some(any_value::Value::DoubleValue(number)) => !number.is_finite(),
+        Some(any_value::Value::ArrayValue(array)) => array.values.iter().any(any_value_non_finite),
+        Some(any_value::Value::KvlistValue(list)) => has_non_finite(&list.values),
+        _ => false,
+    }
 }
 
 /// Refuse a non-finite double inside one array element.
@@ -1943,6 +2000,7 @@ pub(crate) fn parse_object(
 
 /// One instrumentation scope from its `otel.scope` object.
 pub(crate) fn scope_from_json(
+    what: &str,
     index: usize,
     object: Map<String, Json>,
 ) -> Result<InstrumentationScope, SaciError> {
@@ -1950,7 +2008,7 @@ pub(crate) fn scope_from_json(
     for key in object.keys() {
         if !matches!(key.as_str(), "name" | "version" | "attributes") {
             return Err(SaciError::generic(format!(
-                "{SINK_WHAT}: {where_} has no key '{key}', and its keys are name, version and \
+                "{what}: {where_} has no key '{key}', and its keys are name, version and \
                  attributes"
             )));
         }
@@ -1960,7 +2018,7 @@ pub(crate) fn scope_from_json(
             None | Some(Json::Null) => Ok(String::new()),
             Some(Json::String(text)) => Ok(text.clone()),
             Some(other) => Err(SaciError::generic(format!(
-                "{SINK_WHAT}: {where_}.{key} must be a string, and it is {other}"
+                "{what}: {where_}.{key} must be a string, and it is {other}"
             ))),
         }
     };
@@ -1969,38 +2027,43 @@ pub(crate) fn scope_from_json(
         Some(Json::Object(attributes)) => attributes.clone(),
         Some(other) => {
             return Err(SaciError::generic(format!(
-                "{SINK_WHAT}: {where_}.attributes must be an object, and it is {other}"
+                "{what}: {where_}.attributes must be an object, and it is {other}"
             )));
         }
     };
     Ok(InstrumentationScope {
         name: text("name")?,
         version: text("version")?,
-        attributes: json_into_attributes(&attributes),
+        attributes: json_into_attribute_list(attributes),
         dropped_attributes_count: 0,
     })
 }
 
 /// A JSON object as an OTLP attribute list.
 pub(crate) fn json_into_attributes(object: &Map<String, Json>) -> Vec<KeyValue> {
+    json_into_attribute_list(object.clone())
+}
+
+/// A JSON object as an OTLP attribute list, moving its keys and values.
+pub(crate) fn json_into_attribute_list(object: Map<String, Json>) -> Vec<KeyValue> {
     object
-        .iter()
+        .into_iter()
         .map(|(key, value)| KeyValue {
-            key: key.clone(),
-            value: Some(json_to_any_value(value)),
+            key,
+            value: Some(json_into_any_value(value)),
             key_strindex: 0,
         })
         .collect()
 }
 
-/// One JSON value as an OTLP attribute value.
-pub(crate) fn json_to_any_value(value: &Json) -> AnyValue {
+/// One JSON value as an OTLP attribute value, moving its strings.
+pub(crate) fn json_into_any_value(value: Json) -> AnyValue {
     let option = match value {
         Json::Null => None,
-        Json::Bool(flag) => Some(any_value::Value::BoolValue(*flag)),
-        Json::String(text) => match non_finite_double(text) {
+        Json::Bool(flag) => Some(any_value::Value::BoolValue(flag)),
+        Json::String(text) => match non_finite_double(&text) {
             Some(number) => Some(any_value::Value::DoubleValue(number)),
-            None => Some(any_value::Value::StringValue(text.clone())),
+            None => Some(any_value::Value::StringValue(text)),
         },
         Json::Number(number) => match (number.as_i64(), number.as_u64()) {
             (Some(number), _) => Some(any_value::Value::IntValue(number)),
@@ -2011,14 +2074,14 @@ pub(crate) fn json_to_any_value(value: &Json) -> AnyValue {
         },
         Json::Array(values) => Some(any_value::Value::ArrayValue(
             opentelemetry_proto::tonic::common::v1::ArrayValue {
-                values: values.iter().map(json_to_any_value).collect(),
+                values: values.into_iter().map(json_into_any_value).collect(),
             },
         )),
-        Json::Object(object) => match bytes_from_json(object) {
+        Json::Object(object) => match bytes_from_json(&object) {
             Some(bytes) => Some(any_value::Value::BytesValue(bytes)),
             None => Some(any_value::Value::KvlistValue(
                 opentelemetry_proto::tonic::common::v1::KeyValueList {
-                    values: json_into_attributes(object),
+                    values: json_into_attribute_list(object),
                 },
             )),
         },
@@ -2161,6 +2224,528 @@ fn bool_at(batch: &RecordBatch, column: usize, row: usize) -> Option<bool> {
 /// Downcast one column to its own array type.
 fn downcast<T: 'static>(batch: &RecordBatch, column: usize) -> Option<&T> {
     batch.column(column).as_any().downcast_ref::<T>()
+}
+
+// ── Columns and groups the logs and traces views share ───────────────────────
+
+/// The refusal a non-nullable declared column gets when a row leaves it empty.
+fn not_nullable(what: &str, name: &str, index: usize) -> SaciError {
+    SaciError::generic(format!(
+        "{what}: declared column '{name}' is not nullable, and data point {index} has no value \
+         for it"
+    ))
+}
+
+/// A timestamp value of a column in one unit as the Unix nanoseconds a cell
+/// holds, clamped at the epoch.
+fn nanos_cell(value: i64, nanos_per_unit: i64) -> Cell {
+    Cell::U64(value.saturating_mul(nanos_per_unit).max(0) as u64)
+}
+
+/// One column of a batch, downcast once so that reading a cell is an index.
+///
+/// [`cell_at`] answers the same question for one cell and repeats the schema
+/// lookup and the downcast every time; a sink reading every row of a batch
+/// resolves each column here once instead.
+pub(crate) enum ColumnReader<'a> {
+    Text(&'a StringArray),
+    Bool(&'a BooleanArray),
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Float32(&'a Float32Array),
+    Float64(&'a Float64Array),
+    TimestampSecond(&'a TimestampSecondArray),
+    TimestampMillisecond(&'a TimestampMillisecondArray),
+    TimestampMicrosecond(&'a TimestampMicrosecondArray),
+    TimestampNanosecond(&'a TimestampNanosecondArray),
+}
+
+impl<'a> ColumnReader<'a> {
+    /// The reader for `array`, or `None` for a column type the mapping has no
+    /// cell for, which contributes no attribute.
+    pub(crate) fn new(array: &'a dyn Array) -> Option<Self> {
+        let any = array.as_any();
+        Some(match array.data_type() {
+            DataType::Utf8 => Self::Text(any.downcast_ref()?),
+            DataType::Boolean => Self::Bool(any.downcast_ref()?),
+            DataType::Int8 => Self::Int8(any.downcast_ref()?),
+            DataType::Int16 => Self::Int16(any.downcast_ref()?),
+            DataType::Int32 => Self::Int32(any.downcast_ref()?),
+            DataType::Int64 => Self::Int64(any.downcast_ref()?),
+            DataType::UInt8 => Self::UInt8(any.downcast_ref()?),
+            DataType::UInt16 => Self::UInt16(any.downcast_ref()?),
+            DataType::UInt32 => Self::UInt32(any.downcast_ref()?),
+            DataType::UInt64 => Self::UInt64(any.downcast_ref()?),
+            DataType::Float32 => Self::Float32(any.downcast_ref()?),
+            DataType::Float64 => Self::Float64(any.downcast_ref()?),
+            DataType::Timestamp(TimeUnit::Second, _) => Self::TimestampSecond(any.downcast_ref()?),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                Self::TimestampMillisecond(any.downcast_ref()?)
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                Self::TimestampMicrosecond(any.downcast_ref()?)
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                Self::TimestampNanosecond(any.downcast_ref()?)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The cell of one row, `Cell::Null` for a null value. Every integer is
+    /// read at its own width and every timestamp in Unix nanoseconds, as
+    /// [`cell_at`] reads them.
+    pub(crate) fn cell(&self, row: usize) -> Cell {
+        macro_rules! read {
+            ($array:expr, $make:expr) => {{
+                if $array.is_null(row) {
+                    Cell::Null
+                } else {
+                    ($make)($array.value(row))
+                }
+            }};
+        }
+        match self {
+            Self::Text(a) => read!(a, |v: &str| Cell::Text(v.to_string())),
+            Self::Bool(a) => read!(a, Cell::Bool),
+            Self::Int8(a) => read!(a, |v: i8| Cell::I64(i64::from(v))),
+            Self::Int16(a) => read!(a, |v: i16| Cell::I64(i64::from(v))),
+            Self::Int32(a) => read!(a, |v: i32| Cell::I64(i64::from(v))),
+            Self::Int64(a) => read!(a, Cell::I64),
+            Self::UInt8(a) => read!(a, |v: u8| Cell::U64(u64::from(v))),
+            Self::UInt16(a) => read!(a, |v: u16| Cell::U64(u64::from(v))),
+            Self::UInt32(a) => read!(a, |v: u32| Cell::U64(u64::from(v))),
+            Self::UInt64(a) => read!(a, Cell::U64),
+            Self::Float32(a) => read!(a, |v: f32| Cell::F64(f64::from(v))),
+            Self::Float64(a) => read!(a, Cell::F64),
+            Self::TimestampSecond(a) => read!(a, |v| nanos_cell(v, 1_000_000_000)),
+            Self::TimestampMillisecond(a) => read!(a, |v| nanos_cell(v, 1_000_000)),
+            Self::TimestampMicrosecond(a) => read!(a, |v| nanos_cell(v, 1_000)),
+            Self::TimestampNanosecond(a) => read!(a, |v| nanos_cell(v, 1)),
+        }
+    }
+
+    /// The unsigned integer of one row, `None` for a null or a value that is
+    /// not one.
+    pub(crate) fn unsigned(&self, row: usize) -> Option<u64> {
+        u64_of(&self.cell(row))
+    }
+}
+
+/// A Utf8 column of a batch, or a configuration error naming it when it holds
+/// another type.
+pub(crate) fn text_column<'a>(
+    what: &str,
+    batch: &'a RecordBatch,
+    index: usize,
+) -> Result<&'a StringArray, SaciError> {
+    let field = batch.schema_ref().field(index);
+    batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| {
+            SaciError::configuration(format!(
+                "{what}: column '{}' must be Utf8, and it is {}",
+                field.name(),
+                field.data_type()
+            ))
+        })
+}
+
+/// A numeric or timestamp column of a batch, or a configuration error naming
+/// it when it holds another type.
+pub(crate) fn number_column<'a>(
+    what: &str,
+    batch: &'a RecordBatch,
+    index: usize,
+) -> Result<ColumnReader<'a>, SaciError> {
+    let field = batch.schema_ref().field(index);
+    let reader = match field.data_type() {
+        DataType::Utf8 | DataType::Boolean => None,
+        _ => ColumnReader::new(batch.column(index).as_ref()),
+    };
+    reader.ok_or_else(|| {
+        SaciError::configuration(format!(
+            "{what}: column '{}' must be a number or a timestamp, and it is {}",
+            field.name(),
+            field.data_type()
+        ))
+    })
+}
+
+/// The string of one row of an optional Utf8 column, `None` for a null or an
+/// absent column.
+pub(crate) fn text_at(column: Option<&StringArray>, row: usize) -> Option<&str> {
+    let array = column?;
+    (!array.is_null(row)).then(|| array.value(row))
+}
+
+/// One Utf8 column of `rows`, sized once and filled without an intermediate
+/// copy of any value.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] naming `what` when a row has no value for a
+/// column declared non-nullable.
+pub(crate) fn utf8_column<R>(
+    what: &str,
+    field: &Field,
+    rows: &[R],
+    get: impl Fn(&R) -> Option<&str>,
+) -> Result<ArrayRef, SaciError> {
+    let bytes = rows.iter().map(|row| get(row).map_or(0, str::len)).sum();
+    let mut builder = StringBuilder::with_capacity(rows.len(), bytes);
+    for (index, row) in rows.iter().enumerate() {
+        match get(row) {
+            Some(value) => builder.append_value(value),
+            None if field.is_nullable() => builder.append_null(),
+            None => return Err(not_nullable(what, field.name(), index)),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// One primitive column of `rows`, sized once.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] naming `what` when a row has no value for a
+/// column declared non-nullable.
+pub(crate) fn primitive_column<R, T: ArrowPrimitiveType>(
+    what: &str,
+    field: &Field,
+    rows: &[R],
+    get: impl Fn(&R) -> Option<T::Native>,
+) -> Result<ArrayRef, SaciError> {
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        match get(row) {
+            Some(value) => builder.append_value(value),
+            None if field.is_nullable() => builder.append_null(),
+            None => return Err(not_nullable(what, field.name(), index)),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Parse an `attributes` or `resource_attributes` cell of one row into a JSON
+/// object. The error names the row and column, and is built only on failure.
+pub(crate) fn parse_object_at(
+    what: &str,
+    row: usize,
+    column: &str,
+    json: &str,
+) -> Result<Map<String, Json>, SaciError> {
+    match serde_json::from_str::<Json>(json) {
+        Ok(Json::Object(object)) => Ok(object),
+        Ok(other) => Err(SaciError::generic(format!(
+            "{what}: row {row}'s {column} must be a JSON object, and it is {other}"
+        ))),
+        Err(e) => Err(SaciError::generic(format!(
+            "{what}: row {row}'s {column} is not JSON: {e}"
+        ))),
+    }
+}
+
+/// Records collected under the resource and scope of the rows that carried
+/// them, for a signal whose request nests records under both.
+///
+/// Rows from many resources arrive interleaved, so every lookup is by key:
+/// a resource's attribute text is parsed and keyed once, however many rows
+/// repeat it, and a scope is found by comparing against the row before it
+/// before any key is built.
+pub(crate) struct Grouped<T> {
+    resources: Vec<GroupedResource<T>>,
+    /// A resource's raw attribute text to its index.
+    by_raw: HashMap<String, usize>,
+    /// The index of the resource a row with no attribute text names.
+    no_raw: Option<usize>,
+    /// A resource's attribute key to its index: two texts that spell the same
+    /// attributes in another order are one resource.
+    by_key: HashMap<String, usize>,
+}
+
+/// One resource's attributes and the scopes seen under it.
+pub(crate) struct GroupedResource<T> {
+    pub(crate) attributes: Vec<KeyValue>,
+    pub(crate) scopes: Vec<GroupedScope<T>>,
+    scope_by_key: HashMap<String, usize>,
+    last_scope: Option<usize>,
+}
+
+/// One scope and the records seen under it, in arrival order.
+pub(crate) struct GroupedScope<T> {
+    pub(crate) scope: Option<InstrumentationScope>,
+    pub(crate) records: Vec<T>,
+}
+
+impl<T> Grouped<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            resources: Vec::new(),
+            by_raw: HashMap::new(),
+            no_raw: None,
+            by_key: HashMap::new(),
+        }
+    }
+
+    /// The index of the resource that `raw` spells. `parse` builds its
+    /// attributes, and runs only the first time a given `raw` is seen.
+    pub(crate) fn resource(
+        &mut self,
+        raw: Option<&str>,
+        parse: impl FnOnce() -> Result<Vec<KeyValue>, SaciError>,
+    ) -> Result<usize, SaciError> {
+        let cached = match raw {
+            Some(text) => self.by_raw.get(text).copied(),
+            None => self.no_raw,
+        };
+        if let Some(index) = cached {
+            return Ok(index);
+        }
+        let attributes = parse()?;
+        let key = attributes_key(&attributes);
+        let index = match self.by_key.get(&key) {
+            Some(&index) => index,
+            None => {
+                self.resources.push(GroupedResource {
+                    attributes,
+                    scopes: Vec::new(),
+                    scope_by_key: HashMap::new(),
+                    last_scope: None,
+                });
+                let index = self.resources.len() - 1;
+                self.by_key.insert(key, index);
+                index
+            }
+        };
+        match raw {
+            Some(text) => {
+                self.by_raw.insert(text.to_owned(), index);
+            }
+            None => self.no_raw = Some(index),
+        }
+        Ok(index)
+    }
+
+    /// The index, within `resource`, of the scope named by `name`, `version`
+    /// and `attributes`. A scope with all three empty is no scope at all.
+    pub(crate) fn scope(
+        &mut self,
+        resource: usize,
+        name: &str,
+        version: &str,
+        attributes: Vec<KeyValue>,
+    ) -> usize {
+        let group = &mut self.resources[resource];
+        if let Some(last) = group.last_scope
+            && is_scope(&group.scopes[last].scope, name, version, &attributes)
+        {
+            return last;
+        }
+        let scope =
+            (!(name.is_empty() && version.is_empty() && attributes.is_empty())).then(|| {
+                InstrumentationScope {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    attributes,
+                    dropped_attributes_count: 0,
+                }
+            });
+        let key = scope_key(&scope);
+        let index = match group.scope_by_key.get(&key) {
+            Some(&index) => index,
+            None => {
+                group.scopes.push(GroupedScope {
+                    scope,
+                    records: Vec::new(),
+                });
+                let index = group.scopes.len() - 1;
+                group.scope_by_key.insert(key, index);
+                index
+            }
+        };
+        group.last_scope = Some(index);
+        index
+    }
+
+    /// Add one record under a resource and scope `resource` and `scope` named.
+    pub(crate) fn push(&mut self, resource: usize, scope: usize, record: T) {
+        self.resources[resource].scopes[scope].records.push(record);
+    }
+
+    /// Every resource, in the order each first appeared.
+    pub(crate) fn into_resources(self) -> Vec<GroupedResource<T>> {
+        self.resources
+    }
+}
+
+/// Whether `existing` is the scope `name`, `version` and `attributes` name.
+fn is_scope(
+    existing: &Option<InstrumentationScope>,
+    name: &str,
+    version: &str,
+    attributes: &[KeyValue],
+) -> bool {
+    match existing {
+        None => name.is_empty() && version.is_empty() && attributes.is_empty(),
+        Some(scope) => {
+            scope.name == name && scope.version == version && scope.attributes == attributes
+        }
+    }
+}
+
+/// A resource's attributes, shared by every record under it: as a map for the
+/// declared columns that name an attribute, and once as the text the
+/// `resource_attributes` column holds.
+pub(crate) struct ResourceView {
+    pub(crate) attributes: Map<String, Json>,
+    pub(crate) json: Option<String>,
+}
+
+impl ResourceView {
+    pub(crate) fn new(resource: Option<&Resource>) -> Self {
+        let attributes = attributes_to_json(resource);
+        let json = (!attributes.is_empty()).then(|| object_text(&attributes));
+        Self { attributes, json }
+    }
+}
+
+/// A scope's name, version and attributes, shared by every record under it.
+///
+/// The name and version have columns of their own. The attributes have none,
+/// so they travel in the record's `attributes` object under
+/// [`reserved::SCOPE`], as the metrics view carries a scope.
+pub(crate) struct ScopeView<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) version: Option<&'a str>,
+    /// The `otel.scope` entry, present only for a scope that has attributes.
+    pub(crate) embedded: Option<Json>,
+}
+
+impl<'a> ScopeView<'a> {
+    pub(crate) fn new(scope: Option<&'a InstrumentationScope>) -> Self {
+        Self {
+            name: scope.and_then(|scope| non_empty(&scope.name)),
+            version: scope.and_then(|scope| non_empty(&scope.version)),
+            embedded: scope
+                .filter(|scope| !scope.attributes.is_empty())
+                .map(|scope| Json::Object(scope_to_json(Some(scope)))),
+        }
+    }
+
+    /// Add the scope's attributes to a record's `attributes` object.
+    pub(crate) fn embed_into(&self, attributes: &mut Map<String, Json>) {
+        if let Some(embedded) = &self.embedded {
+            attributes.insert(reserved::SCOPE.to_string(), embedded.clone());
+        }
+    }
+}
+
+/// Take the reserved scope entry out of one row's attributes.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] naming `what` when the entry is not an
+/// object or holds a key a scope does not have.
+pub(crate) fn take_scope(
+    what: &str,
+    row: usize,
+    attributes: &mut Map<String, Json>,
+) -> Result<Option<InstrumentationScope>, SaciError> {
+    match attributes.remove(reserved::SCOPE) {
+        Some(Json::Object(object)) => Ok(Some(scope_from_json(what, row, object)?)),
+        Some(Json::Null) | None => Ok(None),
+        Some(other) => Err(SaciError::generic(format!(
+            "{what}: row {row}'s '{}' is {other}, and it must be an object",
+            reserved::SCOPE
+        ))),
+    }
+}
+
+/// `Some(text)` for text with something in it.
+pub(crate) fn non_empty(text: &str) -> Option<&str> {
+    (!text.is_empty()).then_some(text)
+}
+
+/// The lowercase hex of an id that is exactly `len` bytes, `None` for an
+/// absent one or one of another length, which OTLP tells a receiver to treat
+/// as absent.
+pub(crate) fn id_hex(bytes: &[u8], len: usize) -> Option<String> {
+    (bytes.len() == len).then(|| hex::encode(bytes))
+}
+
+/// Whether an id is absent or exactly `len` bytes.
+pub(crate) fn id_is_valid(bytes: &[u8], len: usize) -> bool {
+    bytes.is_empty() || bytes.len() == len
+}
+
+/// The bytes of a hex id column cell. An empty cell is an absent id.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] naming `what` and the row when the cell is
+/// not hex or decodes to a length other than `expected_len`.
+pub(crate) fn parse_hex_id(
+    what: &str,
+    col: &str,
+    row: usize,
+    text: &str,
+    expected_len: usize,
+) -> Result<Vec<u8>, SaciError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decoded = hex::decode(text.trim()).map_err(|e| {
+        SaciError::generic(format!("{what}: row {row} '{col}' is not valid hex: {e}"))
+    })?;
+    if decoded.len() != expected_len {
+        return Err(SaciError::generic(format!(
+            "{what}: row {row} '{col}' decoded to {} bytes, expected {expected_len}",
+            decoded.len()
+        )));
+    }
+    Ok(decoded)
+}
+
+/// The `service.name` resource attribute a sink adds to a resource that
+/// names none.
+pub(crate) fn service_name_attribute(service: &str) -> KeyValue {
+    KeyValue {
+        key: "service.name".to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(service.to_string())),
+        }),
+        key_strindex: 0,
+    }
+}
+
+/// One cell as the JSON an attribute value takes, moving its text.
+pub(crate) fn cell_into_json(cell: Cell) -> Json {
+    match cell {
+        Cell::Text(text) => Json::String(text),
+        other => cell_to_json(&other),
+    }
+}
+
+/// Refuse a non-finite double in one attribute value, naming the row and
+/// column only on failure.
+pub(crate) fn finite_any_value_at(
+    row: usize,
+    column: &str,
+    value: &AnyValue,
+) -> Result<(), SaciError> {
+    if !any_value_non_finite(value) {
+        return Ok(());
+    }
+    finite_value(&format!("row {row}'s {column}"), value)
 }
 
 /// Flatten every row into the request's resource, scope and metric tree.

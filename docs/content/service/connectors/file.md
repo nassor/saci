@@ -165,6 +165,9 @@ source "events_in" connector="file" component="Event" codec="events_json" {
 }
 ```
 
+A compressed file may expand to `max_decompressed_bytes` (16 GiB by default). A file that expands
+further fails the read, so a compression bomb cannot fill the disk.
+
 ## 5. Hive partitioning and file rotation
 
 Set `hive_partitioning #true` and `partition_filter` on a source to decode `col=val` directory
@@ -182,13 +185,25 @@ sink "orders_part" connector="file" component="Order" codec="orders_parquet" {
 }
 ```
 
+A partitioned or table sink flushes a part when it reaches a `rotate` threshold. With no `rotate`
+block it uses `max_rows 100000`, `max_bytes 134217728`, `max_age_ms 60000` and `prefix "part"`. A
+Hive directory name escapes the characters a path cannot hold, so a value such as `a/b` stays one
+directory. A directory scan skips `_delta_log`, any name that starts with `.`, and any name that
+starts with `_` and holds no `=`.
+
+`compression` on a single file replaces the file when the sink finishes, so it needs
+`truncate #true`. With `partition_by` or `rotate` the sink appends parts instead. A partition value
+compared with a number or a timestamp in `partition_filter` is parsed as that type, and a value that
+does not parse fails the read.
+
 ## 6. Delta Lake and Apache Iceberg tables
 
-Add a `table_format` block to read or write transactional Delta Lake (`kind="delta"`, `_delta_log/`)
-or Apache Iceberg (`kind="iceberg"`, `metadata/v*.metadata.json`) tables directly on disk. Sources
-support `partition_filter` data skipping and point-in-time reads (`version` or `timestamp_as_of`);
-sinks support `write_mode` (`"append"`, `"overwrite"`, or key-based `"merge"`), `schema_evolution`,
-and small-file compaction (`compact_min_files`):
+Add a `table_format` block to read or write a transactional table directly on disk: Delta Lake
+(`kind="delta"`) or Apache Iceberg v2 (`kind="iceberg"`). Both hold Parquet data files, so the
+node's codec must be `parquet`, and an outer `compression` is refused. Parquet's own `compression`
+option compresses inside the file. Sources support `partition_filter` data skipping and
+point-in-time reads (`version` or `timestamp_as_of`). Sinks support `write_mode` (`"append"`,
+`"overwrite"`, or key-based `"merge"`), `schema_evolution`, and small-file compaction:
 
 ```kdl,name=Merge upserts into a partitioned Delta Lake table and compact small files
 sink "orders_delta" connector="file" component="Order" codec="orders_parquet" {
@@ -209,6 +224,63 @@ sink "orders_delta" connector="file" component="Order" codec="orders_parquet" {
 ```
 
 See `examples/configs/lakehouse_delta.kdl` for a complete end-to-end Delta Lake configuration.
+
+`overwrite` replaces the files of the partitions it writes, or every file of an unpartitioned table.
+`compact_min_files` compacts a partition that holds that many files smaller than
+`compact_target_bytes`, packing them into files of up to that size. A compaction or checkpoint that
+fails never fails the commit that triggered it. `max_commit_retries` bounds the retries after a
+commit loses a race with another writer.
+
+### Delta Lake
+
+A Delta sink writes commits that follow the protocol: percent-encoded `add` paths, `stats`, a
+`commitInfo`, and a classic checkpoint every tenth commit (`delta.checkpointInterval` changes the
+interval). A source replays the newest complete checkpoint, classic or multi-part, and the commits
+after it. It reads deletion vectors and column mapping by name or id, so it returns logical column
+names without the deleted rows. `version` is the commit number. `timestamp_as_of` uses the commit
+files' modification times, or the in-commit timestamps of a table that enables them.
+
+A source reads reader versions 1 to 3 with the features `columnMapping`, `deletionVectors`,
+`timestampNtz` and `vacuumProtocolCheck`. A sink writes writer versions 1 and 2, or 7 with
+`appendOnly`, `invariants`, `timestampNtz`, `deletionVectors` and `vacuumProtocolCheck`. saci
+refuses everything else by name:
+
+- a reader version above 3, any other reader feature, and a `v2Checkpoint`
+- a log that starts after version 0 with no checkpoint, and a log that skips a version
+- an absolute `add.path`, and a deletion vector outside the table root
+- a write to a table with column mapping, to writer versions 3 to 6, or with any other writer feature
+- a write to a column that carries `delta.invariants`, `delta.generationExpression` or
+  `delta.identity.*`, and a write to a table with `delta.enableChangeDataFeed=true`
+- an overwrite or merge on a table with `delta.appendOnly=true`; compaction stays allowed
+- an Arrow type with no Delta equivalent, and a partition column that is not a string, an integer, a
+  boolean or a date
+
+### Apache Iceberg
+
+An Iceberg table is a file-system table in the layout of Iceberg's `HadoopTables`:
+`<root>/metadata/v<N>.metadata.json` with a `version-hint.text`, Avro manifests and manifest lists,
+and Parquet data files. PyIceberg and DuckDB read what saci writes. A commit is a create-if-absent
+write of the next `v<N>.metadata.json`, and saci changes only the metadata keys it owns, so what
+another engine wrote (`refs`, `statistics`) survives.
+
+`version` is an Iceberg snapshot id such as `3055729675574597004`. `timestamp_as_of` picks the last
+snapshot committed at or before that time. A source applies position deletes. The metadata file
+lists every snapshot, because saci never expires one, and keeps the last 100 `metadata-log` entries.
+
+saci refuses by name:
+
+- a `format-version` other than 2, on read and on write
+- equality delete files (merge-on-read), and data files that are not Parquet
+- a write to a table whose current metadata file is not `v<N>.metadata.json`, which means a
+  catalog manages it; such a table still reads
+- a `partition_by` that differs from the table's partition spec, because saci never evolves a spec,
+  and a partition column that is not a boolean, int, long, string, date, timestamp, timestamptz or
+  decimal
+- `include_partition_columns #false` on a sink, because the spec puts every column in the data file
+- an Arrow type outside boolean, `int32`, `int64`, `float32`, `float64`, `decimal128`, `date32`,
+  `time64` in microseconds, a timestamp in microseconds with no zone or `UTC`, `utf8`, `binary`,
+  fixed-size binary, list and struct
+- a sink column that is nullable over a table column that is required
 
 ## 7. Validate and run
 
@@ -308,7 +380,8 @@ Source:
 | `hive_partitioning` | bool | `#false` | parse `col=val` directory segments into columns |
 | `partition_filter` | string | none | SQL predicate over partition columns or table stats |
 | `watch` | block | none | `poll_interval_ms`, `settle_ms`, `state_path`, `stop_at_end` for directory tailing |
-| `table_format` | block | none | `kind="delta"\|"iceberg"`, optional `version` or `timestamp_as_of` (mutually exclusive), `schema_evolution` |
+| `table_format` | block | none | `kind="delta"\|"iceberg"`, optional `version` (a Delta commit number or an Iceberg snapshot id) or `timestamp_as_of` in Unix milliseconds (mutually exclusive), `schema_evolution` |
+| `max_decompressed_bytes` | integer | `17179869184` | the most one decompressed file may expand to; at least 1 |
 | `field` | lines | the format decides | the declared column list handed to the format |
 
 Sink:
@@ -316,12 +389,12 @@ Sink:
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `path` | string | required | file path or table/partition root directory |
-| `truncate` | bool | `#false` | replace single file on build instead of appending to it |
+| `truncate` | bool | `#false` | replace a single file on build instead of appending to it; a compressed single file needs it |
 | `compression` | string | `"none"` | `"none"`, `"auto"`, `"gzip"`, `"zstd"`, or `"br"` |
 | `partition_by` | strings | empty | Hive partition columns (`col=val/...`) |
 | `include_partition_columns` | bool | `#true` | keep partition columns inside written files |
-| `rotate` | block | none | `max_rows`, `max_bytes`, `max_age_ms`, `prefix`, `suffix` multi-part rotation |
-| `table_format` | block | none | `kind="delta"\|"iceberg"`, `write_mode="append"\|"overwrite"\|"merge"`, `merge_keys`, `schema_evolution`, `compact_min_files` (`>= 2`) |
+| `rotate` | block | none | `max_rows` (`100000`), `max_bytes` (`134217728`), `max_age_ms` (`60000`), `prefix` (`"part"`), `suffix`; `0` disables a threshold. A partitioned or table sink without the block uses the defaults |
+| `table_format` | block | none | `kind="delta"\|"iceberg"`<br>`write_mode="append"\|"overwrite"\|"merge"`, `merge_keys`, `schema_evolution`<br>`compact_min_files` (`>= 2`), `compact_target_bytes` (`134217728`)<br>`max_commit_retries` (`10`, optimistic-commit retries on a version conflict) |
 | `field` | lines | required | the schema the rows are written with |
 
 An unrecognised key inside `config` is a configuration error naming the key, so a misspelled
@@ -340,6 +413,10 @@ An unrecognised key inside `config` is a configuration error naming the key, so 
 | `FileSink: cannot create {path:?}: {e}` | create the parent directory, or fix the permissions, for a `truncate #true` sink |
 | `FileSink: cannot open {path:?} for append: {e}` | the same, for the default appending sink |
 | `FileSink config requires at least one 'field' entry` | declare `field` lines in the sink's `config` |
+| `FileSink: compression on a single file replaces it when the sink finishes; set truncate=#true, or use partition_by or rotate to append` | set `truncate #true`, or add `partition_by` or `rotate` |
+| `FileSink: table_format kind="delta" writes Parquet data files; format "csv" is not supported (use format="parquet")` | declare the sink's codec with `format="parquet"` |
+| `FileSink: table_format kind="delta" data files are plain Parquet; remove 'compression'` | drop the sink's `compression`, and set Parquet's own `compression` on the codec |
+| `FileSink: table_format write_mode="merge" requires non-empty 'merge_keys'` | name the key columns in `merge_keys` |
 
 ## Next
 

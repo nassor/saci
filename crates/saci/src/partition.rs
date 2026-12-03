@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_select::take::take;
 use serde::{Deserialize, Serialize};
@@ -81,6 +79,66 @@ pub fn partition_batch(
     num_partitions: u32,
     round_robin_seed: u64,
 ) -> SaciResult<Vec<(u32, RecordBatch)>> {
+    partition_indices(batch, mode, num_partitions, round_robin_seed)?
+        .into_iter()
+        .map(|(ord, rows)| Ok((ord, rows.take(batch)?)))
+        .collect()
+}
+
+/// The rows of one partition of a batch.
+pub(crate) enum BucketRows {
+    /// Every row of the batch.
+    All,
+    /// These row ordinals, ascending.
+    Rows(Vec<u32>),
+}
+
+impl BucketRows {
+    /// Gather this partition's rows from `batch`. A partition holding every
+    /// row shares the batch's columns instead of copying them.
+    pub(crate) fn take(self, batch: &RecordBatch) -> SaciResult<RecordBatch> {
+        let rows = match self {
+            Self::Rows(rows) if rows.len() != batch.num_rows() => rows,
+            Self::All | Self::Rows(_) => return Ok(batch.clone()),
+        };
+        let idx = UInt32Array::from(rows);
+        let cols: Vec<ArrayRef> = batch
+            .columns()
+            .iter()
+            .map(|col| {
+                take(col.as_ref(), &idx as &dyn Array, None)
+                    .map_err(|e| SaciError::generic(format!("partition take column: {e}")))
+            })
+            .collect::<SaciResult<Vec<_>>>()?;
+        RecordBatch::try_new(batch.schema(), cols)
+            .map_err(|e| SaciError::generic(format!("partition build RecordBatch: {e}")))
+    }
+
+    /// Append this partition's row ordinals to `out`, for a batch of `n_rows`.
+    pub(crate) fn extend_into(self, n_rows: usize, out: &mut Vec<u32>) {
+        match self {
+            Self::All => out.extend(0..n_rows as u32),
+            Self::Rows(rows) => out.extend(rows),
+        }
+    }
+}
+
+/// Assign the rows of `batch` to partitions according to `mode`, without
+/// gathering them: `(ordinal, rows)` per non-empty partition, ascending by
+/// ordinal. [`partition_batch`] is this plus [`BucketRows::take`].
+///
+/// The checks of [`partition_batch`] run first, at every width and on an empty
+/// batch, which has no partitions.
+///
+/// # Errors
+///
+/// The same as [`partition_batch`], less the gather failures.
+pub(crate) fn partition_indices(
+    batch: &RecordBatch,
+    mode: &PartitionMode,
+    num_partitions: u32,
+    round_robin_seed: u64,
+) -> SaciResult<Vec<(u32, BucketRows)>> {
     if num_partitions == 0 {
         return Err(SaciError::configuration(
             "num_partitions must be at least 1",
@@ -112,31 +170,35 @@ pub fn partition_batch(
         return Ok(Vec::new());
     }
     if num_partitions == 1 {
-        return Ok(vec![(0, batch.clone())]);
+        return Ok(vec![(0, BucketRows::All)]);
     }
 
     match mode {
         PartitionMode::Broadcast => Ok((0..num_partitions)
-            .map(|ord| (ord, batch.clone()))
+            .map(|ord| (ord, BucketRows::All))
             .collect()),
         PartitionMode::Gather { target_ordinal } => {
             let ord = (*target_ordinal).min(num_partitions - 1);
-            Ok(vec![(ord, batch.clone())])
+            Ok(vec![(ord, BucketRows::All)])
         }
         PartitionMode::RoundRobin => {
             let n = u64::from(num_partitions);
-            let buckets = bucket_rows(n_rows, num_partitions, |row| {
+            Ok(bucket_rows(n_rows, num_partitions, |row| {
                 (round_robin_seed.wrapping_add(row as u64) % n) as u32
-            });
-            materialize_buckets(batch, buckets)
+            })
+            .into_iter()
+            .map(|(ord, rows)| (ord, BucketRows::Rows(rows)))
+            .collect())
         }
         PartitionMode::Hash { .. } => {
             let hashes = compute_key_hash(&key_cols)?;
             let n_i64 = i64::from(num_partitions);
-            let buckets = bucket_rows(n_rows, num_partitions, |row| {
+            Ok(bucket_rows(n_rows, num_partitions, |row| {
                 hashes.value(row).rem_euclid(n_i64) as u32
-            });
-            materialize_buckets(batch, buckets)
+            })
+            .into_iter()
+            .map(|(ord, rows)| (ord, BucketRows::Rows(rows)))
+            .collect())
         }
     }
 }
@@ -170,38 +232,12 @@ fn bucket_rows(
     }
 }
 
-fn materialize_buckets(
-    batch: &RecordBatch,
-    buckets: Vec<(u32, Vec<u32>)>,
-) -> SaciResult<Vec<(u32, RecordBatch)>> {
-    let schema = batch.schema();
-    let mut out = Vec::new();
-    for (ord, indices) in buckets {
-        if indices.len() == batch.num_rows() {
-            out.push((ord, batch.clone()));
-            continue;
-        }
-        let idx_arr = UInt32Array::from(indices);
-        let cols: Vec<ArrayRef> = batch
-            .columns()
-            .iter()
-            .map(|col| {
-                take(col.as_ref(), &idx_arr as &dyn Array, None)
-                    .map_err(|e| SaciError::generic(format!("partition take column: {e}")))
-            })
-            .collect::<SaciResult<Vec<_>>>()?;
-        let sub = RecordBatch::try_new(Arc::clone(&schema), cols)
-            .map_err(|e| SaciError::generic(format!("partition build RecordBatch: {e}")))?;
-        out.push((ord, sub));
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::{Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
 
     fn sample_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
@@ -485,7 +521,8 @@ mod tests {
             got.push((name, ordinals(&b, &["k"], 3), ordinals(&b, &["k"], 4)));
         }
         let expected: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
-            ("f64", vec![0, 1, 1, 1, 1], vec![1, 2, 1, 2, 2]),
+            // `-0.0` and `0.0` are one key, so rows 1 and 2 share an ordinal.
+            ("f64", vec![0, 1, 1, 1, 1], vec![1, 1, 1, 2, 2]),
             ("ts", vec![2, 2, 0, 2], vec![2, 1, 3, 2]),
             ("dec", vec![1, 0, 0, 2], vec![3, 0, 1, 1]),
             ("bool", vec![2, 1, 2], vec![1, 0, 1]),
@@ -531,5 +568,40 @@ mod tests {
         let parts = partition_batch(&b, &mode, 3, 0).unwrap();
         assert_eq!(parts.iter().map(|(_, p)| p.num_rows()).sum::<usize>(), 2);
         assert_eq!(parts, partition_batch(&b, &mode, 3, 0).unwrap());
+    }
+
+    #[test]
+    fn partition_indices_matches_partition_batch() {
+        let batch = sample_batch();
+        let hashes = compute_key_hash(&[batch.column(0)]).unwrap();
+        let hash_mode = PartitionMode::Hash {
+            keys: vec!["sym".to_string()],
+        };
+        for width in [1u32, 3, 8] {
+            let mut rows_seen = 0;
+            for (ord, rows) in partition_indices(&batch, &hash_mode, width, 0).unwrap() {
+                let mut indices = Vec::new();
+                rows.extend_into(batch.num_rows(), &mut indices);
+                for &row in &indices {
+                    let want = hashes.value(row as usize).rem_euclid(i64::from(width)) as u32;
+                    assert_eq!(want, ord, "row {row} at width {width}");
+                }
+                rows_seen += indices.len();
+            }
+            assert_eq!(rows_seen, batch.num_rows(), "width {width}");
+        }
+
+        // The gathered partitions hold the rows `partition_indices` assigned.
+        for (ord, part) in partition_batch(&batch, &PartitionMode::RoundRobin, 3, 5).unwrap() {
+            let ids = part
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for id in ids.values() {
+                let row = (id - 1) as u64;
+                assert_eq!((5 + row) % 3, u64::from(ord));
+            }
+        }
     }
 }

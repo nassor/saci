@@ -22,7 +22,7 @@
 //! Every multi-node propose is wrapped in
 //! `tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, …)`. If the leader is unreachable
 //! and the timeout fires, the call returns the retryable
-//! `SaciError::generic("cluster propose timeout (30s)")`.
+//! `SaciError::distributed("cluster propose timeout (30s)")`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -89,6 +89,24 @@ const DEFAULT_LEASE_TTL_MILLIS: u64 = 90_000; // 90 s
 /// leaves a comfortable margin.
 const CLUSTER_PROPOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a propose that outlasted [`CLUSTER_PROPOSE_TIMEOUT`] answers: the
+/// retryable [`SaciError::Distributed`], since the leader may only be gone
+/// and an election is due, and the runner retries that through it.
+fn propose_timeout_error() -> SaciError {
+    SaciError::distributed(format!(
+        "cluster propose timeout ({}s)",
+        CLUSTER_PROPOSE_TIMEOUT.as_secs()
+    ))
+}
+
+/// Await `propose` for at most [`CLUSTER_PROPOSE_TIMEOUT`].
+#[cfg(feature = "distributed-raft")]
+async fn within_propose_timeout<T>(propose: impl Future<Output = SaciResult<T>>) -> SaciResult<T> {
+    tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, propose)
+        .await
+        .map_err(|_| propose_timeout_error())?
+}
+
 /// Internal storage for the single-node variant.
 ///
 /// Owns the redb `Database`. Mutations are applied directly to `db` unless a
@@ -112,12 +130,7 @@ impl SingleNodeStore {
                 .map_err(|_| SaciError::generic("Raft proposal channel closed"))?;
             tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, resp_rx)
                 .await
-                .map_err(|_| {
-                    SaciError::generic(format!(
-                        "cluster propose timeout ({}s)",
-                        CLUSTER_PROPOSE_TIMEOUT.as_secs()
-                    ))
-                })?
+                .map_err(|_| propose_timeout_error())?
                 .map_err(|_| SaciError::generic("Raft response channel closed"))
         } else {
             let db = Arc::clone(&self.db);
@@ -194,14 +207,7 @@ pub struct MultiNodeStore {
 #[cfg(feature = "distributed-raft")]
 impl MultiNodeStore {
     async fn propose(&self, command: ConsensusCommand) -> SaciResult<ConsensusResponse> {
-        tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, self.handle.propose(command))
-            .await
-            .map_err(|_| {
-                SaciError::generic(format!(
-                    "cluster propose timeout ({}s)",
-                    CLUSTER_PROPOSE_TIMEOUT.as_secs()
-                ))
-            })?
+        within_propose_timeout(self.handle.propose(command)).await
     }
 
     async fn scan_pending(&self) -> SaciResult<Option<(u64, (u32, u32))>> {
@@ -888,6 +894,20 @@ mod tests {
 
     fn make_store(path: &Path) -> RedbSharedStore {
         RedbSharedStore::single_node(path).expect("single_node store")
+    }
+
+    /// A propose that outlasts the cluster timeout is the retryable
+    /// distributed error the runner retries through an election, not a
+    /// generic refusal that releases and counts the claim.
+    #[cfg(feature = "distributed-raft")]
+    #[tokio::test(start_paused = true)]
+    async fn a_propose_that_times_out_is_retryable() {
+        let err = within_propose_timeout(std::future::pending::<SaciResult<()>>())
+            .await
+            .expect_err("a pending propose times out");
+        assert!(matches!(err, SaciError::Distributed(_)), "{err:?}");
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("cluster propose timeout (30s)"));
     }
 
     /// Extract the `Arc<Database>` from a `SingleNode` store for test seeding.

@@ -71,20 +71,10 @@ pub async fn save_processor_state(
     blob: &[u8],
     schema_id: u32,
 ) -> SaciResult<()> {
-    use crate::SaciError;
-
     if blob.is_empty() {
         return Ok(());
     }
-
-    let cap = store.max_checkpoint_bytes();
-    if blob.len() >= cap {
-        return Err(SaciError::configuration(format!(
-            "processor state blob size {} bytes exceeds the store cap {cap} — \
-             reduce the runtime's retained state or shorten batches",
-            blob.len(),
-        )));
-    }
+    check_state_size(store, blob)?;
 
     store
         .save_checkpoint(
@@ -94,6 +84,25 @@ pub async fn save_processor_state(
             schema_id,
         )
         .await
+}
+
+/// Refuse a non-empty state `blob` at or above `store`'s checkpoint cap, so a
+/// caller can find out before it writes anything else.
+pub(crate) fn check_state_size(
+    store: &(impl CheckpointStore + ?Sized),
+    blob: &[u8],
+) -> SaciResult<()> {
+    use crate::SaciError;
+
+    let cap = store.max_checkpoint_bytes();
+    if !blob.is_empty() && blob.len() >= cap {
+        return Err(SaciError::configuration(format!(
+            "processor state blob size {} bytes exceeds the store cap {cap} — \
+             reduce the runtime's retained state or shorten batches",
+            blob.len(),
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

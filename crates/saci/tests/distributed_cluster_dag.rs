@@ -417,7 +417,8 @@ cluster {{
 {workflows}
 "#,
             id = self.id,
-            dir = self.dir.display(),
+            // A KDL string reads `\` as an escape, which a Windows path is full of.
+            dir = self.dir.display().to_string().replace('\\', "\\\\"),
             bootstrap = self.bootstrap,
             auto = self.auto_rebalance,
         )
@@ -1450,7 +1451,7 @@ workflow "xform_dlq" {{
     link from="proj" to="fail_out" partition_by="customer_id"
 }}
 "#,
-            dlq_dir.display()
+            dlq_dir.display().to_string().replace('\\', "\\\\")
         )
     };
     let cfg1 = ServiceConfig::from_kdl(
@@ -3451,6 +3452,116 @@ async fn rejoin_of_removed_node_id_is_refused() {
     );
 }
 
+/// A removed id is refused with 409 although the removed node no longer
+/// listens: the refusal does not depend on probing its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejoin_of_removed_node_id_is_refused_after_its_listener_stopped() {
+    let dir1 = TempDir::new().unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let ring = peers(&reserve_ports::<1>());
+    let cfg1 = NodeSpec::listed(1, dir1.path(), &ring).config();
+    let slot = Slot::default();
+    let cancel = CancellationToken::new();
+    let ring_peers: HashMap<u64, String> = ring
+        .iter()
+        .map(|(id, addr)| (*id, addr.to_string()))
+        .collect();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut peers2 = ring_peers;
+    peers2.insert(2, listener2.local_addr().unwrap().to_string());
+    let d2 = try_start_driver_on(2, dir2.path(), listener2, peers2, DriverOpts::default())
+        .await
+        .expect("start node 2");
+    let addr2 = d2.addr;
+
+    let scenario = async {
+        let ctrl = controller(&slot, 1).await;
+        agreed_leader(&[&ctrl]).await;
+        ctrl.join(2, addr2.to_string(), true)
+            .await
+            .expect("join of node 2");
+        ctrl.leave(2).await.expect("leave of node 2");
+        d2.stop().await;
+
+        let (base, http) = serve_http(1, &slot).await;
+        let (status, body) = post_json(
+            &reqwest::Client::new(),
+            &format!("{base}/api/cluster/join"),
+            &ClusterJoinRequest {
+                node_id: 2,
+                addr: addr2.to_string(),
+                voter: true,
+            },
+        )
+        .await
+        .expect("the join is answered");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("was removed"), "{body}");
+        assert_eq!(voter_ids(&ctrl), vec![1], "the membership is unchanged");
+
+        http.abort();
+        cancel.cancel();
+    };
+
+    tokio::join!(
+        fail_fast(
+            "node 1",
+            run_cluster_workflows(vec![idle()], &cfg1, cancel.clone(), Some(slot.clone()))
+        ),
+        scenario,
+    );
+}
+
+/// Addresses are DNS names, which are case-insensitive: a join naming a
+/// member's address in another letter case is the same address, so it is
+/// refused as a conflict, over HTTP too, and no second node lands on one
+/// process. The member here is a learner nobody listens for: a learner join
+/// waits for no catch-up, and the refusal must not need to dial anyone.
+#[tokio::test]
+async fn join_at_a_members_address_in_another_letter_case_is_refused() {
+    with_single_node(
+        async |ctrl: &ClusterController, slot: &Slot, _: &HashMap<u64, String>| {
+            ctrl.join(2, "node-two.test:9000", false)
+                .await
+                .expect("join of learner 2 under its host name");
+
+            match ctrl.join(5, "NODE-TWO.TEST:9000", true).await {
+                Err(MembershipError::Conflict(m)) => {
+                    assert!(m.contains("already node 2's address"), "{m}");
+                }
+                other => panic!("expected the case variant to be refused, got {other:?}"),
+            }
+            let (base, http) = serve_http(1, slot).await;
+            let (status, body) = post_json(
+                &reqwest::Client::new(),
+                &format!("{base}/api/cluster/join"),
+                &ClusterJoinRequest {
+                    node_id: 5,
+                    addr: "Node-Two.Test:9000".to_string(),
+                    voter: true,
+                },
+            )
+            .await
+            .expect("the join is answered");
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains("already node 2's address"), "{body}");
+            assert_eq!(voter_ids(ctrl), vec![1], "no voter was added");
+            let members = ctrl.members();
+            assert_eq!(
+                members
+                    .learners
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                vec![2],
+                "no second learner was added"
+            );
+            http.abort();
+        },
+    )
+    .await;
+}
+
 /// Two joins sent together both commit: the second waits for the first's
 /// membership change instead of failing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3609,8 +3720,9 @@ async fn node_down_at_leave_is_evicted_after_restart() {
 }
 
 /// A voter removed while it was down restarts seeing itself as a voter in
-/// its own log, yet reads no source before the eviction probe stops it: its
-/// membership is unproven until a leader replicates to it.
+/// its own log, and a heartbeat the leader began before the removal can land
+/// on it right after the restart. It reads no source before it is stopped: a
+/// restarted node is no member until a leader's answer lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restarted_removed_voter_reads_no_source_before_eviction() {
     let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
@@ -3689,6 +3801,10 @@ async fn restarted_removed_voter_reads_no_source_before_eviction() {
         .await
         .expect("leave of node 3 while it is down");
 
+        // Restarted at once, a heartbeat the leader began before the removal
+        // can still land (Windows retransmits the SYN of a connect to the
+        // closed port for seconds), and a leader replicating to the node
+        // proves its membership to nobody but itself.
         restart.notify_one();
         wait_until(
             "node 3's restarted run to return by itself",

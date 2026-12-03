@@ -40,6 +40,7 @@ pub(crate) mod raft_impl {
         ConsensusCommand as SmConsensusCommand, ConsensusResponse, SaciTypeConfig,
     };
     use crate::distributed::exchange::ExchangeRouter;
+    use crate::distributed::peer_addr::same_addr;
     use crate::partition::KeyPartition;
 
     pub type ArrowSaciRaft = Raft<SaciTypeConfig, ArrowRedbStateMachine>;
@@ -687,10 +688,16 @@ pub(crate) mod raft_impl {
             let peers_guard =
                 shared_peers.map(|p| p.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             for (id, addr) in partition_source {
-                if !addr.is_empty() {
-                    btree.insert(*id, addr.clone());
-                } else if let Some(cached) = peers_guard.as_ref().and_then(|g| g.get(id)) {
-                    btree.insert(*id, cached.clone());
+                // The address this node was configured with comes first, as for
+                // `shared_peers` above; then the one the membership advertises,
+                // then what `shared_peers` still holds for a member that
+                // advertises none.
+                let ring_addr = configured_peers
+                    .get(id)
+                    .or_else(|| (!addr.is_empty()).then_some(addr))
+                    .or_else(|| peers_guard.as_ref().and_then(|g| g.get(id)));
+                if let Some(ring_addr) = ring_addr {
+                    btree.insert(*id, ring_addr.clone());
                 }
             }
             if !btree.is_empty() {
@@ -1264,7 +1271,7 @@ pub(crate) mod raft_impl {
             .voters
             .iter()
             .chain(current.learners.iter())
-            .find(|(id, existing)| *id != node_id && *existing == addr)
+            .find(|(id, existing)| *id != node_id && same_addr(existing, &addr))
         {
             return Err(MembershipError::Conflict(format!(
                 "addr {addr:?} is already node {other}'s address; each member needs its own \
@@ -1523,8 +1530,12 @@ pub(crate) mod raft_impl {
                 exchange_router.as_ref(),
                 false,
             );
-            if !removed_addr.is_empty() {
-                spawn_removal_notice(removed_addr, node_id, wire.clone(), removal_notice_window);
+            let notice_addr = configured_peers
+                .get(&node_id)
+                .cloned()
+                .unwrap_or(removed_addr);
+            if !notice_addr.is_empty() {
+                spawn_removal_notice(notice_addr, node_id, wire.clone(), removal_notice_window);
             }
             Ok(wire)
         });
@@ -1641,10 +1652,28 @@ pub(crate) mod raft_impl {
     /// regain it, or for another leader to be elected.
     const LEASE_RETRY: Duration = Duration::from_secs(5);
 
-    /// Propose `cmd` to `raft`, retrying if the leader's quorum lease lapsed.
+    /// Whether a write refused with `fwd` is asked again. A lapsed lease is,
+    /// and sets `lapsed`. After a lapse so is a refusal naming no leader: this
+    /// node, a leader a moment ago, stepped down to a peer's election at a
+    /// higher term and has not yet learned who won, which it does within a
+    /// heartbeat or two. Without a lapse a refusal naming no leader is the
+    /// caller's to back off from.
+    fn retry_refused_write(
+        fwd: &openraft::error::ForwardToLeader<SaciTypeConfig>,
+        lapsed: &mut bool,
+    ) -> bool {
+        if lease_lapsed(fwd) {
+            *lapsed = true;
+            return true;
+        }
+        *lapsed && fwd.leader_id.is_none()
+    }
+
+    /// Propose `cmd` to `raft`, retrying while the leader's quorum lease
+    /// lapsed or, after a lapse, while the election that replaced it settles.
     pub(crate) async fn client_write_with_lease_retry(
         raft: &ArrowSaciRaft,
-        cmd: SmConsensusCommand,
+        cmd: &SmConsensusCommand,
     ) -> Result<
         openraft::raft::ClientWriteResponse<SaciTypeConfig>,
         openraft::error::RaftError<
@@ -1654,9 +1683,10 @@ pub(crate) mod raft_impl {
     > {
         use openraft::error::{ClientWriteError, RaftError};
         let give_up_at = tokio::time::Instant::now() + LEASE_RETRY;
+        let mut lapsed = false;
         let mut result = raft.client_write(cmd.clone()).await;
         while let Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) = &result
-            && lease_lapsed(fwd)
+            && retry_refused_write(fwd, &mut lapsed)
             && tokio::time::Instant::now() + WRITE_RETRY_INTERVAL < give_up_at
         {
             tokio::time::sleep(WRITE_RETRY_INTERVAL).await;
@@ -1679,7 +1709,7 @@ pub(crate) mod raft_impl {
         // `D = ConsensusCommand`, `R = ConsensusResponse` on `SaciTypeConfig`.
         // The state machine returns a `ConsensusResponse` via the responder.
         use openraft::error::{ClientWriteError, RaftError};
-        let result = client_write_with_lease_retry(raft, cmd.clone()).await;
+        let result = client_write_with_lease_retry(raft, &cmd).await;
         match result {
             Ok(r) => Ok(r.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
@@ -1739,24 +1769,29 @@ pub(crate) mod raft_impl {
 
         /// A membership change keeps the configured address of a listed peer,
         /// takes the advertised address of a peer the config does not list,
-        /// and drops a peer the membership no longer holds.
+        /// and drops a peer the membership no longer holds. The exchange ring
+        /// follows the same rule, and falls back to the cached address of a
+        /// peer the membership gives none.
         #[test]
         fn configured_peer_addresses_outlive_membership_changes() {
             let peers = Arc::new(RwLock::new(HashMap::from([
                 (2, "proxy-to-2:9000".to_string()),
                 (3, "proxy-to-3:9000".to_string()),
+                (5, "cached-5:9000".to_string()),
             ])));
             let configured = HashMap::from([(2, "proxy-to-2:9000".to_string())]);
             let wire = ClusterMembershipWire {
                 voters: vec![
                     (1, "10.0.0.1:9000".to_string()),
                     (2, "10.0.0.2:9000".to_string()),
+                    (5, String::new()),
                 ],
                 learners: vec![(4, "10.0.0.4:9000".to_string())],
                 leader_id: Some(1),
                 term: 1,
             };
-            sync_membership_caches(&wire, Some(&peers), &configured, None, false);
+            let router = Arc::new(ExchangeRouter::new(1, BTreeMap::new()));
+            sync_membership_caches(&wire, Some(&peers), &configured, Some(&router), false);
             let peers = peers.read().unwrap().clone();
             assert_eq!(
                 peers,
@@ -1764,7 +1799,16 @@ pub(crate) mod raft_impl {
                     (1, "10.0.0.1:9000".to_string()),
                     (2, "proxy-to-2:9000".to_string()),
                     (4, "10.0.0.4:9000".to_string()),
+                    (5, "cached-5:9000".to_string()),
                 ])
+            );
+            assert_eq!(
+                router.members_snapshot(),
+                vec![
+                    (1, "10.0.0.1:9000".to_string()),
+                    (2, "proxy-to-2:9000".to_string()),
+                    (5, "cached-5:9000".to_string()),
+                ]
             );
         }
 
@@ -2473,6 +2517,38 @@ pub(crate) mod raft_impl {
             );
             stop(restart.await.unwrap()).await;
             stop(n1).await;
+        }
+
+        /// A write refused by a leader that stepped down mid-wait, before it
+        /// knows the new leader, is asked again; a refusal naming no leader
+        /// with no lapse before it is not, and a named leader is a forward.
+        #[test]
+        fn refused_writes_retry_through_a_stepped_down_leader() {
+            use openraft::error::{ForwardReason, ForwardToLeader};
+            let refusal = |leader_id, reason| ForwardToLeader::<SaciTypeConfig> {
+                leader_id,
+                leader_node: None,
+                reason,
+            };
+            let mut lapsed = false;
+            assert!(
+                !retry_refused_write(&refusal(None, ForwardReason::NotLeader), &mut lapsed),
+                "no leader known, no lapse seen: the caller backs off"
+            );
+            assert!(!lapsed);
+            assert!(retry_refused_write(
+                &refusal(None, ForwardReason::LeaseExpired),
+                &mut lapsed
+            ));
+            assert!(lapsed);
+            assert!(
+                retry_refused_write(&refusal(None, ForwardReason::NotLeader), &mut lapsed),
+                "stepped down after a lapse, new leader not yet known"
+            );
+            assert!(
+                !retry_refused_write(&refusal(Some(2), ForwardReason::NotLeader), &mut lapsed),
+                "a named leader is forwarded to"
+            );
         }
 
         /// A proposal whose caller gave up before it committed is dropped,

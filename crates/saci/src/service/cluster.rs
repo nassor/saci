@@ -205,6 +205,24 @@ impl ClusterController {
             .unwrap_or_default()
     }
 
+    /// The node ids a leave removed, which a join never reuses, read from
+    /// this node's replica on a blocking thread like
+    /// [`poisoned_batches`](Self::poisoned_batches). An unreadable replica
+    /// lists none.
+    pub(crate) async fn removed_members(&self) -> std::collections::BTreeSet<u64> {
+        let app_db = Arc::clone(self.handle.app_db());
+        tokio::task::spawn_blocking(move || {
+            let db = app_db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::distributed::consensus::state_machine::read_removed_members(&db)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+    }
+
     /// Add (or promote) a peer in the Raft cluster, forwarding to the leader if needed.
     ///
     /// # Errors
@@ -2609,6 +2627,194 @@ mod tests {
         stop_node(n1).await;
     }
 
+    /// A heartbeat the leader began before it removed a node can land on the
+    /// node right after its restart, when the leader's connect to the dead
+    /// node completes late. The node's own log still lists it and the
+    /// heartbeat is leader contact, yet it is published as no member until a
+    /// leader's answer lists it. That answer omits it, so the first probe
+    /// evicts it, with the leaderless probe an hour away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_heartbeat_does_not_make_a_restarted_removed_voter_a_member() {
+        use crate::distributed::consensus::transport::TcpNetwork;
+        use crate::distributed::consensus::types::SaciTypeConfig;
+        use openraft::network::{RPCOption, RaftNetworkV2};
+        use openraft::raft::AppendEntriesRequest;
+        use openraft::type_config::alias::VoteOf;
+
+        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let (l1, a1) = bind_local().await;
+        let (l2, a2) = bind_local().await;
+        let (l3, a3) = bind_local().await;
+        let window = Duration::ZERO;
+        let n1 = serve_node(1, dirs[0].path(), l1, HashMap::new(), window).await;
+        wait_for("node 1 never led", Duration::from_secs(10), || {
+            n1.0.metrics().current_leader == Some(1)
+        })
+        .await;
+        let seed = HashMap::from([(1, a1.clone())]);
+        let n2 = serve_node(2, dirs[1].path(), l2, seed.clone(), window).await;
+        let n3 = serve_node(3, dirs[2].path(), l3, seed, window).await;
+        n1.0.join_member(2, a2.clone(), true).await.unwrap();
+        n1.0.join_member(3, a3.clone(), true).await.unwrap();
+        wait_for(
+            "node 3 never saw three voters",
+            Duration::from_secs(10),
+            || n3.0.membership().voters.len() == 3,
+        )
+        .await;
+
+        stop_node(n3).await;
+        // The removal notice, one attempt with no window, and the leader's
+        // last heartbeats land on a held port and are dropped, so node 3
+        // learns nothing of its removal until it asks.
+        let held = tokio::net::TcpListener::bind(&a3).await.unwrap();
+        let last_dial = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let squatter = tokio::spawn({
+            let last_dial = Arc::clone(&last_dial);
+            async move {
+                while held.accept().await.is_ok() {
+                    *last_dial.lock().unwrap() = tokio::time::Instant::now();
+                }
+            }
+        });
+        n1.0.remove_member(3).await.unwrap();
+        wait_for(
+            "node 1 kept dialling node 3",
+            Duration::from_secs(10),
+            || last_dial.lock().unwrap().elapsed() >= Duration::from_millis(400),
+        )
+        .await;
+        squatter.abort();
+        let _ = squatter.await;
+
+        let l3 = tokio::net::TcpListener::bind(&a3).await.unwrap();
+        let peers = HashMap::from([(1, a1), (2, a2)]);
+        let n3 = serve_node(3, dirs[2].path(), l3, peers, window).await;
+        wait_for(
+            "the restarted node never listed itself as a voter",
+            Duration::from_secs(5),
+            || n3.0.membership().voters.iter().any(|(id, _)| *id == 3),
+        )
+        .await;
+        let mut leader_network = TcpNetwork::new(3, a3);
+        let heartbeat = AppendEntriesRequest {
+            vote: VoteOf::<SaciTypeConfig>::new_committed(n3.0.metrics().current_term + 1, 1),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        leader_network
+            .append_entries(heartbeat, RPCOption::new(Duration::from_secs(2)))
+            .await
+            .expect("the stale heartbeat is answered")
+            .expect("the stale heartbeat is accepted");
+        wait_for(
+            "the heartbeat never counted as leader contact",
+            Duration::from_secs(2),
+            || membership::contact_proven(&n3.0.metrics()),
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let store = RedbSharedStore::multi_node(Arc::clone(n3.0.app_db()), n3.0.clone());
+        let (watcher, mut role) = membership::spawn_membership_watcher(
+            n3.0.clone(),
+            store,
+            3,
+            false,
+            n3.0.evicted(),
+            membership::EvictionProbe {
+                after: Duration::from_secs(3600),
+                interval: Duration::from_secs(3600),
+            },
+            true,
+            cancel.clone(),
+        );
+        assert_eq!(
+            *role.borrow(),
+            membership::NodeRole::Pending,
+            "contact alone publishes a restarted node"
+        );
+        let mut seen = vec![*role.borrow_and_update()];
+        while *role.borrow() != membership::NodeRole::Removed {
+            tokio::time::timeout(Duration::from_secs(5), role.changed())
+                .await
+                .expect("node 3 never learned of its removal")
+                .expect("the watcher stopped");
+            seen.push(*role.borrow_and_update());
+        }
+        assert!(
+            !seen.contains(&membership::NodeRole::Voter),
+            "published as a voter on the way: {seen:?}"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), watcher).await;
+        stop_node(n3).await;
+        stop_node(n2).await;
+        stop_node(n1).await;
+    }
+
+    /// A restarted voter that is still a member is published as one as soon
+    /// as the leader replicates to it and its answer lists it, with no
+    /// probe timer involved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn restarted_member_is_published_a_voter_once_the_leader_lists_it() {
+        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let (l1, a1) = bind_local().await;
+        let (l2, a2) = bind_local().await;
+        let (l3, a3) = bind_local().await;
+        let window = Duration::ZERO;
+        let n1 = serve_node(1, dirs[0].path(), l1, HashMap::new(), window).await;
+        wait_for("node 1 never led", Duration::from_secs(10), || {
+            n1.0.metrics().current_leader == Some(1)
+        })
+        .await;
+        let seed = HashMap::from([(1, a1.clone())]);
+        let n2 = serve_node(2, dirs[1].path(), l2, seed.clone(), window).await;
+        let n3 = serve_node(3, dirs[2].path(), l3, seed, window).await;
+        n1.0.join_member(2, a2.clone(), true).await.unwrap();
+        n1.0.join_member(3, a3.clone(), true).await.unwrap();
+        wait_for(
+            "node 3 never saw three voters",
+            Duration::from_secs(10),
+            || n3.0.membership().voters.len() == 3,
+        )
+        .await;
+
+        stop_node(n3).await;
+        let l3 = tokio::net::TcpListener::bind(&a3).await.unwrap();
+        let peers = HashMap::from([(1, a1), (2, a2)]);
+        let n3 = serve_node(3, dirs[2].path(), l3, peers, window).await;
+        let cancel = CancellationToken::new();
+        let store = RedbSharedStore::multi_node(Arc::clone(n3.0.app_db()), n3.0.clone());
+        let (watcher, role) = membership::spawn_membership_watcher(
+            n3.0.clone(),
+            store,
+            3,
+            false,
+            n3.0.evicted(),
+            membership::EvictionProbe {
+                after: Duration::from_secs(3600),
+                interval: Duration::from_secs(3600),
+            },
+            true,
+            cancel.clone(),
+        );
+        wait_for(
+            "the restarted member was never published as a voter",
+            Duration::from_secs(5),
+            || *role.borrow() == membership::NodeRole::Voter,
+        )
+        .await;
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), watcher).await;
+        stop_node(n3).await;
+        stop_node(n2).await;
+        stop_node(n1).await;
+    }
+
     /// A leader that removes itself and stops before it writes
     /// `removed.lock` restarts as `Pending` from its own log; with its
     /// `bootstrap.lock` marker it probes and learns of its removal.
@@ -2736,5 +2942,108 @@ mod tests {
         assert!(poisoned.is_empty(), "{poisoned:?}");
         assert!(slept < Duration::from_millis(150), "slept {slept:?}");
         stop_node(node).await;
+    }
+
+    /// A join the node refuses forgets the pooled connections of an address
+    /// that is no member, and keeps a member's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_joins_forget_pools_of_non_member_addresses_only() {
+        use crate::distributed::consensus::transport::{forward_pool_held, request_membership};
+        use crate::service::{ClusterSlot, ServiceModeLabel, ServiceState, build_router};
+
+        crate::service::install_ring_provider();
+        let dir1 = TempDir::new().unwrap();
+        let (listener, addr1) = bind_local().await;
+        let node1 = serve_node(
+            1,
+            dir1.path(),
+            listener,
+            HashMap::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let dir2 = TempDir::new().unwrap();
+        let (listener, addr2) = bind_local().await;
+        let node2 = serve_node(
+            2,
+            dir2.path(),
+            listener,
+            HashMap::new(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let (closed, dead_addr) = bind_local().await;
+        drop(closed);
+
+        let ctrl = Arc::new(ClusterController {
+            handle: Arc::new(node1.0.clone()),
+            store: Arc::new(RedbSharedStore::multi_node(
+                Arc::clone(node1.0.app_db()),
+                node1.0.clone(),
+            )),
+            listen_addr: addr1.clone(),
+            instance_id: uuid::Uuid::nil(),
+        });
+        wait_for("node 1 leads", Duration::from_secs(5), || {
+            ctrl.members().leader_id == Some(1)
+        })
+        .await;
+        let state = ServiceState {
+            node_id: 1,
+            node_name: None,
+            mode: ServiceModeLabel::Cluster,
+            started_at: std::time::Instant::now(),
+            prometheus_registry: Arc::new(prometheus::Registry::new()),
+            liveness: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ready: Arc::new(AtomicBool::new(true)),
+            standalone_stats: None,
+            inspector: None,
+            lifecycle: None,
+            dlq: None,
+            lineage: None,
+            cluster: ClusterSlot::default(),
+            cluster_control: true,
+        };
+        state.cluster.set(Arc::clone(&ctrl));
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(http, build_router(state)).await;
+        });
+        let join = |node_id: u64, addr: String| {
+            let url = format!("{base}/api/cluster/join");
+            async move {
+                reqwest::Client::new()
+                    .post(url)
+                    .json(&serde_json::json!({"node_id": node_id, "addr": addr}))
+                    .send()
+                    .await
+                    .expect("request")
+                    .status()
+                    .as_u16()
+            }
+        };
+
+        // Nothing answers the probe: the connection entry it pooled goes.
+        assert_eq!(join(9, dead_addr.clone()).await, 400);
+        assert!(!forward_pool_held(&dead_addr).await, "probe pool kept");
+
+        // A listed id at a live non-member address is a conflict: the
+        // address is no member's, so its pool goes.
+        request_membership(&addr2).await.unwrap();
+        assert!(forward_pool_held(&addr2).await);
+        assert_eq!(join(1, addr2.clone()).await, 409);
+        assert!(!forward_pool_held(&addr2).await, "non-member pool kept");
+
+        // A new id at a member's address is a conflict too, and the member's
+        // pool stays.
+        request_membership(&addr1).await.unwrap();
+        assert!(forward_pool_held(&addr1).await);
+        assert_eq!(join(7, addr1.clone()).await, 409);
+        assert!(forward_pool_held(&addr1).await, "member pool dropped");
+
+        server.abort();
+        stop_node(node1).await;
+        stop_node(node2).await;
     }
 }

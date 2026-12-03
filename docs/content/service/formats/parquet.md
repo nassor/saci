@@ -130,11 +130,13 @@ it the same way.
 | `max_row_group_size` | integer | `1048576` | maximum rows per row group |
 | `data_page_size_limit` | integer | `1048576` | target maximum data page size in bytes |
 | `dictionary_enabled` | bool | `#true` | enable dictionary encoding |
-| `bloom_filter_enabled` | bool | `#false` | write column bloom filters |
-| `bloom_filter_fpp` | float | `0.05` | false-positive probability for bloom filters |
-| `bloom_filter_ndv` | integer | none | expected distinct values hint for bloom filters |
-| `bloom_filter_columns` | string / list | none | restrict bloom filters to named columns |
+| `bloom_filter_enabled` | bool | `#false` | write bloom filters for every column; `#false` next to `bloom_filter_columns` is a configuration error |
+| `bloom_filter_fpp` | float | `0.05` | false-positive probability, strictly between 0 and 1, for each listed column, or for every column when there is no list |
+| `bloom_filter_ndv` | integer | none | expected distinct values, at least 1, with the same scope as `bloom_filter_fpp` |
+| `bloom_filter_columns` | string / list | none | write bloom filters for these columns only; every other column gets none |
 | `statistics_enabled` | string | `"page"` | `"none"`, `"chunk"`, or `"page"` |
+
+With no `bloom_filter_columns`, setting `bloom_filter_fpp` or `bloom_filter_ndv` turns bloom filters on for every column, and an explicit `bloom_filter_enabled #false` keeps them off.
 
 Any other key in the `config` table is refused: `parquet: unknown option '{key}'`.
 
@@ -161,6 +163,7 @@ batch the window decoded.
 | `parquet: unknown option '{key}'` | remove the unknown key or check `## Every option` |
 | `parquet: unknown compression '{name}' (...)` | use `uncompressed`, `snappy`, `gzip`, `brotli`, `lz4`, or `zstd` |
 | `parquet: bloom_filter_columns column '{col}' is not in schema` | name columns present in the sink's declared schema |
+| `parquet: bloom_filter_enabled=#false contradicts bloom_filter_columns` | drop one of the two |
 | `parquet: declared column 'X' is not in the file (file columns: ...)` | name a column the file carries, or drop the declaration to read every column |
 | `FileSink config requires at least one 'field' entry` | declare `field` lines on the sink writing this format |
 

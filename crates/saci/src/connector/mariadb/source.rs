@@ -31,7 +31,7 @@ pub(crate) mod triggers;
 use std::sync::Arc;
 
 use crate::error::SaciError;
-use crate::io::Source;
+use crate::io::{SeekOutcome, SeekTarget, Source};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
@@ -127,6 +127,22 @@ impl Source for MariadbSource {
         match &mut self.reader {
             Reader::Cursor(reader) => reader.set_batch_rows(rows),
             Reader::Binlog(reader) => reader.set_batch_rows(rows),
+        }
+    }
+
+    /// A `polling`, `cdc_trigger` or `cdc_binlog` source rewrites its offset
+    /// row.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        match &mut self.reader {
+            Reader::Cursor(reader) => reader.seek(target).await,
+            Reader::Binlog(reader) => reader.seek(target).await,
+        }
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        match &self.reader {
+            Reader::Cursor(reader) => reader.position(),
+            Reader::Binlog(reader) => reader.position(),
         }
     }
 }

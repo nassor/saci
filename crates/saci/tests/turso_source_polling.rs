@@ -85,3 +85,83 @@ async fn polling_rejects_an_empty_offset_table_row_gracefully() {
     let mut src = source(&db.path_str(), 4);
     assert_eq!(common::drain(&mut src).await, 0);
 }
+
+#[tokio::test]
+async fn an_origin_seek_clears_the_offset_and_rereads_the_table() {
+    use saci::io::{SeekOutcome, SeekTarget, Source};
+
+    let db = common::temp_db();
+    let conn = common::connect(&db.path).await;
+    common::exec(
+        &conn,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL)",
+    )
+    .await;
+    drop(conn);
+    seed(&db.path, 1..=3).await;
+
+    let mut src = source(&db.path_str(), 2);
+    assert_eq!(common::drain(&mut src).await, 3);
+    // Caught up: the second cycle also commits the cursor.
+    assert_eq!(common::drain(&mut src).await, 0);
+
+    let outcome = src
+        .seek(&SeekTarget {
+            unix_ms: 0,
+            position: None,
+        })
+        .await
+        .expect("seek");
+    assert!(
+        matches!(outcome, SeekOutcome::Rewound { .. }),
+        "{outcome:?}"
+    );
+
+    // The offset row is gone, so the table is read again from its first row.
+    let conn = common::connect(&db.path).await;
+    assert_eq!(
+        common::scalar_i64(
+            &conn,
+            "SELECT COUNT(*) FROM saci_source_offsets WHERE source_name = 'orders'"
+        )
+        .await,
+        0
+    );
+    drop(conn);
+    assert_eq!(common::drain(&mut src).await, 3);
+}
+
+#[tokio::test]
+async fn a_token_seek_resumes_after_the_position_it_names() {
+    use saci::io::{SeekOutcome, SeekTarget, Source};
+
+    let db = common::temp_db();
+    let conn = common::connect(&db.path).await;
+    common::exec(
+        &conn,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL)",
+    )
+    .await;
+    drop(conn);
+    seed(&db.path, 1..=5).await;
+
+    let mut src = source(&db.path_str(), 2);
+    let token = serde_json::to_vec(&("2", None::<String>)).expect("token");
+    let outcome = src
+        .seek(&SeekTarget {
+            unix_ms: 1,
+            position: Some(token),
+        })
+        .await
+        .expect("seek");
+    assert!(
+        matches!(outcome, SeekOutcome::Rewound { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        common::drain(&mut src).await,
+        3,
+        "rows 3..=5 follow cursor 2"
+    );
+    assert!(src.position().is_some());
+}

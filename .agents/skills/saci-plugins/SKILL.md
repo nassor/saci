@@ -25,7 +25,9 @@ description: Use when writing, building, hosting, testing or documenting a SACI 
 `plugin` carries the authoring surface through `use saci::prelude::*;`: `Pipeline`, `System`,
 `Component`, `sdk` (`sdk::State`, `sdk::RouteDecision`, `sdk::Config`, `sdk::host`) and the macros,
 for a native plugin: a cdylib the host `dlopen`s. State is declared with `.state::<C>()` on the
-pipeline, and the pipeline's name is the descriptor name the host checks. `engine`, `processor` and
+pipeline (`.live_state::<C>()` runs there as `.state::<C>()`: `NativePluginRuntime` keeps the
+provided live-state methods of `PipelineRuntime`, so every batch goes through `run_batch` with
+`prior` and returns its state), and the pipeline's name is the descriptor name the host checks. `engine`, `processor` and
 `plugin` each author a different artifact, a host binary, a wasm component, or a native shared
 library. The types they share are one `pub use` in `crates/saci/src/lib.rs`, so enabling several
 together is redundant, not ambiguous. The shared module and its files are in skill

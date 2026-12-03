@@ -242,12 +242,14 @@ pub(crate) fn aggregate_output_field(
             let field = input_schema
                 .field_with_name(&spec.field)
                 .map_err(|_| SaciError::field_not_found("aggregate", &spec.field))?;
+            // The kernel builds the item field nullable whatever the source
+            // column is, so the declared schema must agree.
             Ok(Field::new(
                 name,
                 DataType::List(Arc::new(Field::new(
                     "item",
                     field.data_type().clone(),
-                    field.is_nullable(),
+                    true,
                 ))),
                 false,
             ))
@@ -313,17 +315,75 @@ pub(crate) fn evaluate_aggregate_spec(
     }
 }
 
-/// Evaluate `spec` across all row-index groups in `batch`, returning a
-/// [`ArrayRef`] of length `groups.len()`.
+/// The rows of every group of one batch, laid out once for the aggregate
+/// kernels: all group row indices back to back, and where each group ends.
+pub(crate) struct GroupRows {
+    flat: UInt32Array,
+    /// `offsets[g]..offsets[g + 1]` is group `g`'s span of `flat`;
+    /// `offsets.len() == groups + 1`.
+    offsets: Vec<usize>,
+    /// One group holding every row in order: `flat` is `0..n` and a column
+    /// needs no gather.
+    identity: bool,
+}
+
+impl GroupRows {
+    /// Lay out `groups`, each a list of row indices.
+    pub(crate) fn new(groups: &[Vec<u32>]) -> Self {
+        let total = groups.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        let mut offsets = Vec::with_capacity(groups.len() + 1);
+        offsets.push(0);
+        for rows in groups {
+            flat.extend_from_slice(rows);
+            offsets.push(flat.len());
+        }
+        let identity = groups.len() == 1
+            && flat
+                .iter()
+                .enumerate()
+                .all(|(position, &row)| position == row as usize);
+        Self {
+            flat: UInt32Array::from(flat),
+            offsets,
+            identity,
+        }
+    }
+
+    /// The single group holding all `n` rows, for an ungrouped aggregate.
+    pub(crate) fn all(n: usize) -> Self {
+        Self {
+            flat: UInt32Array::from_iter_values(0..n as u32),
+            offsets: vec![0, n],
+            identity: true,
+        }
+    }
+
+    /// Number of groups.
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn span(&self, group: usize) -> (usize, usize) {
+        let start = self.offsets[group];
+        (start, self.offsets[group + 1] - start)
+    }
+}
+
+/// Evaluate `spec` across all groups of `batch`, returning an [`ArrayRef`] of
+/// length `groups.len()`.
+///
+/// The aggregated column is gathered once for the whole batch and each group
+/// reads a slice of it.
 pub(crate) fn evaluate_aggregate_spec_for_groups(
     spec: &AggregateSpec,
     batch: &RecordBatch,
-    groups: &[Vec<u32>],
+    groups: &GroupRows,
 ) -> SaciResult<ArrayRef> {
     spec.validate()?;
     match &spec.op {
         AggregateOp::CountAll => Ok(Arc::new(Int64Array::from_iter_values(
-            groups.iter().map(|g| g.len() as i64),
+            groups.offsets.windows(2).map(|w| (w[1] - w[0]) as i64),
         )) as ArrayRef),
         op => {
             let idx = batch
@@ -331,16 +391,31 @@ pub(crate) fn evaluate_aggregate_spec_for_groups(
                 .index_of(&spec.field)
                 .map_err(|_| SaciError::field_not_found("aggregate", &spec.field))?;
             let col = batch.column(idx);
-            let mut per_group = Vec::with_capacity(groups.len());
-            for indices in groups {
-                let slice = if indices.len() == batch.num_rows() {
-                    col.clone()
-                } else {
-                    let idx_arr = UInt32Array::from(indices.clone());
-                    take(col.as_ref(), &idx_arr, None)
-                        .map_err(|e| SaciError::generic(format!("aggregate group take: {e}")))?
-                };
-                per_group.push(evaluate_column_aggregate(op, &slice, &spec.field)?);
+            let taken = if groups.identity && col.len() == groups.flat.len() {
+                col.clone()
+            } else {
+                take(col.as_ref(), &groups.flat, None)
+                    .map_err(|e| SaciError::generic(format!("aggregate group take: {e}")))?
+            };
+            if matches!(op, AggregateOp::ListAgg) {
+                let item = Arc::new(Field::new("item", taken.data_type().clone(), true));
+                let offsets =
+                    OffsetBuffer::from_lengths((0..groups.len()).map(|g| groups.span(g).1));
+                let list = ListArray::try_new(item, offsets, taken, None)
+                    .map_err(|e| SaciError::generic(format!("list_agg ListArray error: {e}")))?;
+                return Ok(Arc::new(list) as ArrayRef);
+            }
+            let per_group = (0..groups.len())
+                .map(|g| {
+                    let (start, len) = groups.span(g);
+                    evaluate_column_aggregate(op, &taken.slice(start, len), &spec.field)
+                })
+                .collect::<SaciResult<Vec<_>>>()?;
+            if per_group.is_empty() {
+                // No groups: a zero-row array of the aggregate's own type.
+                return Ok(
+                    evaluate_column_aggregate(op, &taken.slice(0, 0), &spec.field)?.slice(0, 0),
+                );
             }
             let refs: Vec<&dyn Array> = per_group.iter().map(ArrayRef::as_ref).collect();
             arrow_select::concat::concat(&refs)

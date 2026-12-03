@@ -1,6 +1,6 @@
 //! On-wire message types and the length-prefixed frame codec.
 //!
-//! Holds the append-only [`RpcEnvelope`] / [`RpcResponse`] pair exchanged by
+//! Holds the [`RpcEnvelope`] / [`RpcResponse`] pair exchanged by
 //! every RPC, the snapshot chunk messages, and the [`read_frame`] /
 //! [`write_frame`] helpers both directions share.
 
@@ -29,8 +29,8 @@ use super::MAX_FRAME_BYTES;
 
 /// Typed envelope for all RPCs sent over the TCP transport.
 ///
-/// **Append-only**: do not reorder or remove variants. The `serde_json` discriminant
-/// is the variant name string, so adding new variants at the end is always safe.
+/// The wire format has no cross-release compatibility: stop every node to
+/// upgrade.
 #[cfg(feature = "distributed-raft")]
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RpcEnvelope {
@@ -43,8 +43,6 @@ pub(crate) enum RpcEnvelope {
     /// Signals the last chunk and carries the snapshot metadata.
     SnapshotFinal(SnapshotFinalMsg),
     /// A follower forwards a proposal to the leader.
-    ///
-    /// Sits at the end of the enum to keep wire-format compatibility with older nodes.
     ProposalForward { command: ConsensusCommand },
     /// Direct peer-to-peer Arrow IPC exchange batch (bypasses Raft log).
     ExchangeBatch(ExchangeEnvelope),
@@ -470,7 +468,6 @@ mod tests {
             source_node_id: 4,
             sender_epoch: 99,
             ring_hash: 7,
-            target_ordinal: 1,
             sequence: 12,
             ipc_bytes: std::sync::Arc::new(vec![0, 1, 2, 255]),
         };

@@ -199,7 +199,8 @@
 //! Kafka topic, NATS stream and subject, PostgreSQL, MariaDB, MySQL and ClickHouse table, S3
 //! object prefix (one bucket for the run), channel name and temp directory.
 //! A socket the harness holds binds `127.0.0.1:0`; a source the config names
-//! a port for gets one from [`next_port`]'s per-slot block instead.
+//! a port for claims one from its slot's blocks with [`claim_port`] and holds
+//! it until the service is built.
 //!
 //! A resource is gated per case, never globally: a case is [`Outcome::Skipped`]
 //! only when it needs a live resource whose variable is unset. A build-time
@@ -299,7 +300,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2725,57 +2726,137 @@ fn exchange(
     Some(request)
 }
 
-/// A free port for a listening source's `bind` (`tcp`, `saci`, `http-push`,
-/// `opentelemetry`), which the config needs before the factory binds it.
-fn reserved_port() -> Result<u16, String> {
-    next_port(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+/// The first port of the range [`claim_port`] hands out from.
+pub const PORT_RANGE_START: u16 = 20_000;
+/// The first port past that range: where Windows and macOS start their
+/// default ephemeral range.
+pub const PORT_RANGE_END: u16 = 49_152;
+/// Ports in one block, the unit a nextest slot owns.
+pub const PORT_BLOCK: u16 = 200;
+/// Slots with a block in the first round: the blocks that end below 32768,
+/// where Linux starts its ephemeral range. It is also the stride between one
+/// round of a slot's blocks and the next.
+pub const PORT_SLOTS: u16 = (32_768 - PORT_RANGE_START) / PORT_BLOCK;
+
+/// The first port of every block `slot` owns: one per round, [`PORT_SLOTS`]
+/// blocks apart, so two slots never share a block.
+pub fn slot_blocks(slot: u16) -> impl Iterator<Item = u16> {
+    let blocks = (PORT_RANGE_END - PORT_RANGE_START) / PORT_BLOCK;
+    (slot..blocks)
+        .step_by(usize::from(PORT_SLOTS))
+        .map(|block| PORT_RANGE_START + block * PORT_BLOCK)
 }
 
-/// A free port for a `udp` source's `bind`, probed on a datagram socket so
-/// the port it hands out is free for a datagram socket.
-fn reserved_udp_port() -> Result<u16, String> {
-    next_port(|port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
-}
-
-/// The first port of the range [`next_port`] hands out from.
-const PORT_RANGE_START: u16 = 20_000;
-/// Ports per nextest slot.
-const PORT_BLOCK: u16 = 200;
-
-/// A port nothing else in the run is handed, that a probe bind found free.
+/// Claim a port that no other nextest slot of the run can be handed, along
+/// with the socket `claim` returns to keep it.
 ///
-/// Binding `:0` and dropping the probe races: until the factory binds the
-/// port again, any socket on the host can take it, and with every slice of a
-/// run connecting to the same containers, outgoing connections churn through
-/// the ephemeral range constantly. So ports come from below every ephemeral
-/// range (Linux starts at 32768, Windows and macOS at 49152), in a block of
-/// their own per `NEXTEST_TEST_GLOBAL_SLOT`, which nextest keeps unique among
-/// the tests running at once. Inside a process an atomic counter walks the
-/// block, starting at an offset taken from the process id, so the next test
-/// in the same slot starts away from the ports its predecessor just closed.
-/// The probe bind only skips a port something outside the run holds.
-fn next_port(free: impl Fn(u16) -> bool) -> Result<u16, String> {
-    static NEXT: LazyLock<AtomicU64> =
-        LazyLock::new(|| AtomicU64::new(u64::from(std::process::id())));
-    let slots = (32_768 - PORT_RANGE_START) / PORT_BLOCK;
-    let slot = std::env::var("NEXTEST_TEST_GLOBAL_SLOT")
-        .ok()
-        .and_then(|slot| slot.parse::<u16>().ok())
-        .unwrap_or(0);
-    if slot >= slots {
+/// Whether a process may bind a port is the host's say, not a property of the
+/// number. Windows reserves ranges for Hyper-V, WinNAT and Docker Desktop
+/// (`netsh int ipv4 show excludedportrange protocol=tcp` lists them) and
+/// refuses a bind inside one, so a slot cannot assume its block is usable. It
+/// owns a block per round (`slot`, `slot + PORT_SLOTS`, and so on below
+/// [`PORT_RANGE_END`]) and tries them in order, so a block the host has
+/// reserved only moves the slot to the next one. Blocks of different slots
+/// never coincide in any round, and nextest keeps `NEXTEST_TEST_GLOBAL_SLOT`
+/// unique among the tests running at once, so concurrent slots stay disjoint.
+/// A host with no reservations is served by the first round, which lies below
+/// Linux's ephemeral start.
+///
+/// `claim` binds a port and returns the socket holding it, or `None` for a
+/// port the host refuses or something else holds. The caller keeps the socket.
+/// A probe dropped at once leaves the port free until the factory binds it,
+/// and a case spends seconds on containers before that, long enough for an
+/// outgoing connection to take it: a host may start its ephemeral range at
+/// 1024, so those connections draw ports from these blocks. A held port is
+/// not claimed again either, so the cases of one slice, all pending together,
+/// each get their own. `start` is where in a block the search begins, so
+/// consecutive claims walk the block.
+pub fn claim_port<H>(
+    slot: u16,
+    start: u16,
+    mut claim: impl FnMut(u16) -> Option<H>,
+) -> Result<(u16, H), String> {
+    if slot >= PORT_SLOTS {
         return Err(format!(
-            "nextest slot {slot} has no port block: run with at most {slots} test threads"
+            "nextest slot {slot} has no port block: run with at most {PORT_SLOTS} test threads"
         ));
     }
-    let base = PORT_RANGE_START + slot * PORT_BLOCK;
-    for _ in 0..PORT_BLOCK {
-        let offset = NEXT.fetch_add(1, Ordering::Relaxed) % u64::from(PORT_BLOCK);
-        let port = base + u16::try_from(offset).map_err(|e| e.to_string())?;
-        if free(port) {
-            return Ok(port);
+    let first = start % PORT_BLOCK;
+    for base in slot_blocks(slot) {
+        for step in 0..PORT_BLOCK {
+            let port = base + (first + step) % PORT_BLOCK;
+            if let Some(held) = claim(port) {
+                return Ok((port, held));
+            }
         }
     }
-    Err(format!("no free port in {base}..{}", base + PORT_BLOCK))
+    Err(format!(
+        "no port to claim in the {} blocks of {PORT_BLOCK} ports nextest slot {slot} owns from \
+         {PORT_RANGE_START}: the host refuses or holds every one",
+        slot_blocks(slot).count()
+    ))
+}
+
+/// The nextest slot this process runs in, `0` outside nextest.
+fn port_slot() -> u16 {
+    std::env::var("NEXTEST_TEST_GLOBAL_SLOT")
+        .ok()
+        .and_then(|slot| slot.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Where the next claim of this process starts in its block. It is seeded
+/// from the process id, so the next test of a slot starts away from the ports
+/// its predecessor just closed, and moves on by one per claim.
+fn next_start() -> u16 {
+    static NEXT: LazyLock<AtomicU16> = LazyLock::new(|| {
+        let seed = std::process::id() % u32::from(PORT_BLOCK);
+        AtomicU16::new(u16::try_from(seed).expect("a remainder below PORT_BLOCK fits a u16"))
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The listening ports a case has claimed and not yet handed to a factory.
+///
+/// A listening source's `bind` names its port in the config, so the port has
+/// to be known before the factory binds it, and a case spends seconds on
+/// containers in between. Each claim stays bound here, so nothing else takes
+/// the port in that time. [`PortHolds::release`] frees them all just before the
+/// service is built, which leaves the factory's own bind only the time the
+/// build itself takes.
+#[derive(Default)]
+pub struct PortHolds {
+    tcp: Vec<std::net::TcpListener>,
+    udp: Vec<std::net::UdpSocket>,
+}
+
+impl PortHolds {
+    /// A `127.0.0.1:port` for a listening source's `bind` (`tcp`, `saci`,
+    /// `http-push`, `opentelemetry`), probed and held on a stream socket.
+    pub fn tcp(&mut self) -> Result<String, String> {
+        let (port, listener) = claim_port(port_slot(), next_start(), |port| {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
+        })?;
+        self.tcp.push(listener);
+        Ok(format!("127.0.0.1:{port}"))
+    }
+
+    /// A `127.0.0.1:port` for a `udp` source's `bind`, probed and held on a
+    /// datagram socket: the host's reservations and the ports in use differ
+    /// between the two protocols.
+    pub fn udp(&mut self) -> Result<String, String> {
+        let (port, socket) = claim_port(port_slot(), next_start(), |port| {
+            std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
+        })?;
+        self.udp.push(socket);
+        Ok(format!("127.0.0.1:{port}"))
+    }
+
+    /// Free every held port, for the factories to bind.
+    pub fn release(&mut self) {
+        self.tcp.clear();
+        self.udp.clear();
+    }
 }
 
 // ── Source and sink assembly ─────────────────────────────────────────────────
@@ -2812,6 +2893,9 @@ struct SourceSide {
     probe: Option<SourceProbe>,
     _probe: Option<HttpProbe>,
     _dir: Option<tempfile::TempDir>,
+    /// The ports the `bind` addresses above name, held until the factories
+    /// bind them (see [`PortHolds`]).
+    holds: PortHolds,
 }
 
 /// A second, direct build of a source, used to name the refusal the runner
@@ -2933,7 +3017,7 @@ async fn push_refusal(
         saci::connector::http::HttpListenConfig {
             schema_from: saci::connector::SchemaFrom::Payload,
             path: "/matrix".to_string(),
-            tls: Some(saci::connector::http::ServerTls {
+            tls: Some(saci::tls::ServerTlsConfig {
                 cert_file: tls.srv_cert_file.clone(),
                 key_file: tls.srv_key_file.clone(),
                 client_ca_file: Some(tls.ca_file.clone()),
@@ -3296,6 +3380,7 @@ async fn prepare_source(
         probe: None,
         _probe: None,
         _dir: None,
+        holds: PortHolds::default(),
     };
 
     match case.source {
@@ -3384,7 +3469,7 @@ async fn prepare_source(
             side._probe = Some(probe);
         }
         Connector::HttpPush => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let schema_from_kdl = if format.carries_its_own_schema() {
                 "\n            schema_from \"payload\""
             } else {
@@ -3412,7 +3497,7 @@ async fn prepare_source(
             side.http_push = Some((format!("https://{bind}/matrix"), documents));
         }
         Connector::OpenTelemetry => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let bodies = if seedable {
                 let request = saci::connector::otlp::schema::record_batch_to_export_request(
                     &batch, None, None,
@@ -3437,7 +3522,7 @@ async fn prepare_source(
             side.otlp = Some((format!("https://{bind}/v1/metrics"), bodies));
         }
         Connector::OtlpLogs => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let bodies = if seedable {
                 let request =
                     saci::connector::otlp::logs::record_batch_to_logs_request(&batch, None)
@@ -3461,7 +3546,7 @@ async fn prepare_source(
             side.otlp = Some((format!("https://{bind}/v1/logs"), bodies));
         }
         Connector::OtlpTraces => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let bodies = if seedable {
                 let request =
                     saci::connector::otlp::traces::record_batch_to_trace_request(&batch, None)
@@ -3485,7 +3570,7 @@ async fn prepare_source(
             side.otlp = Some((format!("https://{bind}/v1/traces"), bodies));
         }
         Connector::Tcp => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let frames = if seedable {
                 encode_frames(format, &batch)?
             } else {
@@ -3499,7 +3584,7 @@ async fn prepare_source(
             side.tcp = Some((bind, frames));
         }
         Connector::Udp => {
-            let bind = format!("127.0.0.1:{}", reserved_udp_port()?);
+            let bind = side.holds.udp()?;
             let datagrams = if seedable {
                 encode_datagrams(format, &batch)?
             } else {
@@ -3512,7 +3597,7 @@ async fn prepare_source(
             side.udp = Some((bind, datagrams));
         }
         Connector::Saci => {
-            let bind = format!("127.0.0.1:{}", reserved_port()?);
+            let bind = side.holds.tcp()?;
             let bytes = saci_hello_and_batch(&batch)?;
             side.kdl = format!(
                 "    source \"in\" connector=\"peer\" component=\"{component}\" {{\n\
@@ -4844,6 +4929,9 @@ async fn execute(
     if case.processor == ProcessorKind::Native {
         builder = builder.runtime("proc", row.native_pipeline());
     }
+    // The listening sources' ports are bound by the factories next, and were
+    // held until now so that nothing else could take one.
+    source.holds.release();
     let mut services = match builder.build(&config) {
         Ok(services) => services,
         Err(e) => return check_build_refusal(expect, &e.to_string(), &raw),
@@ -5671,6 +5759,9 @@ observability log_level="error"
                 ProcessorKind::Native.row().native_pipeline(),
             );
         }
+    }
+    for side in &mut keepalive {
+        side.holds.release();
     }
     let mut services = builder
         .build(&config)

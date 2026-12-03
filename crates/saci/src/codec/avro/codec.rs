@@ -4,22 +4,23 @@ use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::sync::{Arc, OnceLock};
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_avro::compression::CompressionCodec;
-use arrow_avro::reader::ReaderBuilder;
+use arrow_avro::reader::{Decoder, ReaderBuilder};
 use arrow_avro::schema::{
     AvroSchema, Fingerprint, FingerprintAlgorithm, FingerprintStrategy, SchemaStore,
 };
 use arrow_avro::writer::WriterBuilder;
 use arrow_avro::writer::format::{AvroOcfFormat, AvroSoeFormat};
-use arrow_cast::CastOptions;
+use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::Schema;
 use arrow_select::concat::concat_batches;
+use arrow_select::filter::filter_record_batch;
 use uuid::Uuid;
 
 use super::registry::{
-    CompatibilityMode, RegistryAuth, RegistrySchemaId, SchemaRegistryClient, SchemaRegistryConfig,
-    SchemaRegistryKind,
+    ApicurioIdKind, CompatibilityMode, RegistryAuth, RegistrySchemaId, SchemaRegistryClient,
+    SchemaRegistryConfig, SchemaRegistryKind,
 };
 use crate::codec::registry::reject_unknown_options;
 use crate::codec::{
@@ -136,6 +137,7 @@ impl Codec for AvroCodec {
             declared,
             skip_corrupt: false,
             corrupt: Vec::new(),
+            done: false,
         }))
     }
 
@@ -175,6 +177,7 @@ impl Codec for AvroCodec {
             dynamic_uuid: HashMap::new(),
             active: None,
             pending: Vec::new(),
+            retained: Retained::default(),
             skip_corrupt: false,
             corrupt: Vec::new(),
         }))
@@ -195,9 +198,13 @@ impl Codec for AvroCodec {
             Some(RegistrySchemaId::Id32(id)) => {
                 builder = builder.with_fingerprint_strategy(FingerprintStrategy::Id(id));
             }
-            Some(RegistrySchemaId::Id64(_)) | Some(RegistrySchemaId::GlueUuid(_)) => {
-                // Encode with a dummy 5-byte Id(0) prefix so we can swap in the
-                // 9-byte Apicurio or 18-byte Glue wire header cleanly per record.
+            // Apicurio's 8-byte id is a framing arrow-avro writes itself.
+            Some(RegistrySchemaId::Id64(id)) => {
+                builder = builder.with_fingerprint_strategy(FingerprintStrategy::Id64(id));
+            }
+            Some(RegistrySchemaId::GlueUuid(_)) => {
+                // Glue's 18-byte header is not a fingerprint arrow-avro writes: encode under
+                // the 5-byte stand-in prefix and swap it for the header on each row.
                 builder = builder.with_fingerprint_strategy(FingerprintStrategy::Id(0));
             }
             None => {}
@@ -212,12 +219,12 @@ impl Codec for AvroCodec {
             .map_err(|e| SaciError::generic(format!("avro: encode error: {e}")))?;
         let raw_rows = encoder.flush();
         match registry_id {
-            Some(reg_id @ (RegistrySchemaId::Id64(_) | RegistrySchemaId::GlueUuid(_))) => {
-                let prefix = reg_id.prefix_bytes();
+            Some(header @ RegistrySchemaId::GlueUuid(_)) => {
+                let prefix = header.prefix_bytes();
                 Ok(raw_rows
                     .iter()
                     .map(|row| {
-                        let body = row.get(5..).unwrap_or(row.as_ref());
+                        let body = row.get(GLUE_STAND_IN.len()..).unwrap_or(row.as_ref());
                         let mut out = Vec::with_capacity(prefix.len() + body.len());
                         out.extend_from_slice(&prefix);
                         out.extend_from_slice(body);
@@ -264,6 +271,7 @@ const AVRO_OPTIONS: &[&str] = &[
     "compatibility",
     "apicurio_group",
     "apicurio_eight_byte_id",
+    "apicurio_id_kind",
     "glue_registry_name",
     "glue_schema_name",
     "aws_region",
@@ -349,6 +357,9 @@ impl CodecFactory for AvroCodecFactory {
             if let Some(eight_byte) = opt_bool(options, "apicurio_eight_byte_id")? {
                 reg_cfg = reg_cfg.with_apicurio_eight_byte_id(eight_byte);
             }
+            if let Some(kind) = opt_str(options, "apicurio_id_kind")? {
+                reg_cfg = reg_cfg.with_apicurio_id_kind(ApicurioIdKind::from_name(kind)?);
+            }
             if let Some(glue_reg) = opt_str(options, "glue_registry_name")? {
                 reg_cfg.glue_registry_name = glue_reg.to_string();
             }
@@ -402,6 +413,58 @@ fn project(batch: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, Saci
         .map_err(|e| SaciError::generic(format!("avro: casting to the declared schema: {e}")))
 }
 
+/// The rows of `batch` that cannot be projected onto `declared`: a value its
+/// declared type cannot hold, or a null in a non-nullable column. `None` when
+/// no row is to blame, because a declared column is missing or no cast exists
+/// between the types.
+fn unprojectable_rows(batch: &RecordBatch, declared: &Schema) -> Option<Vec<bool>> {
+    let lenient = CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    let mut rejected = vec![false; batch.num_rows()];
+    for field in declared.fields() {
+        let source = batch.column_by_name(field.name())?;
+        let cast = cast_with_options(source.as_ref(), field.data_type(), &lenient).ok()?;
+        for (row, flag) in rejected.iter_mut().enumerate() {
+            if cast.is_null(row) && (source.is_valid(row) || !field.is_nullable()) {
+                *flag = true;
+            }
+        }
+    }
+    rejected.contains(&true).then_some(rejected)
+}
+
+/// Split `batch` into the rows that project onto `declared` and the rows that
+/// do not. When no row can be singled out, or the rest still does not
+/// project, every row is rejected.
+fn split_rejected(
+    batch: &RecordBatch,
+    declared: &Arc<Schema>,
+) -> (Option<RecordBatch>, RecordBatch) {
+    let Some(flags) = unprojectable_rows(batch, declared) else {
+        return (None, batch.clone());
+    };
+    let keep = BooleanArray::from(flags.iter().map(|&bad| !bad).collect::<Vec<_>>());
+    let Some(kept) = filter_record_batch(batch, &keep)
+        .ok()
+        .and_then(|rows| project(rows, declared).ok())
+    else {
+        return (None, batch.clone());
+    };
+    let reject = BooleanArray::from(flags);
+    let rejected = filter_record_batch(batch, &reject).unwrap_or_else(|_| batch.clone());
+    ((kept.num_rows() > 0).then_some(kept), rejected)
+}
+
+/// `batch` as an Arrow IPC stream: what a record of rejected rows keeps as its
+/// payload.
+fn ipc_stream(batch: &RecordBatch) -> Result<Vec<u8>, arrow_schema::ArrowError> {
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
+    writer.write(batch)?;
+    writer.into_inner()
+}
+
 struct AvroBatchReader {
     reader: arrow_avro::reader::Reader<BufReader<ReadInput>>,
     /// What [`BatchReader::schema`] reports: `declared` when the config named
@@ -411,6 +474,10 @@ struct AvroBatchReader {
     declared: Option<Arc<Schema>>,
     skip_corrupt: bool,
     corrupt: Vec<CorruptRecord>,
+    /// A read error ended the file under `skip_corrupt`. arrow-avro cannot
+    /// resynchronise past a block it failed to decode, so asking again would
+    /// fail on the same bytes for ever.
+    done: bool,
 }
 
 impl BatchReader for AvroBatchReader {
@@ -427,6 +494,9 @@ impl BatchReader for AvroBatchReader {
     }
 
     fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+        if self.done {
+            return Ok(None);
+        }
         loop {
             match self.reader.next() {
                 None => return Ok(None),
@@ -434,28 +504,40 @@ impl BatchReader for AvroBatchReader {
                 // batch carries the types Avro has rather than the ones
                 // the `field` entries declared, and may carry columns the projection
                 // drops.
-                Some(Ok(batch)) => match &self.declared {
-                    Some(declared) => match project(batch, declared) {
+                Some(Ok(batch)) => {
+                    let Some(declared) = &self.declared else {
+                        return Ok(Some(batch));
+                    };
+                    if !self.skip_corrupt {
+                        return project(batch, declared).map(Some);
+                    }
+                    match project(batch.clone(), declared) {
                         Ok(projected) => return Ok(Some(projected)),
-                        Err(e) if self.skip_corrupt => {
+                        Err(error) => {
+                            // One bad value costs its own row, not the batch around it: the
+                            // rejected rows go to the record, the rest on to the caller.
+                            let (kept, rejected) = split_rejected(&batch, declared);
                             self.corrupt.push(CorruptRecord {
                                 format: "avro",
-                                payload: Vec::new(),
-                                error: e.to_string(),
+                                // An unserialisable slice leaves the payload empty; the error
+                                // text still says what was rejected.
+                                payload: ipc_stream(&rejected).unwrap_or_default(),
+                                error: error.to_string(),
                             });
-                            continue;
+                            if let Some(kept) = kept {
+                                return Ok(Some(kept));
+                            }
                         }
-                        Err(e) => return Err(e),
-                    },
-                    None => return Ok(Some(batch)),
-                },
+                    }
+                }
                 Some(Err(e)) if self.skip_corrupt => {
                     self.corrupt.push(CorruptRecord {
                         format: "avro",
                         payload: Vec::new(),
                         error: format!("avro: read error: {e}"),
                     });
-                    continue;
+                    self.done = true;
+                    return Ok(None);
                 }
                 Some(Err(e)) => return Err(SaciError::generic(format!("avro: read error: {e}"))),
             }
@@ -524,6 +606,61 @@ impl Framing {
     }
 }
 
+/// The length of an AWS Glue header: `0x03 0x00` and a 16-byte schema version
+/// UUID.
+const GLUE_HEADER_LEN: usize = 18;
+
+/// What stands in for the Glue header: the Confluent prefix of schema id 1,
+/// which the decoder built for a Glue schema resolves.
+const GLUE_STAND_IN: [u8; 5] = [0x00, 0, 0, 0, 1];
+
+/// The payloads fed to the active decoder since it last banked, kept while
+/// `skip_corrupt` is on. A decode failure leaves a decoder half-written, so it
+/// is rebuilt from these, and a batch that will not adapt to the declared
+/// schema is replayed from them one payload at a time to find the culprit.
+#[derive(Default)]
+struct Retained {
+    bytes: Vec<u8>,
+    /// Where each retained payload ends in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl Retained {
+    fn push(&mut self, payload: &[u8]) {
+        self.bytes.extend_from_slice(payload);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// Drop the payload pushed last.
+    fn pop(&mut self) {
+        self.ends.pop();
+        self.bytes.truncate(self.ends.last().copied().unwrap_or(0));
+    }
+
+    /// Cut the payload pushed last down to its first `len` bytes.
+    fn truncate_last(&mut self, len: usize) {
+        let start = self.ends.len().checked_sub(2).map_or(0, |i| self.ends[i]);
+        if let Some(end) = self.ends.last_mut() {
+            *end = start + len;
+            self.bytes.truncate(*end);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let payload = &self.bytes[start..end];
+            start = end;
+            payload
+        })
+    }
+}
+
 /// A decoder over a mixed stream of framed Avro records.
 ///
 /// `arrow_avro::reader::Decoder` binds one fingerprint algorithm for its whole
@@ -536,13 +673,17 @@ struct AvroMessageDecoder {
     schema_id: Option<u32>,
     registry: Option<Arc<SchemaRegistryClient>>,
     declared: Arc<Schema>,
-    single_object: Option<arrow_avro::reader::Decoder>,
-    confluent: Option<arrow_avro::reader::Decoder>,
-    dynamic_id32: HashMap<u32, arrow_avro::reader::Decoder>,
-    dynamic_id64: HashMap<u64, arrow_avro::reader::Decoder>,
-    dynamic_uuid: HashMap<Uuid, arrow_avro::reader::Decoder>,
+    single_object: Option<Decoder>,
+    confluent: Option<Decoder>,
+    dynamic_id32: HashMap<u32, Decoder>,
+    dynamic_id64: HashMap<u64, Decoder>,
+    dynamic_uuid: HashMap<Uuid, Decoder>,
+    /// The framing whose decoder may hold rows not yet banked.
     active: Option<Framing>,
+    /// Banked batches, every one on the declared schema.
     pending: Vec<RecordBatch>,
+    /// The payloads behind the active decoder's rows; empty unless `skip_corrupt`.
+    retained: Retained,
     skip_corrupt: bool,
     corrupt: Vec<CorruptRecord>,
 }
@@ -552,12 +693,12 @@ impl AvroMessageDecoder {
         match payload.first().copied() {
             Some(0xC3) => Ok(Framing::SingleObject),
             Some(0x03) if payload.get(1).copied() == Some(0x00) && self.registry.is_some() => {
-                if payload.len() < 18 {
+                if payload.len() < GLUE_HEADER_LEN {
                     return Err(SaciError::generic(
                         "avro: truncated AWS Glue header (expected 18 bytes)",
                     ));
                 }
-                let uuid = Uuid::from_slice(&payload[2..18]).map_err(|e| {
+                let uuid = Uuid::from_slice(&payload[2..GLUE_HEADER_LEN]).map_err(|e| {
                     SaciError::generic(format!("avro: invalid Glue schema UUID: {e}"))
                 })?;
                 Ok(Framing::GlueUuid(uuid))
@@ -595,7 +736,7 @@ impl AvroMessageDecoder {
         }
     }
 
-    fn slot_mut(&mut self, framing: Framing) -> Option<&mut arrow_avro::reader::Decoder> {
+    fn slot_mut(&mut self, framing: Framing) -> Option<&mut Decoder> {
         match framing {
             Framing::SingleObject => self.single_object.as_mut(),
             Framing::Confluent => self.confluent.as_mut(),
@@ -605,43 +746,12 @@ impl AvroMessageDecoder {
         }
     }
 
-    fn ensure_decoder(&mut self, framing: Framing) -> Result<(), SaciError> {
-        if self.slot_mut(framing).is_some() {
-            return Ok(());
-        }
-        let decoder = match framing {
-            Framing::SingleObject => build_static_decoder(self.avro.clone(), None)?,
-            Framing::Confluent => {
-                let id = self
-                    .schema_id
-                    .expect("Confluent framing is only reachable with a schema id");
-                build_static_decoder(self.avro.clone(), Some(id))?
-            }
-            Framing::DynamicId32(id) => {
-                let schema = self
-                    .registry
-                    .as_ref()
-                    .expect("registry present")
-                    .fetch_schema_by_id32(id)?;
-                build_static_decoder((*schema).clone(), Some(id))?
-            }
-            Framing::DynamicId64(id) => {
-                let schema = self
-                    .registry
-                    .as_ref()
-                    .expect("registry present")
-                    .fetch_schema_by_id64(id)?;
-                build_static_decoder((*schema).clone(), Some(1))?
-            }
-            Framing::GlueUuid(uuid) => {
-                let schema = self
-                    .registry
-                    .as_ref()
-                    .expect("registry present")
-                    .fetch_schema_by_uuid(uuid)?;
-                build_static_decoder((*schema).clone(), Some(1))?
-            }
-        };
+    /// The decoder of the framing in use, which `push_inner` ensured.
+    fn active_decoder(&mut self, framing: Framing) -> &mut Decoder {
+        self.slot_mut(framing).expect("active decoder ensured")
+    }
+
+    fn set_slot(&mut self, framing: Framing, decoder: Decoder) {
         match framing {
             Framing::SingleObject => self.single_object = Some(decoder),
             Framing::Confluent => self.confluent = Some(decoder),
@@ -655,67 +765,160 @@ impl AvroMessageDecoder {
                 self.dynamic_uuid.insert(uuid, decoder);
             }
         }
-        Ok(())
     }
 
-    fn bank(&mut self, framing: Framing) -> Result<(), SaciError> {
-        let banked = match self.slot_mut(framing) {
-            None => None,
-            Some(decoder) => decoder
-                .flush()
-                .map_err(|e| SaciError::generic(format!("avro: flush: {e}")))?,
+    /// A fresh decoder for `framing`, its writer schema resolved. A registry
+    /// id already seen is answered from the client's cache.
+    fn new_decoder(&self, framing: Framing) -> Result<Decoder, SaciError> {
+        let registry = || {
+            self.registry
+                .as_ref()
+                .expect("a registry framing is only reachable with a registry")
         };
-        if let Some(batch) = banked {
-            let adapted = if framing.is_registry_dynamic() {
-                match evolve_batch(&batch, &self.declared, EvolutionPolicy::compatible()) {
-                    Ok(evolved) => evolved,
-                    Err(_) => project(batch, &self.declared)?,
-                }
-            } else {
-                batch
-            };
-            self.pending.push(adapted);
+        match framing {
+            Framing::SingleObject => build_decoder(self.avro.clone(), None),
+            Framing::Confluent => {
+                let id = self
+                    .schema_id
+                    .expect("Confluent framing is only reachable with a schema id");
+                build_decoder(self.avro.clone(), Some(Fingerprint::Id(id)))
+            }
+            Framing::DynamicId32(id) => {
+                let schema = registry().fetch_schema_by_id32(id)?;
+                build_decoder((*schema).clone(), Some(Fingerprint::Id(id)))
+            }
+            // Apicurio's 8-byte id is a fingerprint arrow-avro reads natively.
+            Framing::DynamicId64(id) => {
+                let schema = registry().fetch_schema_by_id64(id)?;
+                build_decoder((*schema).clone(), Some(Fingerprint::Id64(id)))
+            }
+            // The Glue header is swapped for `GLUE_STAND_IN`, so the decoder
+            // resolves id 1 whatever the UUID.
+            Framing::GlueUuid(uuid) => {
+                let schema = registry().fetch_schema_by_uuid(uuid)?;
+                build_decoder((*schema).clone(), Some(Fingerprint::Id(1)))
+            }
+        }
+    }
+
+    fn ensure_decoder(&mut self, framing: Framing) -> Result<(), SaciError> {
+        if self.slot_mut(framing).is_none() {
+            let decoder = self.new_decoder(framing)?;
+            self.set_slot(framing, decoder);
         }
         Ok(())
     }
-}
 
-fn build_static_decoder(
-    avro: AvroSchema,
-    id: Option<u32>,
-) -> Result<arrow_avro::reader::Decoder, SaciError> {
-    let (mut store, fp) = match id {
-        None => (SchemaStore::new(), None),
-        Some(id) => (
-            SchemaStore::new_with_type(FingerprintAlgorithm::Id),
-            Some(Fingerprint::Id(id)),
-        ),
-    };
-    let fingerprint = match fp {
-        None => store.register(avro),
-        Some(fp) => store.set(fp, avro),
+    /// Put a decoded batch on the declared schema, so every banked batch of a
+    /// window concatenates. A registry writer's schema may differ from the
+    /// declared one and is evolved onto it; a plain cast is the fallback.
+    fn adapt(&self, batch: RecordBatch, framing: Framing) -> Result<RecordBatch, SaciError> {
+        if framing.is_registry_dynamic() {
+            match evolve_batch(&batch, &self.declared, EvolutionPolicy::compatible()) {
+                Ok(evolved) => Ok(evolved),
+                Err(_) => project(batch, &self.declared),
+            }
+        } else {
+            project(batch, &self.declared)
+        }
     }
-    .map_err(|e| SaciError::generic(format!("avro: schema registration failed: {e}")))?;
-    ReaderBuilder::new()
-        .with_writer_schema_store(store)
-        .with_active_fingerprint(fingerprint)
-        .build_decoder()
-        .map_err(|e| SaciError::generic(format!("avro: decoder build failed: {e}")))
-}
 
-impl AvroMessageDecoder {
-    fn drop_slot(&mut self, framing: Framing) {
-        match framing {
-            Framing::SingleObject => self.single_object = None,
-            Framing::Confluent => self.confluent = None,
-            Framing::DynamicId32(id) => {
-                self.dynamic_id32.remove(&id);
+    /// Take what `framing`'s decoder holds and park it, adapted, so `pending`
+    /// keeps arrival order.
+    fn bank(&mut self, framing: Framing) -> Result<(), SaciError> {
+        let flushed = match self.slot_mut(framing) {
+            None => Ok(None),
+            Some(decoder) => decoder
+                .flush()
+                .map_err(|e| SaciError::generic(format!("avro: flush: {e}"))),
+        };
+        let adapted =
+            flushed.and_then(|batch| batch.map(|batch| self.adapt(batch, framing)).transpose());
+        match adapted {
+            Ok(Some(batch)) => self.pending.push(batch),
+            Ok(None) => {}
+            // One bad payload must not cost the batch it sits in: replay the
+            // payloads one at a time to find it.
+            Err(_) if self.skip_corrupt => self.isolate(framing).map_err(|e| {
+                SaciError::system_execution(format!("avro: isolating a bad payload: {e}"))
+            })?,
+            Err(e) => return Err(e),
+        }
+        self.retained.clear();
+        Ok(())
+    }
+
+    /// Decode the retained payloads one at a time, each against a decoder that
+    /// holds nothing else: those that decode and adapt are banked, the rest
+    /// become corrupt records.
+    fn isolate(&mut self, framing: Framing) -> Result<(), SaciError> {
+        let retained = std::mem::take(&mut self.retained);
+        let mut decoder = self.new_decoder(framing)?;
+        for payload in retained.iter() {
+            let outcome = decode_whole(&mut decoder, framing, payload)
+                .and_then(|()| {
+                    decoder
+                        .flush()
+                        .map_err(|e| SaciError::generic(format!("avro: flush: {e}")))
+                })
+                .and_then(|batch| batch.map(|batch| self.adapt(batch, framing)).transpose());
+            match outcome {
+                Ok(Some(batch)) => self.pending.push(batch),
+                Ok(None) => {}
+                Err(error) => {
+                    self.corrupt.push(CorruptRecord {
+                        format: "avro",
+                        payload: payload.to_vec(),
+                        error: error.to_string(),
+                    });
+                    // The failed decode left the decoder half-written.
+                    decoder = self.new_decoder(framing)?;
+                }
             }
-            Framing::DynamicId64(id) => {
-                self.dynamic_id64.remove(&id);
+        }
+        self.retained = retained;
+        self.set_slot(framing, decoder);
+        Ok(())
+    }
+
+    /// Replace the active decoder with a fresh one that holds exactly the
+    /// retained payloads, after a decode failure left it half-written.
+    fn rebuild(&mut self, framing: Framing) -> Result<(), SaciError> {
+        let mut decoder = self.new_decoder(framing)?;
+        for payload in self.retained.iter() {
+            decode_whole(&mut decoder, framing, payload)?;
+        }
+        self.set_slot(framing, decoder);
+        Ok(())
+    }
+
+    /// Decode `payload` into the active decoder, banking it whenever it fills.
+    fn feed(&mut self, framing: Framing, payload: &[u8]) -> Result<(), SaciError> {
+        let mut pos = match framing {
+            Framing::GlueUuid(_) => open_glue(self.active_decoder(framing))?,
+            _ => 0,
+        };
+        // Where the part of `payload` still held in `retained` starts.
+        let mut kept_from = 0;
+        loop {
+            pos += decode_step(self.active_decoder(framing), framing, &payload[pos..])?;
+            if pos == payload.len() {
+                return Ok(());
             }
-            Framing::GlueUuid(uuid) => {
-                self.dynamic_uuid.remove(&uuid);
+            // The decoder stops at its batch capacity and then consumes
+            // nothing, so bank the full batch and keep going: one window is one
+            // batch to the connector whatever the decoder's batch size is.
+            if self.active_decoder(framing).batch_is_full() {
+                if self.skip_corrupt {
+                    // The rows banked now hold only the part of `payload` read since
+                    // the last bank.
+                    self.retained.truncate_last(pos - kept_from);
+                }
+                self.bank(framing)?;
+                if self.skip_corrupt {
+                    self.retained.push(&payload[pos..]);
+                }
+                kept_from = pos;
             }
         }
     }
@@ -723,62 +926,92 @@ impl AvroMessageDecoder {
     fn push_inner(&mut self, payload: &[u8]) -> Result<(), SaciError> {
         let framing = self.framing_of(payload)?;
         if self.active != Some(framing) {
+            // Resolve the new decoder before touching the one in use, so a
+            // registry failure leaves everything as it was.
+            self.ensure_decoder(framing)?;
             // Bank the framing being left so `pending` keeps arrival order
             // across a switch.
             if let Some(previous) = self.active.replace(framing) {
                 self.bank(previous)?;
             }
-            self.ensure_decoder(framing)?;
-        } else if self.skip_corrupt {
-            // When isolating bad records, bank previously decoded rows so a
-            // failure inside `payload` never discards earlier valid messages.
+        }
+        if self.active_decoder(framing).batch_is_full() {
             self.bank(framing)?;
         }
-        // Normalize 9-byte Apicurio and 18-byte Glue headers into 5-byte Id(1)
-        // framing that `arrow_avro::reader::Decoder` expects.
-        let rewritten: Vec<u8>;
-        let wire: &[u8] = match framing {
-            Framing::DynamicId64(_) => {
-                rewritten = [&[0x00, 0, 0, 0, 1], &payload[9..]].concat();
-                &rewritten
-            }
-            Framing::GlueUuid(_) => {
-                rewritten = [&[0x00, 0, 0, 0, 1], &payload[18..]].concat();
-                &rewritten
-            }
-            _ => payload,
-        };
-        let mut remaining = wire;
-        while !remaining.is_empty() {
-            // The decoder stops at its batch capacity and then consumes
-            // nothing, so bank the full batch and keep going: one window is one
-            // batch to the connector whatever the decoder's batch size is.
-            if self
-                .slot_mut(framing)
-                .expect("active decoder ensured")
-                .batch_is_full()
-            {
-                self.bank(framing)?;
-            }
-            let read = self
-                .slot_mut(framing)
-                .expect("active decoder ensured")
-                .decode(remaining)
-                .map_err(|e| SaciError::generic(format!("avro: decode: {e}")))?;
-            if read == 0 {
-                return Err(SaciError::generic(format!(
-                    "avro: payload is not a complete {} record",
-                    framing.label()
-                )));
-            }
-            remaining = &remaining[read..];
-        }
-        // Bank immediately while `self.skip_corrupt` is active so any subsequent
-        // unprojectable-record error isolates this payload without dropping valid rows.
         if self.skip_corrupt {
-            self.bank(framing)?;
+            self.retained.push(payload);
         }
-        Ok(())
+        match self.feed(framing, payload) {
+            Err(error) if self.skip_corrupt => {
+                self.retained.pop();
+                self.rebuild(framing).map_err(|e| {
+                    SaciError::system_execution(format!(
+                        "avro: rebuilding the decoder after a bad payload: {e}"
+                    ))
+                })?;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+}
+
+/// A decoder for `avro` under `fingerprint`; `None` is single-object framing,
+/// whose Rabin fingerprint comes from the schema itself.
+fn build_decoder(avro: AvroSchema, fingerprint: Option<Fingerprint>) -> Result<Decoder, SaciError> {
+    let mut store = match &fingerprint {
+        None => SchemaStore::new(),
+        Some(fp) => SchemaStore::new_with_type(FingerprintAlgorithm::from(fp)),
+    };
+    let active = match fingerprint {
+        None => store.register(avro),
+        Some(fp) => store.set(fp, avro),
+    }
+    .map_err(|e| SaciError::generic(format!("avro: schema registration failed: {e}")))?;
+    ReaderBuilder::new()
+        .with_writer_schema_store(store)
+        .with_active_fingerprint(active)
+        .build_decoder()
+        .map_err(|e| SaciError::generic(format!("avro: decoder build failed: {e}")))
+}
+
+/// Open a Glue payload on `decoder` and return where its record bytes start.
+/// The 18-byte Glue header is swapped for [`GLUE_STAND_IN`], fed here.
+fn open_glue(decoder: &mut Decoder) -> Result<usize, SaciError> {
+    decoder
+        .decode(&GLUE_STAND_IN)
+        .map_err(|e| SaciError::generic(format!("avro: decode: {e}")))?;
+    Ok(GLUE_HEADER_LEN)
+}
+
+/// Decode the next record of `rest` into `decoder`; returns the bytes it read.
+fn decode_step(decoder: &mut Decoder, framing: Framing, rest: &[u8]) -> Result<usize, SaciError> {
+    let capacity = decoder.capacity();
+    let read = decoder
+        .decode(rest)
+        .map_err(|e| SaciError::generic(format!("avro: decode: {e}")))?;
+    // A prefix with no body consumes every byte, counts no record and leaves the
+    // decoder waiting for the body, which the next payload would then be read as.
+    if read == 0 || (read == rest.len() && decoder.capacity() == capacity) {
+        return Err(SaciError::generic(format!(
+            "avro: payload is not a complete {} record",
+            framing.label()
+        )));
+    }
+    Ok(read)
+}
+
+/// Decode a whole payload into `decoder`, which must have room for it.
+fn decode_whole(decoder: &mut Decoder, framing: Framing, payload: &[u8]) -> Result<(), SaciError> {
+    let mut pos = match framing {
+        Framing::GlueUuid(_) => open_glue(decoder)?,
+        _ => 0,
+    };
+    loop {
+        pos += decode_step(decoder, framing, &payload[pos..])?;
+        if pos == payload.len() {
+            return Ok(());
+        }
     }
 }
 
@@ -792,20 +1025,20 @@ impl MessageDecoder for AvroMessageDecoder {
     }
 
     fn push(&mut self, payload: &[u8]) -> Result<(), SaciError> {
-        if !self.skip_corrupt {
-            return self.push_inner(payload);
-        }
-        if let Err(e) = self.push_inner(payload) {
-            if let Some(active) = self.active.take() {
-                self.drop_slot(active);
+        match self.push_inner(payload) {
+            // Bad data is isolated. An error that may clear on its own, such as
+            // a registry outage, says nothing about the payload: it must reach
+            // the source, which retries the window instead of moving past it.
+            Err(error) if self.skip_corrupt && !error.is_retryable() => {
+                self.corrupt.push(CorruptRecord {
+                    format: "avro",
+                    payload: payload.to_vec(),
+                    error: error.to_string(),
+                });
+                Ok(())
             }
-            self.corrupt.push(CorruptRecord {
-                format: "avro",
-                payload: payload.to_vec(),
-                error: e.to_string(),
-            });
+            result => result,
         }
-        Ok(())
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
@@ -825,7 +1058,7 @@ impl MessageDecoder for AvroMessageDecoder {
                 folded
             }
         };
-        // Static framings may still carry Avro-widened columns; adapt or project to declared.
+        // Every banked batch is already on the declared schema.
         if batch.schema_ref().fields() == self.declared.fields() {
             Ok(Some(batch))
         } else {
@@ -836,9 +1069,14 @@ impl MessageDecoder for AvroMessageDecoder {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Float64Array, Int8Array, Int32Array, Int64Array, StringArray};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use arrow_array::{Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field};
     use tempfile::NamedTempFile;
+
+    use super::super::registry::test_support::spawn_mock_server;
 
     use super::*;
 
@@ -1642,5 +1880,552 @@ mod tests {
         let corrupt = decoder.drain_corrupt();
         assert_eq!(corrupt.len(), 1);
         assert_eq!(corrupt[0].format, "avro");
+    }
+
+    /// Break the first record of the first block so it no longer decodes: its
+    /// first byte becomes the zig-zag encoding of -1, which no string length
+    /// is. Every block ends with the sync marker the header also carries, so
+    /// the marker is read off the last 16 bytes and found again in the header.
+    fn break_first_record(bytes: &mut [u8]) {
+        let marker = bytes[bytes.len() - 16..].to_vec();
+        let header_end = bytes
+            .windows(16)
+            .position(|window| window == marker.as_slice())
+            .expect("the header carries the sync marker")
+            + 16;
+        // The block: record count and byte size, one varint byte each here, then the data.
+        bytes[header_end + 2] = 0x01;
+    }
+
+    #[test]
+    fn a_read_error_under_skip_corrupt_ends_the_file_with_one_corrupt_record() {
+        let text = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let sent = RecordBatch::try_new(
+            Arc::clone(&text),
+            vec![Arc::new(StringArray::from(vec!["aa", "bb"]))],
+        )
+        .expect("batch");
+        let file = write_ocf_with(&AvroCodec::default(), text, &[sent]);
+        let mut bytes = std::fs::read(file.path()).expect("read back");
+        break_first_record(&mut bytes);
+
+        let mut strict = AvroCodec::default()
+            .open_reader(bytes.clone().into(), None)
+            .expect("reader opens");
+        strict
+            .next_batch()
+            .expect_err("the broken record is a read error, not an empty file");
+
+        let mut reader = AvroCodec::default()
+            .open_reader(bytes.into(), None)
+            .expect("reader opens");
+        reader.set_skip_corrupt(true);
+        // The loop this guards never returns, so it runs where it can be abandoned.
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = reader.next_batch().map(|batch| batch.is_some());
+            let corrupt = reader.drain_corrupt();
+            let second = reader.next_batch().map(|batch| batch.is_some());
+            let _ = done.send((first, corrupt, second));
+        });
+        let (first, corrupt, second) = outcome
+            .recv_timeout(Duration::from_secs(3))
+            .expect("next_batch must terminate on a read error");
+        assert!(!first.expect("skip mode isolates the error"));
+        assert_eq!(corrupt.len(), 1, "the file ends at its first read error");
+        assert!(
+            corrupt[0].error.starts_with("avro: read error"),
+            "got: {}",
+            corrupt[0].error
+        );
+        assert!(!second.expect("the reader stays finished"));
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_costs_only_its_own_row_on_the_read_surface() {
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("qty", DataType::Int32, false),
+        ]));
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("qty", DataType::Int16, false),
+        ]));
+        let sent = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![1, 70_000, 3])),
+            ],
+        )
+        .expect("batch");
+        let file = write_ocf_with(&AvroCodec::default(), file_schema, &[sent]);
+
+        let mut reader = AvroCodec::default()
+            .open_reader(
+                file.reopen().expect("reopen").into(),
+                Some(Arc::clone(&declared)),
+            )
+            .expect("reader opens");
+        reader.set_skip_corrupt(true);
+        let batch = reader
+            .next_batch()
+            .expect("read")
+            .expect("the valid rows of the batch survive");
+        assert_eq!(batch.schema(), declared);
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let qty = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .expect("qty");
+        assert_eq!(ids.values(), &[10, 30]);
+        assert_eq!(qty.values(), &[1, 3]);
+        assert!(reader.next_batch().expect("read").is_none());
+
+        let corrupt = reader.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        // The payload keeps the rejected row as an Arrow IPC stream, in the file's own types.
+        let mut rejected = arrow_ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(corrupt[0].payload.clone()),
+            None,
+        )
+        .expect("the payload is an IPC stream");
+        let rows = rejected.next().expect("one batch").expect("decodes");
+        assert_eq!(rows.num_rows(), 1);
+        let id = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let qty = rows
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("qty");
+        assert_eq!((id.value(0), qty.value(0)), (20, 70_000));
+    }
+
+    /// A Confluent registry over loopback: `POST /subjects/{subject}/versions`
+    /// numbers each schema from 1, `GET /schemas/ids/{n}` returns it.
+    fn confluent_registry(subject: &'static str) -> String {
+        let store: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (endpoint, _) = spawn_mock_server(move |method, path, body| {
+            let mut store = store.lock().unwrap();
+            if method == "POST" && path == format!("/subjects/{subject}/versions") {
+                let request: serde_json::Value = serde_json::from_str(body).unwrap();
+                store.push(request["schema"].as_str().unwrap().to_string());
+                (200, format!(r#"{{"id":{}}}"#, store.len()))
+            } else if let Some(id) = path.strip_prefix("/schemas/ids/") {
+                match id.parse::<usize>().ok().and_then(|n| store.get(n - 1)) {
+                    Some(schema) => (200, serde_json::json!({ "schema": schema }).to_string()),
+                    None => (404, "{}".to_string()),
+                }
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        endpoint
+    }
+
+    #[test]
+    fn a_window_mixing_single_object_and_registry_framing_concatenates() {
+        let endpoint = confluent_registry("ev");
+        let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int16, false)]));
+        let sent = |value: i16| {
+            RecordBatch::try_new(
+                Arc::clone(&narrow),
+                vec![Arc::new(Int16Array::from(vec![value]))],
+            )
+            .expect("batch")
+        };
+        let single_object = AvroCodec::default()
+            .encode_messages(&sent(1))
+            .expect("encode")
+            .remove(0);
+        let confluent = AvroCodec::new()
+            .schema_registry(SchemaRegistryConfig::confluent(&endpoint).with_subject("ev"))
+            .encode_messages(&sent(2))
+            .expect("encode")
+            .remove(0);
+
+        let consumer = AvroCodec::new().schema_registry(SchemaRegistryConfig::confluent(endpoint));
+        let mut decoder = consumer
+            .open_message_decoder(Arc::clone(&narrow))
+            .expect("decoder opens");
+        decoder.push(&single_object).expect("push single-object");
+        decoder.push(&confluent).expect("push confluent");
+        let decoded = decoder
+            .flush()
+            .expect("both framings land on the declared schema")
+            .expect("one batch");
+        assert_eq!(decoded.schema(), narrow);
+        let ids = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .expect("id");
+        assert_eq!(ids.values(), &[1, 2]);
+    }
+
+    #[test]
+    fn an_unprojectable_static_payload_is_isolated_and_the_window_survives() {
+        let wide = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let sent = RecordBatch::try_new(wide, vec![Arc::new(Int32Array::from(vec![1, 400, 3]))])
+            .expect("batch");
+        let codec = AvroCodec::default();
+        let payloads = codec.encode_messages(&sent).expect("encode");
+
+        // 400 does not fit the declared int8.
+        let mut decoder = codec
+            .open_message_decoder(narrow_schema())
+            .expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        for payload in &payloads {
+            decoder
+                .push(payload)
+                .expect("an unprojectable payload is isolated");
+        }
+        let decoded = decoder.flush().expect("flush").expect("the valid rows");
+        let ids = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .expect("id");
+        assert_eq!(ids.values(), &[1, 3]);
+        let corrupt = decoder.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, payloads[1]);
+    }
+
+    #[test]
+    fn a_bad_payload_in_a_long_window_costs_only_itself() {
+        let codec = AvroCodec::default();
+        let good = codec.encode_messages(&batch(2_500)).expect("encode");
+        // The body stops short, which leaves a decoder mid-record.
+        let truncated = good[0][..good[0].len() - 3].to_vec();
+        let unframed = b"not avro".to_vec();
+
+        let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        let mut bad = Vec::new();
+        for (index, payload) in good.iter().enumerate() {
+            // Bad payloads land before, inside and across the decoder's 1024-row batches.
+            if index % 400 == 399 {
+                for payload in [&truncated, &unframed] {
+                    decoder.push(payload).expect("isolated");
+                    bad.push(payload.clone());
+                }
+            }
+            decoder.push(payload).expect("push");
+        }
+        let decoded = decoder.flush().expect("flush").expect("one batch");
+        let (ids, _) = columns(std::slice::from_ref(&decoded));
+        assert_eq!(
+            ids,
+            (0..2_500).collect::<Vec<_>>(),
+            "every good row, in order"
+        );
+        let corrupt = decoder.drain_corrupt();
+        assert_eq!(
+            corrupt.into_iter().map(|c| c.payload).collect::<Vec<_>>(),
+            bad,
+            "every bad payload, once, in arrival order"
+        );
+    }
+
+    #[test]
+    fn a_registry_outage_under_skip_corrupt_is_an_error_not_a_corrupt_record() {
+        let json = AvroSchema::try_from(schema().as_ref())
+            .expect("avro form")
+            .json_string;
+        let (endpoint, _) = spawn_mock_server(move |method, path, _| match (method, path) {
+            ("GET", "/schemas/ids/1") => (200, serde_json::json!({ "schema": json }).to_string()),
+            _ => (503, "{}".to_string()),
+        });
+        let valid = AvroCodec::new()
+            .schema_id(1)
+            .encode_messages(&one_row(5))
+            .expect("encode")
+            .remove(0);
+        let consumer = AvroCodec::new().schema_registry(SchemaRegistryConfig::confluent(endpoint));
+        let mut decoder = consumer
+            .open_message_decoder(schema())
+            .expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        decoder.push(&valid).expect("a known id decodes");
+
+        // Schema id 9 hits the outage: the window is not handled, so the error must surface.
+        let err = decoder
+            .push(&[0x00, 0, 0, 0, 9, 0x00])
+            .expect_err("an outage is not bad data");
+        assert!(err.is_retryable(), "got: {err}");
+        assert!(
+            decoder.drain_corrupt().is_empty(),
+            "nothing is dropped or dead-lettered"
+        );
+        let decoded = decoder
+            .flush()
+            .expect("flush")
+            .expect("the earlier row survives");
+        let (ids, _) = columns(std::slice::from_ref(&decoded));
+        assert_eq!(ids, vec![5]);
+    }
+
+    #[test]
+    fn an_unknown_registry_id_under_skip_corrupt_is_a_corrupt_record() {
+        let (endpoint, _) = spawn_mock_server(|_, _, _| (404, "{}".to_string()));
+        let consumer = AvroCodec::new().schema_registry(SchemaRegistryConfig::confluent(endpoint));
+        let mut decoder = consumer
+            .open_message_decoder(schema())
+            .expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        let payload = [0x00, 0, 0, 0, 9, 0x00];
+        decoder.push(&payload).expect("an unknown id is bad data");
+        let corrupt = decoder.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, payload);
+    }
+
+    #[test]
+    fn apicurio_eight_byte_messages_round_trip() {
+        let json = AvroSchema::try_from(schema().as_ref())
+            .expect("avro form")
+            .json_string;
+        let (endpoint, _) = spawn_mock_server(move |method, path, _| {
+            if method == "POST" && path.contains("/artifacts") {
+                (200, r#"{"globalId":9001}"#.to_string())
+            } else if method == "GET" && path == "/apis/registry/v2/ids/globalIds/9001" {
+                (200, json.clone())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let codec = AvroCodec::new().schema_registry(
+            SchemaRegistryConfig::apicurio(endpoint)
+                .with_subject("orders")
+                .with_apicurio_eight_byte_id(true),
+        );
+        let payloads = codec.encode_messages(&batch(3)).expect("encode");
+        for payload in &payloads {
+            assert_eq!(payload[0], 0x00, "Apicurio magic");
+            assert_eq!(&payload[1..9], &9001u64.to_be_bytes());
+        }
+        let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+        for payload in &payloads {
+            decoder.push(payload).expect("push");
+        }
+        let decoded = decoder.flush().expect("flush").expect("one batch");
+        let (ids, totals) = columns(std::slice::from_ref(&decoded));
+        assert_eq!(ids, vec![0, 1, 2]);
+        assert_eq!(totals, vec![0.0, 1.5, 3.0]);
+    }
+
+    #[test]
+    fn glue_messages_round_trip() {
+        let version = Uuid::new_v4();
+        let definition: Mutex<Option<String>> = Mutex::new(None);
+        let (endpoint, _) = spawn_mock_server(move |_, _, body| {
+            let request: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let mut definition = definition.lock().unwrap();
+            if let Some(registered) = request["SchemaDefinition"].as_str() {
+                *definition = Some(registered.to_string());
+                (
+                    200,
+                    serde_json::json!({ "SchemaVersionId": version.to_string() }).to_string(),
+                )
+            } else {
+                (
+                    200,
+                    serde_json::json!({ "SchemaDefinition": definition.clone() }).to_string(),
+                )
+            }
+        });
+        let codec = AvroCodec::new().schema_registry(
+            SchemaRegistryConfig::glue(endpoint, "us-east-1")
+                .with_glue_names("reg", "orders")
+                .with_auth(RegistryAuth::AwsSigV4 {
+                    access_key_id: Some("AKIAEXAMPLE".to_string()),
+                    secret_access_key: Some("secret".to_string()),
+                    session_token: None,
+                    region: "us-east-1".to_string(),
+                }),
+        );
+        let payloads = codec.encode_messages(&batch(3)).expect("encode");
+        for payload in &payloads {
+            assert_eq!(&payload[..2], &[0x03, 0x00], "Glue header version");
+            assert_eq!(&payload[2..18], version.as_bytes());
+        }
+        let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+        for payload in &payloads {
+            decoder.push(payload).expect("push");
+        }
+        let decoded = decoder.flush().expect("flush").expect("one batch");
+        let (ids, _) = columns(std::slice::from_ref(&decoded));
+        assert_eq!(ids, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn the_factory_passes_the_apicurio_id_kind_to_the_lookup() {
+        let json = AvroSchema::try_from(schema().as_ref())
+            .expect("avro form")
+            .json_string;
+        let (endpoint, _) = spawn_mock_server(move |method, path, _| match (method, path) {
+            ("GET", "/apis/registry/v2/ids/contentIds/5") => (200, json.clone()),
+            _ => (404, "{}".to_string()),
+        });
+        let build = |kind: &str| {
+            AvroCodecFactory
+                .build(&options(&format!(
+                    "registry_url \"{endpoint}\"\nregistry_kind \"apicurio\"\n\
+                     apicurio_id_kind \"{kind}\"\n"
+                )))
+                .expect("build")
+        };
+        // A 4-byte Apicurio payload is framed like a Confluent one.
+        let payload = AvroCodec::new()
+            .schema_id(5)
+            .encode_messages(&one_row(1))
+            .expect("encode")
+            .remove(0);
+
+        let mut decoder = build("content")
+            .open_message_decoder(schema())
+            .expect("decoder opens");
+        decoder.push(&payload).expect("content id 5 resolves");
+        let decoded = decoder.flush().expect("flush").expect("one batch");
+        let (ids, _) = columns(std::slice::from_ref(&decoded));
+        assert_eq!(ids, vec![1]);
+
+        let mut decoder = build("global")
+            .open_message_decoder(schema())
+            .expect("decoder opens");
+        decoder
+            .push(&payload)
+            .expect_err("no schema has globalId 5");
+    }
+
+    #[test]
+    fn an_unknown_apicurio_id_kind_option_is_a_configuration_error() {
+        let Err(err) = AvroCodecFactory.build(&options(
+            "registry_url \"http://localhost:1\"\nregistry_kind \"apicurio\"\n\
+             apicurio_id_kind \"both\"\n",
+        )) else {
+            panic!("'both' is not an id kind");
+        };
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("global"), "got: {err}");
+    }
+
+    #[test]
+    fn a_payload_holding_more_records_than_one_batch_survives_isolation() {
+        let codec = AvroCodec::default();
+        let int32 = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let encode = |values: Vec<i32>| {
+            let sent =
+                RecordBatch::try_new(Arc::clone(&int32), vec![Arc::new(Int32Array::from(values))])
+                    .expect("batch");
+            codec.encode_messages(&sent).expect("encode")
+        };
+        // 1,100 records in one payload overflow the decoder's 1,024-row batch.
+        let values: Vec<i32> = (0..1_100).map(|i| i % 100).collect();
+        let multi = encode(values.clone()).concat();
+        // 400 does not fit the declared int8.
+        let bad = encode(vec![400]).remove(0);
+        let tail = encode(vec![7]).remove(0);
+
+        let mut decoder = codec
+            .open_message_decoder(narrow_schema())
+            .expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        for payload in [&multi, &bad, &tail] {
+            decoder.push(payload).expect("isolated");
+        }
+        let decoded = decoder.flush().expect("flush").expect("the valid rows");
+        let ids = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .expect("id");
+        let expected: Vec<i8> = values.iter().map(|&v| v as i8).chain([7]).collect();
+        assert_eq!(ids.values().iter().copied().collect::<Vec<_>>(), expected);
+        let corrupt = decoder.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, bad);
+    }
+
+    #[test]
+    fn a_payload_overflowing_the_decoder_twice_survives_isolation() {
+        let codec = AvroCodec::default();
+        let int32 = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        // Record 1,500 does not fit the declared int8.
+        let values: Vec<i32> = (0..2_100)
+            .map(|i| if i == 1_500 { 400 } else { i % 100 })
+            .collect();
+        let sent = RecordBatch::try_new(int32, vec![Arc::new(Int32Array::from(values.clone()))])
+            .expect("batch");
+        let rows = codec.encode_messages(&sent).expect("encode");
+        let multi = rows.concat();
+        // The decoder's batches hold 1,024 records, so the one payload is cut
+        // after records 1,024 and 2,048, and the bad record is in the middle part.
+        let middle_start: usize = rows[..1_024].iter().map(Vec::len).sum();
+        let middle_end = middle_start + rows[1_024..2_048].iter().map(Vec::len).sum::<usize>();
+
+        let mut decoder = codec
+            .open_message_decoder(narrow_schema())
+            .expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        decoder.push(&multi).expect("isolated");
+        let decoded = decoder.flush().expect("flush").expect("the valid rows");
+        let ids = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .expect("id");
+        let expected: Vec<i8> = values[..1_024]
+            .iter()
+            .chain(&values[2_048..])
+            .map(|&v| v as i8)
+            .collect();
+        assert_eq!(ids.values().iter().copied().collect::<Vec<_>>(), expected);
+        let corrupt = decoder.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, multi[middle_start..middle_end]);
+    }
+
+    #[test]
+    fn a_payload_that_ends_after_its_prefix_is_refused_and_does_not_poison_the_next() {
+        // A prefix with no body: single-object is 10 bytes, Confluent 5.
+        for (codec, prefix_len) in [
+            (AvroCodec::default(), 10),
+            (AvroCodec::new().schema_id(7), 5),
+        ] {
+            let payloads = codec.encode_messages(&batch(2)).expect("encode");
+            let prefix_only = &payloads[0][..prefix_len];
+
+            let mut strict = codec.open_message_decoder(schema()).expect("decoder opens");
+            strict
+                .push(prefix_only)
+                .expect_err("a prefix alone is not a record");
+
+            let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+            decoder.set_skip_corrupt(true);
+            decoder.push(prefix_only).expect("isolated");
+            decoder.push(&payloads[1]).expect("push");
+            let decoded = decoder.flush().expect("flush").expect("the valid row");
+            let (ids, _) = columns(std::slice::from_ref(&decoded));
+            assert_eq!(
+                ids,
+                vec![1],
+                "the next record is not read as the missing body"
+            );
+            let corrupt = decoder.drain_corrupt();
+            assert_eq!(corrupt.len(), 1);
+            assert_eq!(corrupt[0].payload, prefix_only);
+        }
     }
 }

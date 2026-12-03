@@ -1478,22 +1478,23 @@ impl Lifecycle {
             Err(e) => self.record("POST /api/workflows/audit/start", false, e),
         }
 
-        // 4. both stream workflows hold a ChannelSink or ChannelSource, which
-        //    is bound to one mpsc pair created once per process, so a stop has
-        //    to be refused with 409 rather than silently rebuilding it.
-        for id in ["ingest", "settle"] {
-            match self.verb(&self.stream_url, id, "stop").await {
-                Ok((status, body)) => self.record(
-                    format!("POST /api/workflows/{id}/stop is refused"),
-                    status == StatusCode::CONFLICT,
-                    format!("{status}: {}", body.trim()),
-                ),
-                Err(e) => self.record(
-                    format!("POST /api/workflows/{id}/stop is refused"),
-                    false,
-                    e,
-                ),
+        // 4. both stream workflows hold a ChannelSink or ChannelSource, and a
+        //    workflow with a channel half is rebuildable, so the control
+        //    plane reports them restartable. Stopping them here would
+        //    redeliver a batch and disturb the exact counts the data checks
+        //    assert, so the check reads the flag instead.
+        match self.workflows(&self.stream_url).await {
+            Ok(list) => {
+                for id in ["ingest", "settle"] {
+                    let restartable = list.iter().find(|w| w.id == id).map(|w| w.restartable);
+                    self.record(
+                        format!("GET /api/workflows lists {id} as restartable"),
+                        restartable == Some(true),
+                        format!("restartable={restartable:?}"),
+                    );
+                }
             }
+            Err(e) => self.record("GET /api/workflows lists ingest and settle", false, e),
         }
 
         // 5. service-wide pause and resume, on both control planes.

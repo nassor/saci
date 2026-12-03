@@ -57,19 +57,34 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   `PerRow` messages, framed single-object, Confluent (`0x00` + u32 BE), Apicurio (`0x00` + u32/u64
   BE), or AWS Glue (`0x03 0x00` + 16-byte UUID with SigV4 signing). `AvroCompression` is `Deflate`,
   `Snappy` or `Zstd`. Options `compression`, `schema_id`, `registry_url`, `registry_kind`, `subject`,
-  `auto_register`, `compatibility`, `apicurio_group`, `apicurio_eight_byte_id`, `glue_registry_name`,
-  `glue_schema_name`, `aws_region`, `auth_basic_user`, `auth_basic_password`, `auth_bearer_token`.
+  `auto_register`, `compatibility`, `apicurio_group`, `apicurio_id_kind`, `apicurio_eight_byte_id`,
+  `glue_registry_name`, `glue_schema_name`, `aws_region`, `auth_basic_user`, `auth_basic_password`,
+  `auth_bearer_token`. `apicurio_id_kind` (`ApicurioIdKind::{Global, Content}`, default `global`,
+  anything else is a configuration error) names the id space an Apicurio prefix carries: it picks
+  `/ids/globalIds/{id}` or `/ids/contentIds/{id}`, and the two spaces overlap, so an id alone does
+  not say which one it is in.
   Dynamic writer-schema lookups are cached in memory, compatibility checks support both single-step
   and transitive modes (`BackwardTransitive`/`ForwardTransitive`/`FullTransitive` via Confluent,
   Apicurio v2, and AWS Glue `ListSchemaVersions`), and decoded batches evolve onto the declared
   consumer schema via `EvolutionPolicy::compatible()`. `SchemaRegistryClient` serializes
-  `current_thread` Tokio `block_on` calls so concurrent worker cache misses cannot panic.
+  `current_thread` Tokio `block_on` calls so concurrent worker cache misses cannot panic. Its HTTP
+  client gives up a connection after 3 seconds and a request after 15. A registry that cannot be
+  reached is a retryable error (`SaciError::is_retryable`), never a corrupt record: with
+  `set_skip_corrupt(true)` the decoder still returns it, so the source retries the window, and only
+  a non-retryable error such as an unknown id (404) is isolated. A failed lookup is remembered for 5
+  seconds (at most 1024 ids), so an outage or an unknown id costs one request per id, and the
+  remembered error keeps its retryability.
 - `codec::csv`: `CsvCodec::new().has_headers(false)` (default `true`) plus `.delimiter(...)`,
-  `.quote(...)`, `.escape(...)`, `.comment(...)`, `.null_value(...)`, `.null_regex(...)`, and
-  `.truncated_rows(...)`, `CsvCodecFactory`. Stream read and write plus `PerRow` messages, one
-  record per payload. Options: `has_headers` (stream surface only; messages carry no header row),
-  `delimiter` (single ASCII byte or `"tab"`/`"\\t"`; sets `media_type` to `text/tab-separated-values`
-  when `\t`), `quote`, `escape`, `comment`, `null_value`, `null_regex`, `truncated_rows`.
+  `.quote(...)`, `.escape(...)`, `.comment(...)`, `.null_value(...)` (returns a `Result`),
+  `.null_regex(...)`, and `.truncated_rows(...)`, `CsvCodecFactory`. Stream read and write plus
+  `PerRow` messages, one record per payload. Options: `has_headers` (stream surface only; messages
+  carry no header row), `delimiter` (single ASCII byte or `"tab"`/`"\\t"`; sets `media_type` to
+  `text/tab-separated-values` when `\t`), `quote`, `escape`, `comment`, `null_value`, `null_regex`,
+  `truncated_rows`. The writer emits what the reader accepts under the same options: with `escape`
+  it quotes a value holding the escape byte or a quote, escapes quotes with the escape byte and
+  doubles the escape byte; with `comment` it quotes every field, so a first field that starts with
+  the comment byte is not read back as a comment. An `escape` equal to `quote` is a configuration
+  error (`csv: escape and quote must differ`).
 - `codec::ndjson`: `NdjsonCodec::new().infer_max(n)` (default 1024), `NdjsonCodecFactory`. Stream
   plus `PerRow` messages. Option `infer_max`.
 - `codec::parquet`: `ParquetCodec::new().compression(...).compression_level(...).max_row_group_size(...)...`,
@@ -77,15 +92,35 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   `brotli`, `zstd`), `ParquetStatistics` (`none`, `chunk`, `page`). Stream read and write plus
   `PerBatch` messages, one whole file per payload. Options: `compression`, `compression_level`,
   `max_row_group_size`, `data_page_size_limit`, `dictionary_enabled`, `bloom_filter_enabled`,
-  `bloom_filter_fpp`, `bloom_filter_ndv`, `bloom_filter_columns`, `statistics_enabled`. The
-  reader reports `estimated_rows` from row-group metadata. The
-  reader opens `ReadInput::Memory` through `bytes::Bytes`.
-- `crypto::EncryptedCodec` (`saci::crypto`, feature `crypto`): wraps any `Codec` to encrypt
-  whole-stream documents with chunked AEAD framing (`SACS` v1 framing binding the 9-byte stream
-  header, chunk index, and finality flag in AAD) and whole-message payloads
-  (`SACI` v1 envelope framing) using a `Cipher` (`Algorithm::Aes256Gcm` or `Algorithm::ChaCha20Poly1305`)
-  and `KeyProvider` (supporting `key_id`-tagged key rotation). Declared in KDL as a child
+  `bloom_filter_fpp`, `bloom_filter_ndv`, `bloom_filter_columns`, `statistics_enabled`. With
+  `bloom_filter_columns`, only those columns get filters, `bloom_filter_fpp` and
+  `bloom_filter_ndv` tune them and every other column gets none; `bloom_filter_enabled=#false` next
+  to the list is a configuration error, and a listed column missing from the schema is one too.
+  Without the list, `bloom_filter_fpp` or `bloom_filter_ndv` switches filters on for every column
+  unless `bloom_filter_enabled` is `false`. `bloom_filter_fpp` must lie strictly between 0 and 1
+  and `bloom_filter_ndv` must be at least 1. The reader reports `estimated_rows` from row-group
+  metadata and opens `ReadInput::Memory` through `bytes::Bytes`.
+- `crypto::EncryptedCodec` (`saci::crypto`, features `crypto` and `codec-api`): wraps any `Codec` to
+  encrypt whole-stream documents and whole-message payloads using a `Cipher`
+  (`Algorithm::Aes256Gcm` or `Algorithm::ChaCha20Poly1305`) and `KeyProvider` (supporting
+  `key_id`-tagged key rotation). Declared in KDL as a child
   `encryption { enabled #true algorithm="aes-256-gcm" active_key="k1" }` block inside `codec`.
+  Both framings are format version 2, and a version 1 input is refused.
+  - Envelope (messages, cells, chunks): `SACI`(4), version `2`(1), algorithm(1), `key_id` length(1),
+    `key_id`, salt(16), nonce(12), ciphertext, tag(16). The bytes through the salt are
+    authenticated ahead of the caller's AAD. A `Sealer` (`Cipher::sealer`) derives one data key by
+    HKDF-SHA256 over the keyring key and a fresh salt and seals every envelope of one stream, column
+    or message batch under it with counter nonces; an `Opener` (`Cipher::opener`) keeps the data key
+    of the last header it opened, so one sealer's envelopes cost one `KeyProvider::key` call.
+    `Cipher::encrypt` and `decrypt` set one key up per call.
+  - Stream (`SACS`): a 25-byte header, `SACS`(4), version `2`(1), chunk size u32 BE(4), random
+    stream id(16), then one frame per chunk: a u32 BE length prefix whose bit 31 marks the final
+    chunk, then the envelope. Chunk `i` is sealed against the header, `i` and the final flag, so a
+    reordered, duplicated, spliced or truncated stream fails to open. The chunk size is clamped so a
+    sealed chunk fits the 64 MiB frame cap.
+  - `decrypt_stream(src, dst, &cipher)` reads every stream in `src` in turn, because a single-file
+    sink that appends writes one stream per run, and returns a `KeyProvider` error unchanged, so a
+    retryable one stays retryable.
 
 ## Features
 
@@ -95,7 +130,10 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   module, each compiling `saci::codec::<name>` and, when `service` is also on, registering its
   factory under its `format` name. `codecs` enables all five. `codec::arrow_ipc` also compiles
   under `service` alone, because the dead letter queue names it directly; its registration still
-  needs `codec-arrow-ipc`.
+  needs `codec-arrow-ipc`. `codec-avro` also turns on `tls`, which here only supplies the `rustls`
+  dependency: its schema registry client is a `reqwest` client that installs the `ring` provider
+  itself and calls none of `saci::tls`'s helpers. It also pulls `reqwest`, `ring`, `hex`, `uuid`
+  and `chrono`.
 - `codec-api` compiles the contract. `connector-api` compiles the connector contract.
 
 `connector-kafka`, `connector-nats` and `connector-udp` imply `codec-ndjson` and `connector-tcp`
