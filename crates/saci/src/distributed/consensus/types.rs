@@ -28,6 +28,8 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::distributed::checkpoint::ConsumedShard;
+
 #[cfg(feature = "distributed-raft")]
 openraft::declare_raft_types!(
     /// openraft type configuration parameterised for SACI's Arrow-IPC consensus.
@@ -126,8 +128,8 @@ pub enum ConsensusCommand {
     },
     /// Permanently disqualify a master batch.
     ///
-    /// Proposed by a runner when a batch's `release_attempts` counter has
-    /// exceeded `RunnerConfig::max_claim_releases`. The state machine marks
+    /// Proposed by a runner that released the batch's claims
+    /// `RunnerConfig::max_claim_releases` times in a row. The state machine marks
     /// the batch `Poisoned`, stamps `poisoned_at`, and removes it from the
     /// `PENDING_BATCHES` secondary index so `claim_next_batch` never returns
     /// it again.
@@ -140,6 +142,48 @@ pub enum ConsensusCommand {
         /// `MasterBatchRecord::poisoned_at` so apply is deterministic.
         now_at_propose: u64,
     },
+    /// Deterministic partition rebalance triggered when cluster membership changes.
+    ///
+    /// Releases any active claims held by `removed_instance_ids` back to
+    /// `Pending` and re-shards persisted `WindowAccumulator` checkpoints across
+    /// `0..new_num_instances` by `key_hash.rem_euclid(new_num_instances)`.
+    RebalancePartitions {
+        /// New active partition width (`>= 1`).
+        new_num_instances: u32,
+        /// Instance ids of departed nodes whose active claims should be
+        /// released immediately.
+        removed_instance_ids: Vec<Uuid>,
+        /// Unix millis stamped by the leader at propose time.
+        now_at_propose: u64,
+    },
+    /// Write a window accumulator checkpoint for a live claim and retire, in
+    /// the same apply, the checkpoint it supersedes and the rebalanced shard it
+    /// consumed.
+    ///
+    /// Refused when the claim is not `Claimed`, or when a
+    /// [`RebalancePartitions`](Self::RebalancePartitions) re-sharded the
+    /// accumulators while the claim was held. Appended after
+    /// `RebalancePartitions` because postcard encodes the variant index.
+    SaveAccumulator {
+        claim_id: Uuid,
+        /// Arrow IPC bytes; must be <1 MiB.
+        #[serde(with = "serde_bytes")]
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+        /// Claim whose accumulator checkpoint this one replaces; removed when
+        /// it belongs to the same instance.
+        supersedes: Option<Uuid>,
+        /// Rebalanced shard the runner loaded; removed when its `created_at`
+        /// still matches.
+        consumed_shard: Option<ConsumedShard>,
+        /// Unix millis stamped by the leader at propose time.
+        #[serde(default)]
+        now_at_propose: u64,
+    },
+    /// Record that `node_id` left the cluster, so the id is never admitted
+    /// again. Idempotent; appended after `SaveAccumulator` because postcard
+    /// encodes the variant index.
+    MemberRemoved { node_id: u64 },
 }
 
 /// Return value from applying a [`ConsensusCommand`] to the state machine.
@@ -177,6 +221,13 @@ pub enum ConsensusResponse {
     /// first-writer `poisoned_at` timestamp so callers can log a stable
     /// value even on a raced re-propose.
     BatchPoisoned { batch_id: u64, poisoned_at: u64 },
+    /// Result of applying [`ConsensusCommand::RebalancePartitions`].
+    PartitionsRebalanced {
+        released_claims: u32,
+        rebalanced_accumulators: u32,
+    },
+    /// Result of applying [`ConsensusCommand::MemberRemoved`].
+    MemberRemoved { node_id: u64 },
     /// Application-level error (recoverable; not a fatal Raft error).
     Error { message: String },
 }
@@ -193,9 +244,9 @@ impl ConsensusCommand {
     /// Return the Arrow IPC bytes slice if this command carries one.
     pub fn ipc_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::RegisterMasterBatch { ipc_bytes, .. } | Self::Checkpoint { ipc_bytes, .. } => {
-                Some(ipc_bytes)
-            }
+            Self::RegisterMasterBatch { ipc_bytes, .. }
+            | Self::Checkpoint { ipc_bytes, .. }
+            | Self::SaveAccumulator { ipc_bytes, .. } => Some(ipc_bytes),
             _ => None,
         }
     }
@@ -261,6 +312,27 @@ impl std::fmt::Display for ConsensusCommand {
                 batch_id,
                 now_at_propose,
             } => write!(f, "PoisonBatch(batch={batch_id}, now={now_at_propose})"),
+            Self::RebalancePartitions {
+                new_num_instances,
+                removed_instance_ids,
+                now_at_propose,
+            } => write!(
+                f,
+                "RebalancePartitions(width={new_num_instances}, removed={}, now={now_at_propose})",
+                removed_instance_ids.len()
+            ),
+            Self::SaveAccumulator {
+                claim_id,
+                schema_id,
+                supersedes,
+                consumed_shard,
+                ..
+            } => write!(
+                f,
+                "SaveAccumulator(claim={claim_id}, schema={schema_id}, supersedes={supersedes:?}, shard={:?})",
+                consumed_shard.map(|s| s.ordinal)
+            ),
+            Self::MemberRemoved { node_id } => write!(f, "MemberRemoved(node={node_id})"),
         }
     }
 }
@@ -717,5 +789,152 @@ mod tests {
             decoded,
             ConsensusResponse::BatchClaimed { batch_id: 5, .. }
         ));
+    }
+
+    #[test]
+    fn test_rebalance_partitions_postcard_round_trip() {
+        let cmd = ConsensusCommand::RebalancePartitions {
+            new_num_instances: 4,
+            removed_instance_ids: vec![Uuid::now_v7()],
+            now_at_propose: 12_345,
+        };
+        let encoded = postcard::to_allocvec(&cmd).unwrap();
+        let decoded: ConsensusCommand = postcard::from_bytes(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 4,
+                now_at_propose: 12_345,
+                ..
+            }
+        ));
+
+        let resp = ConsensusResponse::PartitionsRebalanced {
+            released_claims: 2,
+            rebalanced_accumulators: 4,
+        };
+        let encoded_r = postcard::to_allocvec(&resp).unwrap();
+        let decoded_r: ConsensusResponse = postcard::from_bytes(&encoded_r).unwrap();
+        assert!(matches!(
+            decoded_r,
+            ConsensusResponse::PartitionsRebalanced {
+                released_claims: 2,
+                rebalanced_accumulators: 4
+            }
+        ));
+
+        let claim_id = Uuid::now_v7();
+        let prev = Uuid::now_v7();
+        let save = ConsensusCommand::SaveAccumulator {
+            claim_id,
+            ipc_bytes: vec![1, 2, 3],
+            schema_id: 7,
+            supersedes: Some(prev),
+            consumed_shard: Some(ConsumedShard {
+                ordinal: 2,
+                created_at: Some(99),
+            }),
+            now_at_propose: 12_346,
+        };
+        let encoded_s = postcard::to_allocvec(&save).unwrap();
+        let decoded_s: ConsensusCommand = postcard::from_bytes(&encoded_s).unwrap();
+        match decoded_s {
+            ConsensusCommand::SaveAccumulator {
+                claim_id: c,
+                ipc_bytes,
+                schema_id,
+                supersedes,
+                consumed_shard,
+                now_at_propose,
+            } => {
+                assert_eq!(c, claim_id);
+                assert_eq!(ipc_bytes, vec![1, 2, 3]);
+                assert_eq!(schema_id, 7);
+                assert_eq!(supersedes, Some(prev));
+                assert_eq!(
+                    consumed_shard,
+                    Some(ConsumedShard {
+                        ordinal: 2,
+                        created_at: Some(99)
+                    })
+                );
+                assert_eq!(now_at_propose, 12_346);
+            }
+            other => panic!("expected SaveAccumulator, got {other:?}"),
+        }
+    }
+
+    /// postcard encodes a variant by its index, so a replica decodes an entry
+    /// only while every variant keeps its position.
+    #[test]
+    fn postcard_variant_indices_are_pinned() {
+        let id = Uuid::nil();
+        let cmds = [
+            ConsensusCommand::RegisterMasterBatch {
+                batch_id: 0,
+                component: String::new(),
+                schema_id: 0,
+                ipc_bytes: Vec::new(),
+                total_rows: 0,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::ClaimRowRange {
+                batch_id: 0,
+                row_range_start: 0,
+                row_range_end: 0,
+                claim_id: id,
+                instance_id: id,
+                lease_ttl_millis: 0,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::RenewClaim {
+                claim_id: id,
+                instance_id: id,
+                lease_ttl_millis: 0,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::AckClaim {
+                claim_id: id,
+                instance_id: id,
+            },
+            ConsensusCommand::ReleaseClaim {
+                claim_id: id,
+                instance_id: id,
+            },
+            ConsensusCommand::Checkpoint {
+                claim_id: id,
+                stage_idx: 0,
+                ipc_bytes: Vec::new(),
+                schema_id: 0,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::Heartbeat {
+                instance_id: id,
+                at: 0,
+            },
+            ConsensusCommand::ReclaimExpired { now_at_propose: 0 },
+            ConsensusCommand::PoisonBatch {
+                batch_id: 0,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::RebalancePartitions {
+                new_num_instances: 1,
+                removed_instance_ids: Vec::new(),
+                now_at_propose: 0,
+            },
+            ConsensusCommand::SaveAccumulator {
+                claim_id: id,
+                ipc_bytes: Vec::new(),
+                schema_id: 0,
+                supersedes: None,
+                consumed_shard: None,
+                now_at_propose: 0,
+            },
+            ConsensusCommand::MemberRemoved { node_id: 7 },
+        ];
+        for (index, cmd) in cmds.iter().enumerate() {
+            let encoded = postcard::to_allocvec(cmd).unwrap();
+            assert_eq!(usize::from(encoded[0]), index, "{cmd}");
+        }
     }
 }

@@ -2,7 +2,11 @@
 
 pub(crate) use dag::SystemEntry;
 
+#[cfg(feature = "engine")]
+use std::any::Any;
 use std::sync::{Arc, OnceLock};
+#[cfg(feature = "engine")]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arrow_schema::Schema;
@@ -71,6 +75,10 @@ pub struct Pipeline {
     pending_error: Option<SaciError>,
     /// The one component carried across batches, when declared.
     state: Option<StateHooks>,
+    /// The state rows of a [`live_state`](Self::live_state) pipeline between
+    /// runs.
+    #[cfg(feature = "engine")]
+    live: Mutex<LiveCell>,
     #[cfg(feature = "engine")]
     sources: Vec<(&'static str, Box<dyn Source>)>,
     #[cfg(feature = "engine")]
@@ -82,6 +90,41 @@ struct StateHooks {
     component: &'static str,
     restore: fn(&mut Dataset, Option<&[u8]>) -> SaciResult<()>,
     capture: fn(&Dataset) -> SaciResult<Option<Vec<u8>>>,
+    /// Set for a `live_state` declaration.
+    #[cfg(feature = "engine")]
+    live: Option<LiveHooks>,
+}
+
+/// Moves the `State<C>` resource in and out of a dataset without naming `C`.
+#[cfg(feature = "engine")]
+pub(crate) struct LiveHooks {
+    pub(crate) extract: fn(&mut Dataset) -> Option<Box<dyn Any + Send>>,
+    pub(crate) inject: fn(&mut Dataset, Box<dyn Any + Send>),
+}
+
+#[cfg(feature = "engine")]
+fn extract_live<C: Component>(data: &mut Dataset) -> Option<Box<dyn Any + Send>> {
+    data.take_resource::<crate::sdk::State<C>>()
+        .map(|state| Box::new(state) as Box<dyn Any + Send>)
+}
+
+#[cfg(feature = "engine")]
+fn inject_live<C: Component>(data: &mut Dataset, state: Box<dyn Any + Send>) {
+    if let Ok(state) = state.downcast::<crate::sdk::State<C>>() {
+        data.insert_resource(*state);
+    }
+}
+
+/// Where the in-memory state of a `live_state` pipeline is.
+#[cfg(feature = "engine")]
+pub(crate) enum LiveCell {
+    /// No state yet: the next run starts cold.
+    Cold,
+    /// The `State<C>`, between runs.
+    Live(Box<dyn Any + Send>),
+    /// A run took the state and has not given it back: it was cancelled, or a
+    /// system replaced the dataset. Only a restore recovers.
+    Lost,
 }
 
 impl Pipeline {
@@ -94,6 +137,8 @@ impl Pipeline {
             plan: OnceLock::new(),
             pending_error: None,
             state: None,
+            #[cfg(feature = "engine")]
+            live: Mutex::new(LiveCell::Cold),
             #[cfg(feature = "engine")]
             sources: Vec::new(),
             #[cfg(feature = "engine")]
@@ -137,7 +182,41 @@ impl Pipeline {
     /// [`capture_state`](Self::capture_state)). `C` is state, not a batch
     /// component: registering it with [`component`](Self::component) too, or
     /// declaring a second state type, is a configuration error.
-    pub fn state<C>(mut self) -> Self
+    ///
+    /// The rows are decoded before every batch and encoded after it, so a
+    /// failed batch leaves the stored prior untouched whatever the systems did
+    /// to their copy. A state that is large, or a host that keeps the state
+    /// in memory, wants [`live_state`](Self::live_state) instead.
+    pub fn state<C>(self) -> Self
+    where
+        C: Component + serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        self.declare_state::<C>(false)
+    }
+
+    /// Like [`state`](Self::state), but a host that keeps live state holds the
+    /// rows in memory between batches and encodes them only when it persists
+    /// (see [`PipelineRuntime::run_live`](crate::runtime::PipelineRuntime::run_live)).
+    /// A host that does not (a WASM guest, a plugin, a distributed runner)
+    /// runs it as `state`, so one builder serves every host. Without the
+    /// `engine` feature this is [`state`](Self::state).
+    ///
+    /// The live contract: a system that returns `Err` must leave its
+    /// `State<C>` as it found it, because the host does not roll it back.
+    /// Every built-in operator computes first and commits last. A state that
+    /// needs exact rollback of arbitrary system edits stays on `state`. A run
+    /// future dropped before it finishes, or a system that replaces the
+    /// dataset, loses the in-memory state; the next live run then fails until
+    /// [`restore_live_state`](crate::runtime::PipelineRuntime::restore_live_state)
+    /// reloads it from a checkpoint.
+    pub fn live_state<C>(self) -> Self
+    where
+        C: Component + serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        self.declare_state::<C>(true)
+    }
+
+    fn declare_state<C>(mut self, live: bool) -> Self
     where
         C: Component + serde::Serialize + for<'de> serde::Deserialize<'de>,
     {
@@ -151,10 +230,17 @@ impl Pipeline {
             self.record(Err(state_is_component(C::name())));
             return self;
         }
+        #[cfg(not(feature = "engine"))]
+        let _ = live;
         self.state = Some(StateHooks {
             component: C::name(),
             restore: crate::sdk::state::restore::<C>,
             capture: crate::sdk::state::capture::<C>,
+            #[cfg(feature = "engine")]
+            live: live.then_some(LiveHooks {
+                extract: extract_live::<C>,
+                inject: inject_live::<C>,
+            }),
         });
         self
     }
@@ -162,6 +248,19 @@ impl Pipeline {
     /// `true` when the pipeline declared a [`state`](Self::state) component.
     pub fn is_stateful(&self) -> bool {
         self.state.is_some()
+    }
+
+    /// The hooks of a [`live_state`](Self::live_state) declaration, if any.
+    #[cfg(feature = "engine")]
+    pub(crate) fn live_hooks(&self) -> Option<&LiveHooks> {
+        self.state.as_ref().and_then(|state| state.live.as_ref())
+    }
+
+    /// The in-memory state of a `live_state` pipeline. A poisoned lock still
+    /// holds a whole cell: every write replaces it in one move.
+    #[cfg(feature = "engine")]
+    pub(crate) fn live_cell(&self) -> MutexGuard<'_, LiveCell> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Insert the state rows `prior` carries into `data`. A no-op for a

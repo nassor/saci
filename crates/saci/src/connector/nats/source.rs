@@ -40,9 +40,12 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use async_nats::jetstream::ErrorCode;
+use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::consumer::PullConsumer;
 use async_nats::jetstream::consumer::pull::Batch;
 use async_nats::jetstream::message::{AckKind, Acker};
+use async_nats::jetstream::stream::ConsumerErrorKind;
 use async_nats::{Client, Subject, Subscriber};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -52,7 +55,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::codec::Codec;
 use crate::error::SaciError;
-use crate::io::{CorruptRecord, Source};
+use crate::io::{CorruptRecord, SeekOutcome, SeekTarget, Source};
 
 use crate::connector::nats::config::{AckPolicyConfig, NatsSourceConfig, SourceMode};
 use crate::connector::nats::connect::{connect, jetstream_context};
@@ -189,6 +192,13 @@ pub struct NatsSource {
     max_decode_attempts: u32,
     /// JetStream's own count of messages still waiting for this consumer.
     last_pending: Option<usize>,
+    /// The stream sequence after the last message handed to the caller, which a
+    /// checkpoint reports as this source's position. `None` until a JetStream
+    /// message has been handed over, and always in core mode.
+    next_sequence: Option<u64>,
+    /// Where a cursor reset moved this source to, applied when the consumer is
+    /// created at the first poll.
+    rewind: Option<SeekTarget>,
     skip_corrupt: bool,
     corrupt: Mutex<Vec<CorruptRecord>>,
 }
@@ -248,6 +258,8 @@ impl NatsSource {
             pending_acks: Vec::new(),
             max_decode_attempts,
             last_pending: None,
+            next_sequence: None,
+            rewind: None,
             skip_corrupt: false,
             corrupt: Mutex::new(Vec::new()),
         })
@@ -301,7 +313,32 @@ impl NatsSource {
                     WHAT,
                 )
                 .await?;
-                let config = js.to_consumer_config()?;
+                let mut config = js.to_consumer_config()?;
+                if let Some(target) = &self.rewind {
+                    config.deliver_policy = rewind_policy(target)?;
+                    // A consumer's deliver policy cannot change once it exists,
+                    // so the one this source creates, durable or named, is
+                    // deleted and created again.
+                    let existing = js.durable_name.as_deref().or(config.name.as_deref());
+                    if let Some(existing) = existing {
+                        match stream.delete_consumer(existing).await {
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ConsumerErrorKind::JetStream(err)
+                                        if err.error_code() == ErrorCode::CONSUMER_NOT_FOUND
+                                ) => {}
+                            Err(e) => {
+                                return Err(SaciError::generic(format!(
+                                    "{WHAT}: cannot reset consumer '{existing}' on \
+                                     stream '{}': {e}",
+                                    js.stream
+                                )));
+                            }
+                        }
+                    }
+                }
                 let name = config.name.clone().unwrap_or_default();
                 let consumer: PullConsumer = match &js.durable_name {
                     // A durable consumer is resumed if it already exists, which
@@ -766,6 +803,28 @@ impl Source for NatsSource {
             .unwrap_or_default()
     }
 
+    /// Rewinds the JetStream consumer: it is created again at the stream
+    /// sequence the checkpoint reported, at the first message at or after the
+    /// target time, or at the oldest retained message for the origin.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        if matches!(self.cfg.mode, SourceMode::Core(_)) {
+            return Ok(SeekOutcome::Unsupported("core NATS keeps no history"));
+        }
+        if self.state.is_some() {
+            return Err(SaciError::generic(format!(
+                "{WHAT}: seek must run before the first poll"
+            )));
+        }
+        let position = describe_policy(&rewind_policy(target)?);
+        self.rewind = Some(target.clone());
+        Ok(SeekOutcome::Rewound { position })
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        self.next_sequence
+            .map(|sequence| sequence.to_le_bytes().to_vec())
+    }
+
     /// Cancel-safe: the collected window and any open JetStream pull request
     /// live on the source, and a message's `Acker` joins `pending_acks` only
     /// once that message is on its way to the caller, so a dropped future
@@ -793,6 +852,18 @@ impl Source for NatsSource {
             // Handed over, so this window's acks become the ones the next
             // call sends.
             Ok(batch) => {
+                // A message the server redelivers keeps its original sequence,
+                // so the highest one in the window is where the stream stands.
+                if let Some(last) = window
+                    .iter()
+                    .filter_map(|message| match message.origin {
+                        Origin::Sequence(sequence) => Some(sequence),
+                        Origin::Subject(_) => None,
+                    })
+                    .max()
+                {
+                    self.next_sequence = Some(last + 1);
+                }
                 self.pending_acks
                     .extend(window.into_iter().filter_map(|message| message.ack));
                 return Ok(Some(batch));
@@ -821,5 +892,84 @@ impl Source for NatsSource {
     /// feeding a windowed node.
     fn request_batch_rows(&mut self, rows: usize) {
         self.cfg.batch_rows = rows.max(1);
+    }
+}
+
+/// Where a rewound consumer starts delivering: the oldest retained message
+/// for the origin, the stream sequence a checkpoint reported, or the first
+/// message at or after the requested time.
+fn rewind_policy(target: &SeekTarget) -> Result<DeliverPolicy, SaciError> {
+    if target.is_origin() {
+        return Ok(DeliverPolicy::All);
+    }
+    match target.position.as_deref() {
+        Some(token) => {
+            let bytes: [u8; 8] = token.try_into().map_err(|_| {
+                SaciError::generic(format!(
+                    "{WHAT}: stored position is not a JetStream sequence"
+                ))
+            })?;
+            Ok(DeliverPolicy::ByStartSequence {
+                start_sequence: u64::from_le_bytes(bytes),
+            })
+        }
+        None => {
+            let nanos = i128::from(target.unix_ms) * 1_000_000;
+            let start_time = async_nats::datetime::from_nanos(nanos).map_err(|e| {
+                SaciError::generic(format!(
+                    "{WHAT}: cannot rewind to {} ms after the epoch: {e}",
+                    target.unix_ms
+                ))
+            })?;
+            Ok(DeliverPolicy::ByStartTime { start_time })
+        }
+    }
+}
+
+/// What a rewind to `policy` resumes at, for the seek's report.
+fn describe_policy(policy: &DeliverPolicy) -> String {
+    match policy {
+        DeliverPolicy::All => "the oldest retained message".to_string(),
+        DeliverPolicy::ByStartSequence { start_sequence } => {
+            format!("stream sequence {start_sequence}")
+        }
+        DeliverPolicy::ByStartTime { start_time } => format!("the first message at {start_time}"),
+        other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(unix_ms: u64, position: Option<Vec<u8>>) -> SeekTarget {
+        SeekTarget { unix_ms, position }
+    }
+
+    #[test]
+    fn rewind_policy_prefers_the_token() {
+        assert_eq!(
+            rewind_policy(&target(0, None)).expect("the origin resolves"),
+            DeliverPolicy::All
+        );
+        assert_eq!(
+            rewind_policy(&target(
+                1_700_000_000_000,
+                Some(42_u64.to_le_bytes().to_vec())
+            ))
+            .expect("a sequence token resolves"),
+            DeliverPolicy::ByStartSequence { start_sequence: 42 },
+            "the token wins over the time that came with it"
+        );
+        let at = async_nats::datetime::from_nanos(1_700_000_000_000 * 1_000_000)
+            .expect("a valid instant");
+        assert_eq!(
+            rewind_policy(&target(1_700_000_000_000, None)).expect("a time resolves"),
+            DeliverPolicy::ByStartTime { start_time: at }
+        );
+        assert!(
+            rewind_policy(&target(5, Some(vec![1, 2, 3]))).is_err(),
+            "a token that is not eight bytes is not a sequence"
+        );
     }
 }

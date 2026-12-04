@@ -437,7 +437,7 @@ wasm "p" path="p.wasm" {
     }
 
     #[test]
-    fn window_block_is_rejected_in_cluster_mode() {
+    fn window_block_is_rejected_on_a_registered_batch_workflow() {
         let raw = r#"
 mode "cluster"
 
@@ -457,7 +457,38 @@ workflow "w" {
         let cfg = parse(raw).expect("parse");
         let err = cfg
             .validate()
-            .expect_err("cluster mode cannot honour a window block");
-        assert!(err.to_string().contains("window"), "got: {err}");
+            .expect_err("a registered-batch workflow cannot honour a window block");
+        assert!(
+            err.to_string()
+                .contains("a registered-batch workflow cannot honour wasm node 'p' window block"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn window_block_is_accepted_in_a_cluster_dag() {
+        let raw = r#"
+mode "cluster"
+
+node id=1 data_dir="/tmp/saci"
+
+cluster {
+    bootstrap #true
+    peer id=1 addr="127.0.0.1:9000"
+}
+
+workflow "w" {
+    source "in" connector="noop" component="X"
+    wasm "p" path="p.wasm" {
+        window kind="tumbling" size_ms=1000 time_field="ts"
+    }
+    sink "out" connector="noop" component="X"
+    link from="in" to="p"
+    link from="p" to="out"
+}
+"#;
+        let cfg = parse(raw).expect("parse");
+        cfg.validate()
+            .expect("a cluster DAG node tracks a watermark from its inbound links");
     }
 }

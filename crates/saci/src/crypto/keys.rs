@@ -120,6 +120,12 @@ impl KeyMaterial {
                 trimmed.len()
             )));
         }
+        // `u8::from_str_radix` takes a leading '+', so the digits are checked first.
+        if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SaciError::configuration(
+                "crypto: hex key contains non-hex characters",
+            ));
+        }
         let mut out = [0u8; 32];
         for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let pair = std::str::from_utf8(chunk)
@@ -308,6 +314,59 @@ impl KeyProvider for StaticKeyProvider {
     }
 }
 
+/// A keyring that counts `key` lookups and can simulate a KMS outage, shared by
+/// the unit tests of this module tree.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::{ActiveKey, KeyMaterial, KeyProvider, StaticKeyProvider};
+    use crate::error::SaciError;
+
+    /// Wraps a one-key [`StaticKeyProvider`]; while `down`, every lookup fails
+    /// with the retryable [`SaciError::Store`] a KMS client returns.
+    pub(crate) struct ProbeProvider {
+        inner: StaticKeyProvider,
+        key_calls: AtomicUsize,
+        down: AtomicBool,
+    }
+
+    impl ProbeProvider {
+        pub(crate) fn new(id: &str, material: KeyMaterial) -> Self {
+            Self {
+                inner: StaticKeyProvider::single(id, material).unwrap(),
+                key_calls: AtomicUsize::new(0),
+                down: AtomicBool::new(false),
+            }
+        }
+
+        pub(crate) fn set_down(&self, down: bool) {
+            self.down.store(down, Ordering::SeqCst);
+        }
+
+        pub(crate) fn key_calls(&self) -> usize {
+            self.key_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl KeyProvider for ProbeProvider {
+        fn active_key(&self) -> Result<ActiveKey, SaciError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(SaciError::store("kms unavailable"));
+            }
+            self.inner.active_key()
+        }
+
+        fn key(&self, key_id: &str) -> Result<KeyMaterial, SaciError> {
+            self.key_calls.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(SaciError::store("kms unavailable"));
+            }
+            self.inner.key(key_id)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +427,14 @@ mod tests {
         assert_eq!(provider.key("k2").unwrap(), k2);
         assert!(provider.key("missing").is_err());
         assert!(StaticKeyProvider::single("", k1).is_err());
+    }
+
+    #[test]
+    fn from_hex_refuses_a_plus_sign_that_from_str_radix_would_accept() {
+        let plus = "+0".repeat(32);
+        assert_eq!(plus.len(), 64);
+        let err = KeyMaterial::from_hex(&plus).unwrap_err();
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("non-hex"), "got: {err}");
     }
 }

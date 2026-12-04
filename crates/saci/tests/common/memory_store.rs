@@ -2,9 +2,11 @@
 //!
 //! The runner suites need a store whose claim bookkeeping is real but whose
 //! backing is a `Mutex<HashMap>`, so they can assert runner semantics — claim,
-//! renew, ack, release, checkpoint resume — without a cluster. Semantics
-//! mirror `RedbSharedStore`: one claimable row range per registered batch,
-//! `Pending → Claimed → Completed`, and an expired lease is reclaimable.
+//! renew, ack, release, checkpoint resume — without a cluster. Claim semantics
+//! follow `RedbSharedStore`: one claimable row range per registered batch,
+//! `Pending → Claimed → Completed`, and an expired lease is reclaimable. The
+//! fixture omits the payload size cap, release counting and poisoning,
+//! partition rebalance and accumulator fencing.
 //!
 //! ```rust,ignore
 //! let store = MemoryStore::new();
@@ -39,6 +41,7 @@ struct BatchState {
     batch_id: u64,
     component: String,
     schema_id: u32,
+    ipc_bytes: Vec<u8>,
     total_rows: u32,
     status: RangeStatus,
     claim_id: Uuid,
@@ -89,14 +92,15 @@ impl MemoryStore {
 
     /// Register a master batch whose whole row range becomes claimable.
     ///
-    /// The payload is dropped: the runner builds each partition dataset from
-    /// its own world factory and never reads the master batch back.
+    /// A non-empty payload must be an Arrow IPC stream: `load_claimed_batch`
+    /// decodes it and hands the claimed rows to a runner whose world factory
+    /// built an empty dataset. An empty payload hydrates nothing.
     pub async fn register_master_batch(
         &self,
         batch_id: u64,
         component: String,
         schema_id: u32,
-        _ipc_bytes: Vec<u8>,
+        ipc_bytes: Vec<u8>,
         total_rows: u32,
     ) -> SaciResult<()> {
         let mut inner = self.lock();
@@ -109,6 +113,7 @@ impl MemoryStore {
             batch_id,
             component,
             schema_id,
+            ipc_bytes,
             total_rows,
             status: RangeStatus::Pending,
             claim_id: Uuid::nil(),
@@ -193,6 +198,43 @@ impl PartitionSource for MemoryStore {
             }
         }
         Ok(freed)
+    }
+
+    async fn load_claimed_batch(
+        &self,
+        claim: &BatchClaim,
+    ) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        let bytes = {
+            let inner = self.lock();
+            let batch = inner
+                .batches
+                .iter()
+                .find(|b| b.batch_id == claim.batch_id)
+                .ok_or_else(|| {
+                    SaciError::store(format!("master batch {} not found", claim.batch_id))
+                })?;
+            batch.ipc_bytes.clone()
+        };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&bytes), None)
+                .map_err(|e| SaciError::store(format!("memory_store IPC decode failed: {e}")))?;
+        let schema = reader.schema();
+        let parts = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SaciError::store(format!("memory_store IPC decode failed: {e}")))?;
+        let batch = arrow_select::concat::concat_batches(&schema, &parts)
+            .map_err(|e| SaciError::store(format!("memory_store IPC concat failed: {e}")))?;
+        let (start, end) = (claim.row_range.start as usize, claim.row_range.end as usize);
+        if end > batch.num_rows() {
+            return Err(SaciError::store(format!(
+                "claim row range {start}..{end} exceeds master batch rows {}",
+                batch.num_rows()
+            )));
+        }
+        Ok(Some(batch.slice(start, end.saturating_sub(start))))
     }
 }
 

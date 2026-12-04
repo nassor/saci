@@ -4,13 +4,14 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::types::{UInt32Type, UInt64Type};
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, ExportTraceServiceResponse,
+    ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::span::{Event, Link, SpanKind};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
@@ -22,10 +23,12 @@ use serde_json::{Map, Value as Json};
 use crate::connector::otlp::config::Encoding;
 pub use crate::connector::otlp::config::{OtlpTracesSinkConfig, OtlpTracesSourceConfig};
 use crate::connector::otlp::schema::{
-    Cell, attributes_key, attributes_to_json, attributes_to_json_from, build_column, cell_at,
-    cell_to_json, empty_to_none, json_into_attributes, json_to_any_value, json_to_cell,
-    normalize_int64_strings, now_unix_nanos, object_cell, optional_text, parse_object, scope_key,
-    u64_of,
+    Cell, ColumnReader, Grouped, RejectedPoints, ResourceView, ScopeView, attributes_to_json_from,
+    build_column, cell_into_json, finite_attributes_at, id_hex, id_is_valid, json_into_any_value,
+    json_into_attribute_list, json_into_attributes, json_to_cell, non_empty,
+    normalize_int64_strings, now_unix_nanos, number_column, object_cell, object_text, parse_hex_id,
+    parse_object_at, primitive_column, service_name_attribute, take_scope, text_at, text_column,
+    utf8_column,
 };
 use crate::connector::otlp::sink::HttpExporter;
 use crate::connector::otlp::source::{DecodeSignalFn, OtlpHttpSource};
@@ -52,6 +55,9 @@ pub mod column {
     pub const PARENT_SPAN_ID: &str = "parent_span_id";
     /// W3C trace state string (`Utf8`, nullable).
     pub const TRACE_STATE: &str = "trace_state";
+    /// Trace flags, including the W3C sampled bit and the bits that say
+    /// whether the parent is remote (`UInt32`, nullable).
+    pub const FLAGS: &str = "flags";
     /// Span operation name (`Utf8`, non-null).
     pub const NAME: &str = "name";
     /// Span kind (`"internal"`, `"server"`, `"client"`, `"producer"`, `"consumer"`, `"unspecified"`) (`Utf8`, non-null).
@@ -85,6 +91,7 @@ pub fn traces_schema() -> Arc<Schema> {
         Field::new(column::SPAN_ID, DataType::Utf8, false),
         Field::new(column::PARENT_SPAN_ID, DataType::Utf8, true),
         Field::new(column::TRACE_STATE, DataType::Utf8, true),
+        Field::new(column::FLAGS, DataType::UInt32, true),
         Field::new(column::NAME, DataType::Utf8, false),
         Field::new(column::KIND, DataType::Utf8, false),
         Field::new(column::START_TIMESTAMP, DataType::UInt64, false),
@@ -100,23 +107,29 @@ pub fn traces_schema() -> Arc<Schema> {
     ]))
 }
 
-struct TraceRow {
+/// One span, read into the fields of the canonical columns. It borrows the
+/// request it came from, so a string the request already holds is copied
+/// once, into the column that carries it.
+struct TraceRow<'a> {
     trace_id: String,
     span_id: String,
     parent_span_id: Option<String>,
-    trace_state: Option<String>,
-    name: String,
-    kind: String,
+    trace_state: Option<&'a str>,
+    flags: Option<u32>,
+    name: &'a str,
+    kind: &'static str,
     start_timestamp: u64,
     end_timestamp: u64,
-    status_code: String,
-    status_message: Option<String>,
+    status_code: &'static str,
+    status_message: Option<&'a str>,
     attributes: Map<String, Json>,
+    /// The text of `attributes`, built only when the schema has that column.
+    attributes_json: Option<String>,
     events: Option<String>,
     links: Option<String>,
-    resource_attributes: Arc<Map<String, Json>>,
-    scope_name: Option<String>,
-    scope_version: Option<String>,
+    resource: &'a ResourceView,
+    scope_name: Option<&'a str>,
+    scope_version: Option<&'a str>,
 }
 
 fn kind_to_str(kind: i32) -> &'static str {
@@ -234,11 +247,11 @@ fn json_to_events(row: usize, raw: &str) -> Result<Vec<Event>, SaciError> {
 }
 
 fn links_to_json(links: &[Link]) -> Option<String> {
-    if links.is_empty() {
-        return None;
-    }
+    // A link whose id is neither absent nor the right length is not one the
+    // sink would accept back, so the view leaves it out.
     let arr: Vec<Json> = links
         .iter()
+        .filter(|lk| id_is_valid(&lk.trace_id, 16) && id_is_valid(&lk.span_id, 8))
         .map(|lk| {
             let mut obj = Map::new();
             obj.insert(
@@ -265,7 +278,7 @@ fn links_to_json(links: &[Link]) -> Option<String> {
             Json::Object(obj)
         })
         .collect();
-    Some(Json::Array(arr).to_string())
+    (!arr.is_empty()).then(|| Json::Array(arr).to_string())
 }
 
 fn json_to_links(row: usize, raw: &str) -> Result<Vec<Link>, SaciError> {
@@ -323,74 +336,126 @@ fn json_to_links(row: usize, raw: &str) -> Result<Vec<Link>, SaciError> {
     Ok(out)
 }
 
-fn parse_hex_id(
-    what: &str,
-    col: &str,
-    row: usize,
-    s: &str,
-    expected_len: usize,
-) -> Result<Vec<u8>, SaciError> {
-    if s.is_empty() {
-        return Ok(Vec::new());
-    }
-    let decoded = hex::decode(s.trim()).map_err(|e| {
-        SaciError::generic(format!("{what}: row {row} '{col}' is not valid hex: {e}"))
-    })?;
-    if decoded.len() != expected_len {
-        return Err(SaciError::generic(format!(
-            "{what}: row {row} '{col}' decoded to {} bytes, expected {expected_len}",
-            decoded.len()
-        )));
-    }
-    Ok(decoded)
+fn text_cell(text: Option<&str>) -> Cell {
+    text.map_or(Cell::Null, |text| Cell::Text(text.to_string()))
 }
 
-fn canonical_trace_cell(row: &TraceRow, name: &str) -> Option<Cell> {
+fn canonical_trace_cell(row: &TraceRow<'_>, name: &str) -> Option<Cell> {
     Some(match name {
         column::TRACE_ID => Cell::Text(row.trace_id.clone()),
         column::SPAN_ID => Cell::Text(row.span_id.clone()),
-        column::PARENT_SPAN_ID => optional_text(&row.parent_span_id),
-        column::TRACE_STATE => optional_text(&row.trace_state),
-        column::NAME => Cell::Text(row.name.clone()),
-        column::KIND => Cell::Text(row.kind.clone()),
+        column::PARENT_SPAN_ID => text_cell(row.parent_span_id.as_deref()),
+        column::TRACE_STATE => text_cell(row.trace_state),
+        column::FLAGS => row.flags.map_or(Cell::Null, |v| Cell::U64(u64::from(v))),
+        column::NAME => Cell::Text(row.name.to_string()),
+        column::KIND => Cell::Text(row.kind.to_string()),
         column::START_TIMESTAMP => Cell::U64(row.start_timestamp),
         column::END_TIMESTAMP => Cell::U64(row.end_timestamp),
-        column::STATUS_CODE => Cell::Text(row.status_code.clone()),
-        column::STATUS_MESSAGE => optional_text(&row.status_message),
+        column::STATUS_CODE => Cell::Text(row.status_code.to_string()),
+        column::STATUS_MESSAGE => text_cell(row.status_message),
         column::ATTRIBUTES => object_cell(&row.attributes),
-        column::EVENTS => optional_text(&row.events),
-        column::LINKS => optional_text(&row.links),
-        column::RESOURCE_ATTRIBUTES => object_cell(&row.resource_attributes),
-        column::SCOPE_NAME => optional_text(&row.scope_name),
-        column::SCOPE_VERSION => optional_text(&row.scope_version),
+        column::EVENTS => text_cell(row.events.as_deref()),
+        column::LINKS => text_cell(row.links.as_deref()),
+        column::RESOURCE_ATTRIBUTES => object_cell(&row.resource.attributes),
+        column::SCOPE_NAME => text_cell(row.scope_name),
+        column::SCOPE_VERSION => text_cell(row.scope_version),
         _ => return None,
     })
 }
 
-fn is_canonical_trace_col(name: &str) -> bool {
-    matches!(
-        name,
-        column::TRACE_ID
-            | column::SPAN_ID
-            | column::PARENT_SPAN_ID
-            | column::TRACE_STATE
-            | column::NAME
-            | column::KIND
-            | column::START_TIMESTAMP
-            | column::END_TIMESTAMP
-            | column::STATUS_CODE
-            | column::STATUS_MESSAGE
-            | column::ATTRIBUTES
-            | column::EVENTS
-            | column::LINKS
-            | column::RESOURCE_ATTRIBUTES
-            | column::SCOPE_NAME
-            | column::SCOPE_VERSION
-    )
+fn trace_row<'a>(
+    span: &'a Span,
+    resource: &'a ResourceView,
+    scope: &ScopeView<'a>,
+    wants_attributes_json: bool,
+) -> TraceRow<'a> {
+    let mut attributes = attributes_to_json_from(&span.attributes);
+    scope.embed_into(&mut attributes);
+    let attributes_json =
+        (wants_attributes_json && !attributes.is_empty()).then(|| object_text(&attributes));
+    TraceRow {
+        trace_id: hex::encode(&span.trace_id),
+        span_id: hex::encode(&span.span_id),
+        // A parent id of another length is absent, as the sink would refuse it.
+        parent_span_id: id_hex(&span.parent_span_id, 8),
+        trace_state: non_empty(&span.trace_state),
+        flags: (span.flags != 0).then_some(span.flags),
+        name: non_empty(&span.name).unwrap_or("saci_span"),
+        kind: kind_to_str(span.kind),
+        start_timestamp: span.start_time_unix_nano,
+        end_timestamp: span.end_time_unix_nano,
+        status_code: status_code_to_str(span.status.as_ref()),
+        status_message: span
+            .status
+            .as_ref()
+            .and_then(|status| non_empty(&status.message)),
+        attributes,
+        attributes_json,
+        events: events_to_json(&span.events),
+        links: links_to_json(&span.links),
+        resource,
+        scope_name: scope.name,
+        scope_version: scope.version,
+    }
+}
+
+/// One column of the batch: built straight from the rows when the field has
+/// the type its canonical name carries, and through cells, which convert,
+/// when a declared field names another.
+fn trace_column(field: &Field, rows: &[TraceRow<'_>]) -> Result<ArrayRef, SaciError> {
+    let name = field.name().as_str();
+    let text = |get: for<'r, 'a> fn(&'r TraceRow<'a>) -> Option<&'r str>| {
+        utf8_column(SOURCE_WHAT, field, rows, get)
+    };
+    match (name, field.data_type()) {
+        (column::TRACE_ID, DataType::Utf8) => text(|r| Some(r.trace_id.as_str())),
+        (column::SPAN_ID, DataType::Utf8) => text(|r| Some(r.span_id.as_str())),
+        (column::PARENT_SPAN_ID, DataType::Utf8) => text(|r| r.parent_span_id.as_deref()),
+        (column::TRACE_STATE, DataType::Utf8) => text(|r| r.trace_state),
+        (column::FLAGS, DataType::UInt32) => {
+            primitive_column::<_, UInt32Type>(SOURCE_WHAT, field, rows, |r| r.flags)
+        }
+        (column::NAME, DataType::Utf8) => text(|r| Some(r.name)),
+        (column::KIND, DataType::Utf8) => text(|r| Some(r.kind)),
+        (column::START_TIMESTAMP, DataType::UInt64) => {
+            primitive_column::<_, UInt64Type>(SOURCE_WHAT, field, rows, |r| Some(r.start_timestamp))
+        }
+        (column::END_TIMESTAMP, DataType::UInt64) => {
+            primitive_column::<_, UInt64Type>(SOURCE_WHAT, field, rows, |r| Some(r.end_timestamp))
+        }
+        (column::STATUS_CODE, DataType::Utf8) => text(|r| Some(r.status_code)),
+        (column::STATUS_MESSAGE, DataType::Utf8) => text(|r| r.status_message),
+        (column::ATTRIBUTES, DataType::Utf8) => text(|r| r.attributes_json.as_deref()),
+        (column::EVENTS, DataType::Utf8) => text(|r| r.events.as_deref()),
+        (column::LINKS, DataType::Utf8) => text(|r| r.links.as_deref()),
+        (column::RESOURCE_ATTRIBUTES, DataType::Utf8) => text(|r| r.resource.json.as_deref()),
+        (column::SCOPE_NAME, DataType::Utf8) => text(|r| r.scope_name),
+        (column::SCOPE_VERSION, DataType::Utf8) => text(|r| r.scope_version),
+        _ => {
+            let cells: Vec<Cell> = rows
+                .iter()
+                .map(|r| {
+                    if let Some(c) = canonical_trace_cell(r, name) {
+                        c
+                    } else if let Some(val) = r.attributes.get(name) {
+                        json_to_cell(val)
+                    } else if let Some(val) = r.resource.attributes.get(name) {
+                        json_to_cell(val)
+                    } else {
+                        Cell::Null
+                    }
+                })
+                .collect();
+            build_column(SOURCE_WHAT, field, cells)
+        }
+    }
 }
 
 /// Convert an [`ExportTraceServiceRequest`] into a [`RecordBatch`] projected to
 /// `target` (or [`traces_schema`]).
+///
+/// A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8 is left
+/// out; [`OtlpTracesSource`] reports how many in `partial_success`.
 ///
 /// # Errors
 ///
@@ -400,63 +465,59 @@ pub fn trace_request_to_record_batch(
     request: &ExportTraceServiceRequest,
     target: Option<&Schema>,
 ) -> Result<RecordBatch, SaciError> {
-    let mut rows = Vec::new();
-    for resource_spans in &request.resource_spans {
-        let resource = Arc::new(attributes_to_json(resource_spans.resource.as_ref()));
+    let schema = target.map_or_else(traces_schema, |s| Arc::new(s.clone()));
+    traces_onto(request, &schema).map(|(batch, _rejected)| batch)
+}
+
+/// [`trace_request_to_record_batch`] onto a schema the caller resolved once and
+/// shares across requests, with what it left out.
+pub(crate) fn traces_onto(
+    request: &ExportTraceServiceRequest,
+    schema: &Arc<Schema>,
+) -> Result<(RecordBatch, Option<RejectedPoints>), SaciError> {
+    let resources: Vec<ResourceView> = request
+        .resource_spans
+        .iter()
+        .map(|resource_spans| ResourceView::new(resource_spans.resource.as_ref()))
+        .collect();
+    let wants_attributes_json = schema
+        .field_with_name(column::ATTRIBUTES)
+        .is_ok_and(|field| field.data_type() == &DataType::Utf8);
+    let count = request
+        .resource_spans
+        .iter()
+        .flat_map(|resource_spans| &resource_spans.scope_spans)
+        .map(|scope_spans| scope_spans.spans.len())
+        .sum();
+    let mut rows = Vec::with_capacity(count);
+    let mut rejected = 0_u64;
+    for (resource_spans, resource) in request.resource_spans.iter().zip(&resources) {
         for scope_spans in &resource_spans.scope_spans {
-            let scope = scope_spans.scope.as_ref();
-            let scope_name = scope.and_then(|s| empty_to_none(&s.name));
-            let scope_version = scope.and_then(|s| empty_to_none(&s.version));
+            let scope = ScopeView::new(scope_spans.scope.as_ref());
             for span in &scope_spans.spans {
-                rows.push(TraceRow {
-                    trace_id: hex::encode(&span.trace_id),
-                    span_id: hex::encode(&span.span_id),
-                    parent_span_id: (!span.parent_span_id.is_empty())
-                        .then(|| hex::encode(&span.parent_span_id)),
-                    trace_state: empty_to_none(&span.trace_state),
-                    name: if span.name.is_empty() {
-                        "saci_span".to_string()
-                    } else {
-                        span.name.clone()
-                    },
-                    kind: kind_to_str(span.kind).to_string(),
-                    start_timestamp: span.start_time_unix_nano,
-                    end_timestamp: span.end_time_unix_nano,
-                    status_code: status_code_to_str(span.status.as_ref()).to_string(),
-                    status_message: span.status.as_ref().and_then(|s| empty_to_none(&s.message)),
-                    attributes: attributes_to_json_from(&span.attributes),
-                    events: events_to_json(&span.events),
-                    links: links_to_json(&span.links),
-                    resource_attributes: Arc::clone(&resource),
-                    scope_name: scope_name.clone(),
-                    scope_version: scope_version.clone(),
-                });
+                if id_is_valid(&span.trace_id, 16) && id_is_valid(&span.span_id, 8) {
+                    rows.push(trace_row(span, resource, &scope, wants_attributes_json));
+                } else {
+                    rejected += 1;
+                }
             }
         }
     }
 
-    let schema = target.map_or_else(traces_schema, |s| Arc::new(s.clone()));
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let name = field.name();
-        let cells: Vec<Cell> = rows
-            .iter()
-            .map(|r| {
-                if let Some(c) = canonical_trace_cell(r, name) {
-                    c
-                } else if let Some(val) = r.attributes.get(name) {
-                    json_to_cell(val)
-                } else if let Some(val) = r.resource_attributes.get(name) {
-                    json_to_cell(val)
-                } else {
-                    Cell::Null
-                }
-            })
-            .collect();
-        columns.push(build_column(field, cells)?);
-    }
-    RecordBatch::try_new(schema, columns)
-        .map_err(|e| SaciError::generic(format!("{SOURCE_WHAT}: cannot build batch: {e}")))
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| trace_column(field, &rows))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = RecordBatch::try_new(Arc::clone(schema), columns)
+        .map_err(|e| SaciError::generic(format!("{SOURCE_WHAT}: cannot build batch: {e}")))?;
+    let rejected = (rejected > 0).then(|| RejectedPoints {
+        count: rejected,
+        reason: format!(
+            "{rejected} span(s) left out: a trace_id must be 16 bytes and a span_id 8 bytes"
+        ),
+    });
+    Ok((batch, rejected))
 }
 
 fn synthetic_trace_id(seed: u64, row: usize) -> Vec<u8> {
@@ -470,6 +531,75 @@ fn synthetic_span_id(row: usize) -> Vec<u8> {
     ((row as u64) + 1).to_be_bytes().to_vec()
 }
 
+/// Where each canonical column of a batch sits, resolved once for the whole
+/// batch rather than looked up and downcast for every cell.
+#[derive(Default)]
+struct TraceColumns<'a> {
+    flags: Option<ColumnReader<'a>>,
+    start_timestamp: Option<ColumnReader<'a>>,
+    end_timestamp: Option<ColumnReader<'a>>,
+    trace_id: Option<&'a StringArray>,
+    span_id: Option<&'a StringArray>,
+    parent_span_id: Option<&'a StringArray>,
+    trace_state: Option<&'a StringArray>,
+    name: Option<&'a StringArray>,
+    kind: Option<&'a StringArray>,
+    status_code: Option<&'a StringArray>,
+    status_message: Option<&'a StringArray>,
+    attributes: Option<&'a StringArray>,
+    events: Option<&'a StringArray>,
+    links: Option<&'a StringArray>,
+    resource_attributes: Option<&'a StringArray>,
+    scope_name: Option<&'a StringArray>,
+    scope_version: Option<&'a StringArray>,
+    /// Every other column the mapping can read, which becomes an attribute
+    /// named for it.
+    rest: Vec<(&'a str, ColumnReader<'a>)>,
+}
+
+impl<'a> TraceColumns<'a> {
+    /// Find every canonical column of `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when a canonical column holds a
+    /// type its meaning cannot be read from: a text column that is not Utf8,
+    /// or a time or flags column that is not a number or a timestamp.
+    fn read(batch: &'a RecordBatch) -> Result<Self, SaciError> {
+        let mut columns = Self::default();
+        for (index, field) in batch.schema_ref().fields().iter().enumerate() {
+            let name = field.name().as_str();
+            let text = || text_column(SINK_WHAT, batch, index);
+            let number = || number_column(SINK_WHAT, batch, index);
+            match name {
+                column::FLAGS => columns.flags = Some(number()?),
+                column::START_TIMESTAMP => columns.start_timestamp = Some(number()?),
+                column::END_TIMESTAMP => columns.end_timestamp = Some(number()?),
+                column::TRACE_ID => columns.trace_id = Some(text()?),
+                column::SPAN_ID => columns.span_id = Some(text()?),
+                column::PARENT_SPAN_ID => columns.parent_span_id = Some(text()?),
+                column::TRACE_STATE => columns.trace_state = Some(text()?),
+                column::NAME => columns.name = Some(text()?),
+                column::KIND => columns.kind = Some(text()?),
+                column::STATUS_CODE => columns.status_code = Some(text()?),
+                column::STATUS_MESSAGE => columns.status_message = Some(text()?),
+                column::ATTRIBUTES => columns.attributes = Some(text()?),
+                column::EVENTS => columns.events = Some(text()?),
+                column::LINKS => columns.links = Some(text()?),
+                column::RESOURCE_ATTRIBUTES => columns.resource_attributes = Some(text()?),
+                column::SCOPE_NAME => columns.scope_name = Some(text()?),
+                column::SCOPE_VERSION => columns.scope_version = Some(text()?),
+                _ => {
+                    if let Some(reader) = ColumnReader::new(batch.column(index).as_ref()) {
+                        columns.rest.push((name, reader));
+                    }
+                }
+            }
+        }
+        Ok(columns)
+    }
+}
+
 /// Convert a [`RecordBatch`] into an [`ExportTraceServiceRequest`].
 ///
 /// Any column not matching the canonical span column names is attached as a
@@ -477,188 +607,118 @@ fn synthetic_span_id(row: usize) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// Returns [`SaciError::Generic`] if IDs, `kind`, `status_code`, `attributes`,
-/// `events`, `links`, or `resource_attributes` hold invalid values.
+/// Returns [`SaciError::Configuration`] if a canonical column has a type its
+/// meaning cannot be read from, and [`SaciError::Generic`] if IDs, `kind`,
+/// `status_code`, `attributes`, `events`, `links`, or `resource_attributes`
+/// hold invalid values.
 pub fn record_batch_to_trace_request(
     batch: &RecordBatch,
     service_name: Option<&str>,
 ) -> Result<ExportTraceServiceRequest, SaciError> {
     let fallback_ts = now_unix_nanos();
-    let schema = batch.schema();
-    type SpanGroup = (
-        String,
-        Vec<KeyValue>,
-        String,
-        Option<InstrumentationScope>,
-        Vec<Span>,
-    );
-    let mut grouped: Vec<SpanGroup> = Vec::new();
+    let columns = TraceColumns::read(batch)?;
+    let mut grouped: Grouped<Span> = Grouped::new();
 
     for row in 0..batch.num_rows() {
-        let mut trace_id: Option<Vec<u8>> = None;
-        let mut span_id: Option<Vec<u8>> = None;
-        let mut parent_span_id = Vec::new();
-        let mut trace_state = String::new();
-        let mut span_name = "saci_span".to_string();
-        let mut kind = SpanKind::Internal as i32;
-        let mut start_timestamp = fallback_ts;
-        let mut end_timestamp = fallback_ts;
-        let mut status_code = StatusCode::Unset as i32;
-        let mut status_message = String::new();
-        let mut attr_map = Map::new();
-        let mut extra_attrs: Vec<KeyValue> = Vec::new();
-        let mut events: Vec<Event> = Vec::new();
-        let mut links: Vec<Link> = Vec::new();
-        let mut res_attrs: Vec<KeyValue> = Vec::new();
-        let mut scope_name = String::new();
-        let mut scope_version = String::new();
+        let trace_id = match text_at(columns.trace_id, row) {
+            Some(text) => parse_hex_id(SINK_WHAT, column::TRACE_ID, row, text, 16)?,
+            None => Vec::new(),
+        };
+        let span_id = match text_at(columns.span_id, row) {
+            Some(text) => parse_hex_id(SINK_WHAT, column::SPAN_ID, row, text, 8)?,
+            None => Vec::new(),
+        };
+        let parent_span_id = match text_at(columns.parent_span_id, row) {
+            Some(text) => parse_hex_id(SINK_WHAT, column::PARENT_SPAN_ID, row, text, 8)?,
+            None => Vec::new(),
+        };
+        let kind = match text_at(columns.kind, row) {
+            Some(text) => str_to_kind(text)?,
+            None => SpanKind::Internal as i32,
+        };
+        let status_code = match text_at(columns.status_code, row) {
+            Some(text) => str_to_status_code(text)?,
+            None => StatusCode::Unset as i32,
+        };
+        let status_message = text_at(columns.status_message, row)
+            .unwrap_or_default()
+            .to_string();
+        let start_timestamp = columns
+            .start_timestamp
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(fallback_ts);
+        let end_timestamp = columns
+            .end_timestamp
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(fallback_ts);
+        let flags = columns
+            .flags
+            .as_ref()
+            .and_then(|reader| reader.unsigned(row))
+            .unwrap_or(0) as u32;
+        let events = match text_at(columns.events, row) {
+            Some(text) => json_to_events(row, text)?,
+            None => Vec::new(),
+        };
+        let links = match text_at(columns.links, row) {
+            Some(text) => json_to_links(row, text)?,
+            None => Vec::new(),
+        };
 
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let name = field.name().as_str();
-            let Some(cell) = cell_at(batch, col_idx, row) else {
-                continue;
-            };
-            if matches!(cell, Cell::Null) {
-                continue;
-            }
-            if is_canonical_trace_col(name) {
-                match name {
-                    column::TRACE_ID => {
-                        if let Cell::Text(s) = cell {
-                            let bytes = parse_hex_id(SINK_WHAT, name, row, &s, 16)?;
-                            if !bytes.is_empty() {
-                                trace_id = Some(bytes);
-                            }
-                        }
-                    }
-                    column::SPAN_ID => {
-                        if let Cell::Text(s) = cell {
-                            let bytes = parse_hex_id(SINK_WHAT, name, row, &s, 8)?;
-                            if !bytes.is_empty() {
-                                span_id = Some(bytes);
-                            }
-                        }
-                    }
-                    column::PARENT_SPAN_ID => {
-                        if let Cell::Text(s) = cell {
-                            parent_span_id = parse_hex_id(SINK_WHAT, name, row, &s, 8)?;
-                        }
-                    }
-                    column::TRACE_STATE => {
-                        if let Cell::Text(s) = cell {
-                            trace_state = s;
-                        }
-                    }
-                    column::NAME => {
-                        if let Cell::Text(s) = cell {
-                            span_name = s;
-                        }
-                    }
-                    column::KIND => {
-                        if let Cell::Text(s) = cell {
-                            kind = str_to_kind(&s)?;
-                        }
-                    }
-                    column::START_TIMESTAMP => {
-                        if let Some(ts) = u64_of(&cell) {
-                            start_timestamp = ts;
-                        }
-                    }
-                    column::END_TIMESTAMP => {
-                        if let Some(ts) = u64_of(&cell) {
-                            end_timestamp = ts;
-                        }
-                    }
-                    column::STATUS_CODE => {
-                        if let Cell::Text(s) = cell {
-                            status_code = str_to_status_code(&s)?;
-                        }
-                    }
-                    column::STATUS_MESSAGE => {
-                        if let Cell::Text(s) = cell {
-                            status_message = s;
-                        }
-                    }
-                    column::ATTRIBUTES => {
-                        if let Cell::Text(s) = cell {
-                            let parsed = parse_object(SINK_WHAT, name, &s)?;
-                            for (k, v) in parsed {
-                                attr_map.insert(k, v);
-                            }
-                        }
-                    }
-                    column::EVENTS => {
-                        if let Cell::Text(s) = cell {
-                            events = json_to_events(row, &s)?;
-                        }
-                    }
-                    column::LINKS => {
-                        if let Cell::Text(s) = cell {
-                            links = json_to_links(row, &s)?;
-                        }
-                    }
-                    column::RESOURCE_ATTRIBUTES => {
-                        if let Cell::Text(s) = cell {
-                            let parsed = parse_object(SINK_WHAT, name, &s)?;
-                            res_attrs = json_into_attributes(&parsed);
-                        }
-                    }
-                    column::SCOPE_NAME => {
-                        if let Cell::Text(s) = cell {
-                            scope_name = s;
-                        }
-                    }
-                    column::SCOPE_VERSION => {
-                        if let Cell::Text(s) = cell {
-                            scope_version = s;
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                extra_attrs.push(KeyValue {
-                    key: name.to_string(),
-                    value: Some(json_to_any_value(&cell_to_json(&cell))),
+        let mut attr_map = match text_at(columns.attributes, row) {
+            Some(text) => parse_object_at(SINK_WHAT, row, column::ATTRIBUTES, text)?,
+            None => Map::new(),
+        };
+        let embedded_scope = take_scope(SINK_WHAT, row, &mut attr_map)?;
+        let mut attributes = json_into_attribute_list(attr_map);
+        for (name, reader) in &columns.rest {
+            let cell = reader.cell(row);
+            if cell != Cell::Null && !attributes.iter().any(|existing| existing.key == *name) {
+                attributes.push(KeyValue {
+                    key: (*name).to_string(),
+                    value: Some(json_into_any_value(cell_into_json(cell))),
                     key_strindex: 0,
                 });
             }
         }
+        finite_attributes_at(row, column::ATTRIBUTES, &attributes)?;
 
-        let mut attributes = json_into_attributes(&attr_map);
-        for kv in extra_attrs {
-            if !attributes.iter().any(|existing| existing.key == kv.key) {
-                attributes.push(kv);
+        let raw_resource = text_at(columns.resource_attributes, row);
+        let resource = grouped.resource(raw_resource, || {
+            let mut attributes = match raw_resource {
+                Some(text) => json_into_attribute_list(parse_object_at(
+                    SINK_WHAT,
+                    row,
+                    column::RESOURCE_ATTRIBUTES,
+                    text,
+                )?),
+                None => Vec::new(),
+            };
+            if let Some(service) = service_name
+                && !attributes.iter().any(|kv| kv.key == "service.name")
+            {
+                attributes.push(service_name_attribute(service));
             }
-        }
-        if let Some(svc) = service_name
-            && !res_attrs.iter().any(|kv| kv.key == "service.name")
-        {
-            res_attrs.push(KeyValue {
-                key: "service.name".to_string(),
-                value: Some(AnyValue {
-                    value: Some(any_value::Value::StringValue(svc.to_string())),
-                }),
-                key_strindex: 0,
-            });
-        }
-        crate::connector::otlp::schema::finite_attributes(
-            &format!("row {row}'s attributes"),
-            &attributes,
-        )?;
-        crate::connector::otlp::schema::finite_attributes(
-            &format!("row {row}'s resource_attributes"),
-            &res_attrs,
-        )?;
-        let scope = if scope_name.is_empty() && scope_version.is_empty() {
-            None
-        } else {
-            Some(InstrumentationScope {
-                name: scope_name,
-                version: scope_version,
-                attributes: Vec::new(),
-                dropped_attributes_count: 0,
-            })
+            finite_attributes_at(row, column::RESOURCE_ATTRIBUTES, &attributes)?;
+            Ok(attributes)
+        })?;
+
+        // The columns say what a scope is called; the attributes the source
+        // carried under `otel.scope` fill in what they leave out.
+        let (embedded_name, embedded_version, scope_attributes) = match embedded_scope {
+            Some(scope) => (scope.name, scope.version, scope.attributes),
+            None => (String::new(), String::new(), Vec::new()),
         };
+        let scope_name = text_at(columns.scope_name, row)
+            .and_then(non_empty)
+            .unwrap_or(&embedded_name);
+        let scope_version = text_at(columns.scope_version, row)
+            .and_then(non_empty)
+            .unwrap_or(&embedded_version);
+        let scope = grouped.scope(resource, scope_name, scope_version, scope_attributes);
+
         let status = if status_code == StatusCode::Unset as i32 && status_message.is_empty() {
             None
         } else {
@@ -667,65 +727,63 @@ pub fn record_batch_to_trace_request(
                 code: status_code,
             })
         };
-        let r_key = attributes_key(&res_attrs);
-        let s_key = scope_key(&scope);
-        let span = Span {
-            trace_id: trace_id.unwrap_or_else(|| synthetic_trace_id(fallback_ts, row)),
-            span_id: span_id.unwrap_or_else(|| synthetic_span_id(row)),
-            trace_state,
-            parent_span_id,
-            flags: 0,
-            name: span_name,
-            kind,
-            start_time_unix_nano: start_timestamp,
-            end_time_unix_nano: end_timestamp.max(start_timestamp),
-            attributes,
-            dropped_attributes_count: 0,
-            events,
-            dropped_events_count: 0,
-            links,
-            dropped_links_count: 0,
-            status,
-        };
-        if let Some(entry) = grouped
-            .iter_mut()
-            .find(|(rk, _, sk, _, _)| rk == &r_key && sk == &s_key)
-        {
-            entry.4.push(span);
-        } else {
-            grouped.push((r_key, res_attrs, s_key, scope, vec![span]));
-        }
-    }
-
-    let mut resource_spans: Vec<ResourceSpans> = Vec::new();
-    for (r_key, res_attrs, _, scope, spans) in grouped {
-        let scope_entry = ScopeSpans {
+        grouped.push(
+            resource,
             scope,
-            spans,
-            schema_url: String::new(),
-        };
-        if let Some(rs) = resource_spans.iter_mut().find(|rs| {
-            let attrs = rs
-                .resource
-                .as_ref()
-                .map(|r| r.attributes.as_slice())
-                .unwrap_or(&[]);
-            attributes_key(attrs) == r_key
-        }) {
-            rs.scope_spans.push(scope_entry);
-        } else {
-            resource_spans.push(ResourceSpans {
-                resource: Some(Resource {
-                    attributes: res_attrs,
-                    dropped_attributes_count: 0,
-                    entity_refs: Vec::new(),
-                }),
-                scope_spans: vec![scope_entry],
-                schema_url: String::new(),
-            });
-        }
+            Span {
+                trace_id: if trace_id.is_empty() {
+                    synthetic_trace_id(fallback_ts, row)
+                } else {
+                    trace_id
+                },
+                span_id: if span_id.is_empty() {
+                    synthetic_span_id(row)
+                } else {
+                    span_id
+                },
+                trace_state: text_at(columns.trace_state, row)
+                    .unwrap_or_default()
+                    .to_string(),
+                parent_span_id,
+                flags,
+                name: text_at(columns.name, row)
+                    .unwrap_or("saci_span")
+                    .to_string(),
+                kind,
+                start_time_unix_nano: start_timestamp,
+                end_time_unix_nano: end_timestamp.max(start_timestamp),
+                attributes,
+                dropped_attributes_count: 0,
+                events,
+                dropped_events_count: 0,
+                links,
+                dropped_links_count: 0,
+                status,
+            },
+        );
     }
 
+    let resource_spans = grouped
+        .into_resources()
+        .into_iter()
+        .map(|resource| ResourceSpans {
+            resource: Some(Resource {
+                attributes: resource.attributes,
+                dropped_attributes_count: 0,
+                entity_refs: Vec::new(),
+            }),
+            scope_spans: resource
+                .scopes
+                .into_iter()
+                .map(|scope| ScopeSpans {
+                    scope: scope.scope,
+                    spans: scope.records,
+                    schema_url: String::new(),
+                })
+                .collect(),
+            schema_url: String::new(),
+        })
+        .collect();
     Ok(ExportTraceServiceRequest { resource_spans })
 }
 
@@ -800,16 +858,19 @@ pub fn encode_traces_response(
 }
 
 fn traces_decoder() -> Arc<DecodeSignalFn> {
-    Arc::new(|what, encoding, body, target| {
+    Arc::new(|what, encoding, body, schema| {
         let request = decode_traces(encoding, what, body)?;
-        let batch = trace_request_to_record_batch(&request, target)?;
+        let (batch, rejected) = traces_onto(&request, schema)?;
         let encoded = encode_traces_response(
             encoding,
             &ExportTraceServiceResponse {
-                partial_success: None,
+                partial_success: rejected.as_ref().map(|rejected| ExportTracePartialSuccess {
+                    rejected_spans: rejected.count as i64,
+                    error_message: rejected.reason.clone(),
+                }),
             },
         )?;
-        Ok((batch, encoded, None))
+        Ok((batch, encoded, rejected))
     })
 }
 
@@ -967,7 +1028,8 @@ impl Connector for OtlpTracesConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int64Array, StringArray, UInt64Array};
+    use arrow_array::{Array as _, Int64Array, StringArray, UInt64Array};
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, any_value};
 
     #[test]
     fn canonical_traces_round_trip_protobuf_and_json() {
@@ -979,6 +1041,7 @@ mod tests {
                 Arc::new(StringArray::from(vec!["0123456789abcdef"])),
                 Arc::new(StringArray::from(vec![Some("fedcba9876543210")])),
                 Arc::new(StringArray::from(vec![Some("congo=t61rcWkgMzE")])),
+                Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
                 Arc::new(StringArray::from(vec!["GET /orders"])),
                 Arc::new(StringArray::from(vec!["server"])),
                 Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
@@ -1080,6 +1143,7 @@ mod tests {
                 Arc::new(StringArray::from(vec!["0123456789abcdef"])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
                 Arc::new(StringArray::from(vec!["db.query"])),
                 Arc::new(StringArray::from(vec!["client"])),
                 Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
@@ -1146,5 +1210,163 @@ mod tests {
         )
         .unwrap();
         assert!(record_batch_to_trace_request(&inf_attr, None).is_err());
+    }
+
+    fn string_value(text: &str) -> AnyValue {
+        AnyValue {
+            value: Some(any_value::Value::StringValue(text.to_string())),
+        }
+    }
+
+    fn span(trace_id: Vec<u8>, span_id: Vec<u8>, name: &str) -> Span {
+        Span {
+            trace_id,
+            span_id,
+            name: name.to_string(),
+            start_time_unix_nano: 1,
+            end_time_unix_nano: 2,
+            ..Default::default()
+        }
+    }
+
+    fn trace_request(
+        spans: Vec<Span>,
+        scope: Option<InstrumentationScope>,
+    ) -> ExportTraceServiceRequest {
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: None,
+                scope_spans: vec![ScopeSpans {
+                    scope,
+                    spans,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+    }
+
+    fn text<'a>(batch: &'a RecordBatch, name: &str) -> &'a StringArray {
+        batch
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("the batch has a '{name}' column"))
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("a Utf8 column")
+    }
+
+    /// A span with an id the sink would refuse is dropped at the source, so
+    /// one such span cannot make an otlp-traces forward fail for its batch.
+    #[test]
+    fn a_span_with_an_id_of_the_wrong_length_is_skipped_and_the_rest_forward() {
+        let request = trace_request(
+            vec![
+                span(vec![1; 8], vec![2; 8], "bad trace id"),
+                span(vec![1; 16], vec![2; 4], "bad span id"),
+                span(vec![1; 16], vec![2; 8], "good"),
+            ],
+            None,
+        );
+        let batch = trace_request_to_record_batch(&request, None).expect("to batch");
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(text(&batch, column::NAME).value(0), "good");
+        record_batch_to_trace_request(&batch, None).expect("the batch forwards");
+    }
+
+    #[test]
+    fn a_link_with_an_id_of_the_wrong_length_is_skipped() {
+        let link = |trace_id: Vec<u8>| Link {
+            trace_id,
+            span_id: vec![3; 8],
+            ..Default::default()
+        };
+        let mut with_links = span(vec![1; 16], vec![2; 8], "linked");
+        with_links.links = vec![link(vec![9; 12]), link(vec![9; 16])];
+        let batch = trace_request_to_record_batch(&trace_request(vec![with_links], None), None)
+            .expect("to batch");
+        let links = text(&batch, column::LINKS).value(0);
+        assert_eq!(links.matches("trace_id").count(), 1, "{links}");
+        record_batch_to_trace_request(&batch, None).expect("the batch forwards");
+    }
+
+    #[test]
+    fn span_flags_and_scope_attributes_survive_the_round_trip() {
+        let scope = InstrumentationScope {
+            name: "saci-http".to_string(),
+            version: "0.3.1".to_string(),
+            attributes: vec![KeyValue {
+                key: "lib.flavor".to_string(),
+                value: Some(string_value("strict")),
+                key_strindex: 0,
+            }],
+            dropped_attributes_count: 0,
+        };
+        let mut flagged = span(vec![1; 16], vec![2; 8], "flagged");
+        flagged.flags = 0x301;
+        let batch =
+            trace_request_to_record_batch(&trace_request(vec![flagged], Some(scope.clone())), None)
+                .expect("to batch");
+        let flags = batch
+            .column_by_name("flags")
+            .expect("the traces schema carries span flags")
+            .as_any()
+            .downcast_ref::<arrow_array::UInt32Array>()
+            .expect("flags are UInt32");
+        assert_eq!(flags.value(0), 0x301);
+
+        let forwarded = record_batch_to_trace_request(&batch, None).expect("forwards");
+        let scope_spans = &forwarded.resource_spans[0].scope_spans[0];
+        assert_eq!(scope_spans.spans[0].flags, 0x301);
+        assert_eq!(scope_spans.scope.as_ref(), Some(&scope));
+        assert_eq!(
+            scope_spans.spans[0].attributes.len(),
+            0,
+            "the scope key is not left behind as a span attribute"
+        );
+    }
+
+    /// `kind` and `status_code` as integers used to become `internal` and
+    /// `unset` without a word, and binary ids exported synthetic ones.
+    #[test]
+    fn a_canonical_column_of_the_wrong_type_is_refused() {
+        let kind_as_int = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                column::KIND,
+                DataType::Int32,
+                true,
+            )])),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![2]))],
+        )
+        .expect("batch");
+        let error = record_batch_to_trace_request(&kind_as_int, None)
+            .expect_err("a kind that is not text is refused");
+        assert_eq!(error.category(), "configuration", "{error}");
+        assert!(error.to_string().contains("kind"), "{error}");
+
+        let id_as_binary = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                column::TRACE_ID,
+                DataType::Binary,
+                true,
+            )])),
+            vec![Arc::new(arrow_array::BinaryArray::from_vec(vec![
+                &[1u8; 16],
+            ]))],
+        )
+        .expect("batch");
+        let error = record_batch_to_trace_request(&id_as_binary, None)
+            .expect_err("a binary id is refused rather than replaced by a synthetic one");
+        assert_eq!(error.category(), "configuration", "{error}");
+    }
+
+    #[test]
+    fn a_declared_column_a_request_leaves_empty_names_the_traces_connector() {
+        let declared = Schema::new(vec![Field::new("required_tag", DataType::Utf8, false)]);
+        let request = trace_request(vec![span(vec![1; 16], vec![2; 8], "op")], None);
+        let error = trace_request_to_record_batch(&request, Some(&declared))
+            .expect_err("the declared column has no value");
+        let message = error.to_string();
+        assert!(message.contains("OtlpTracesSource"), "{message}");
+        assert!(!message.contains("OtlpMetricsSource"), "{message}");
     }
 }

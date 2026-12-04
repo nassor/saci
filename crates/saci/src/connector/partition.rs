@@ -1,38 +1,80 @@
 //! Data-driven Hive partitioning, path extraction, and predicate pruning.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
-    new_null_array,
+    Array, ArrayRef, BooleanArray, RecordBatch, StringArray, UInt32Array, new_null_array,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{CastOptions, cast_with_options};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::take::take_record_batch;
 
+use crate::connector::table_format::{ColumnStats, StatValue};
 use crate::error::SaciError;
 use crate::operators::expr::{BinaryOp, Expr, ScalarValue, UnaryOp};
 
 /// Sentinel value written in Hive partition paths when a partition column is `NULL`.
 pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// Percent-encode Hive partition values so `/`, `=`, `%`, and newlines cannot corrupt paths.
+/// Percent-encode a Hive partition value so it is one safe path segment on every
+/// platform: control characters, `%`, the path separators `/` and `\`, `=`, and
+/// the characters Windows reserves or Spark escapes (`" # ' * : < > ? [ ] ^ { |`)
+/// become `%XX`. A trailing `.` or space, which Windows drops from a name, becomes
+/// `%2E` or `%20`.
 #[must_use]
 pub fn encode_hive_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '/' => out.push_str("%2F"),
-            '=' => out.push_str("%3D"),
-            '\n' => out.push_str("%0A"),
-            '\r' => out.push_str("%0D"),
-            _ => out.push(ch),
+    push_hive_value(&mut out, raw);
+    out
+}
+
+/// Append the encoded form of `raw` to `out`.
+fn push_hive_value(out: &mut String, raw: &str) {
+    let (body, tail) = match raw.as_bytes().last() {
+        Some(b'.' | b' ') => raw.split_at(raw.len() - 1),
+        _ => (raw, ""),
+    };
+    for ch in body.chars() {
+        if needs_escape(ch) {
+            let _ = write!(out, "%{:02X}", ch as u32);
+        } else {
+            out.push(ch);
         }
     }
-    out
+    match tail {
+        "." => out.push_str("%2E"),
+        " " => out.push_str("%20"),
+        _ => {}
+    }
+}
+
+fn needs_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        '\0'..='\x1f'
+            | '\x7f'
+            | '"'
+            | '#'
+            | '%'
+            | '\''
+            | '*'
+            | '/'
+            | ':'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '\\'
+            | '['
+            | ']'
+            | '^'
+            | '{'
+            | '|'
+    )
 }
 
 fn decode_hive_value(encoded: &str) -> String {
@@ -120,28 +162,45 @@ pub fn split_batch_by_partitions(
     type PartitionGroup = (String, Vec<(String, Option<String>)>, Vec<u32>);
     let mut groups: Vec<PartitionGroup> = Vec::new();
     let mut group_lookup: HashMap<String, usize> = HashMap::new();
+    // One key and one value buffer serve every row. A group's directory and
+    // pairs are built once, when its first row shows up.
+    let mut key = String::new();
+    let mut val = String::new();
 
     for row in 0..batch.num_rows() {
-        let mut dir_parts = Vec::with_capacity(formatters.len());
-        let mut pairs = Vec::with_capacity(formatters.len());
-        for (name, col, fmt) in &formatters {
+        key.clear();
+        for (_, col, fmt) in &formatters {
             if col.is_null(row) {
-                dir_parts.push(format!("{name}={HIVE_DEFAULT_PARTITION}"));
-                pairs.push(((*name).to_string(), None));
+                key.push_str("N;");
             } else {
-                let val = fmt.value(row).to_string();
-                dir_parts.push(format!("{name}={}", encode_hive_value(&val)));
-                pairs.push(((*name).to_string(), Some(val)));
+                val.clear();
+                let _ = write!(val, "{}", fmt.value(row));
+                let _ = write!(key, "V{}:{val};", val.len());
             }
         }
-        let dir = dir_parts.join("/");
-        if let Some(&idx) = group_lookup.get(&dir) {
+        if let Some(&idx) = group_lookup.get(key.as_str()) {
             groups[idx].2.push(row as u32);
-        } else {
-            let idx = groups.len();
-            group_lookup.insert(dir.clone(), idx);
-            groups.push((dir, pairs, vec![row as u32]));
+            continue;
         }
+        let mut dir = String::new();
+        let mut pairs = Vec::with_capacity(formatters.len());
+        for (name, col, fmt) in &formatters {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(name);
+            dir.push('=');
+            if col.is_null(row) {
+                dir.push_str(HIVE_DEFAULT_PARTITION);
+                pairs.push(((*name).to_string(), None));
+            } else {
+                let text = fmt.value(row).to_string();
+                push_hive_value(&mut dir, &text);
+                pairs.push(((*name).to_string(), Some(text)));
+            }
+        }
+        group_lookup.insert(key.clone(), groups.len());
+        groups.push((dir, pairs, vec![row as u32]));
     }
 
     let mut out = Vec::with_capacity(groups.len());
@@ -231,8 +290,7 @@ pub fn resolve_partitioned_csv_schema(
 /// `=` with a non-empty column name are parsed.
 #[must_use]
 pub fn extract_hive_partitions(relative_path: &str) -> Vec<(String, Option<String>)> {
-    let normalized = relative_path.replace('\\', "/");
-    let mut segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let mut segments: Vec<&str> = relative_path.split('/').filter(|s| !s.is_empty()).collect();
     if !segments.is_empty() {
         segments.pop();
     }
@@ -252,7 +310,7 @@ pub fn extract_hive_partitions(relative_path: &str) -> Vec<(String, Option<Strin
     out
 }
 
-fn synth_partition_column(
+pub(crate) fn synth_partition_column(
     name: &str,
     val: Option<&str>,
     target_type: &DataType,
@@ -462,22 +520,16 @@ pub fn strip_partition_columns(
         .map_err(|e| SaciError::generic(format!("strip partition columns: {e}")))
 }
 
-/// Returns `true` when `rel_path` belongs to lakehouse metadata (`_delta_log/`,
-/// `metadata/`) or common storage marker files (`_SUCCESS`, `_last_checkpoint`,
-/// `.DS_Store`).
+/// Returns `true` when a segment of `rel_path` is hidden by the Hadoop and Spark
+/// convention: it starts with `.` (`.DS_Store`, a `.tmp` leftover) or with `_`
+/// and carries no `=` (`_delta_log/`, `_SUCCESS`, `_last_checkpoint`). A Hive
+/// directory such as `_region=eu` is a partition and is kept.
 #[must_use]
 pub fn is_ignorable_storage_artifact(rel_path: &str) -> bool {
-    let normalized = rel_path.replace('\\', "/");
-    let mut parts = normalized.split('/').filter(|s| !s.is_empty()).peekable();
-    while let Some(seg) = parts.next() {
-        if parts.peek().is_some() && (seg == "_delta_log" || seg == "metadata") {
-            return true;
-        }
-        if parts.peek().is_none() && matches!(seg, "_SUCCESS" | "_last_checkpoint" | ".DS_Store") {
-            return true;
-        }
-    }
-    false
+    rel_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .any(|seg| seg.starts_with('.') || (seg.starts_with('_') && !seg.contains('=')))
 }
 
 /// SQL predicate used for Hive partition pruning and lakehouse file stats pruning.
@@ -512,8 +564,8 @@ impl PartitionFilter {
             .collect();
 
         for conjunct in split_conjuncts(&self.expr) {
-            let cols = referenced_columns(conjunct);
-            if !cols.iter().all(|c| part_map.contains_key(c)) {
+            let cols = conjunct.referenced_columns();
+            if !cols.iter().all(|c| part_map.contains_key(c.as_str())) {
                 continue;
             }
             if !eval_conjunct_on_row(conjunct, &cols, &part_map, schema_hint)? {
@@ -523,20 +575,46 @@ impl PartitionFilter {
         Ok(true)
     }
 
-    /// Prune using both Hive `partitions` and per-file `min_values` / `max_values`
-    /// statistics (as stored by Delta Lake or Iceberg).
+    /// Prune using both Hive `partitions` and per-file column bounds as typed by
+    /// the table format: `lower` and `upper` hold the minimum and maximum of each
+    /// column that has them.
+    ///
+    /// A bound is compared only with a literal of the same kind: an integer
+    /// bound with an integer literal, a float or decimal bound with a numeric
+    /// literal, a string bound with a string literal, and, for a date or
+    /// timestamp column, an integer bound with a string literal parsed to the
+    /// column's type. Any other pair cannot prune.
     pub fn matches_stats(
         &self,
         partitions: &[(String, Option<String>)],
-        min_values: &BTreeMap<String, serde_json::Value>,
-        max_values: &BTreeMap<String, serde_json::Value>,
+        lower: &BTreeMap<String, StatValue>,
+        upper: &BTreeMap<String, StatValue>,
+        schema_hint: Option<&Schema>,
+    ) -> Result<bool, SaciError> {
+        self.matches_bounds(partitions, &StatMaps { lower, upper }, schema_hint)
+    }
+
+    /// [`matches_stats`](Self::matches_stats) over a file's own column statistics.
+    pub fn matches_columns(
+        &self,
+        partitions: &[(String, Option<String>)],
+        columns: &BTreeMap<String, ColumnStats>,
+        schema_hint: Option<&Schema>,
+    ) -> Result<bool, SaciError> {
+        self.matches_bounds(partitions, &ColumnBounds(columns), schema_hint)
+    }
+
+    fn matches_bounds(
+        &self,
+        partitions: &[(String, Option<String>)],
+        bounds: &dyn Bounds,
         schema_hint: Option<&Schema>,
     ) -> Result<bool, SaciError> {
         if !self.matches(partitions, schema_hint)? {
             return Ok(false);
         }
         for conjunct in split_conjuncts(&self.expr) {
-            if !check_stats_conjunct(conjunct, min_values, max_values) {
+            if !check_stats_conjunct(conjunct, bounds, schema_hint) {
                 return Ok(false);
             }
         }
@@ -559,70 +637,16 @@ fn split_conjuncts(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-fn referenced_columns(expr: &Expr) -> Vec<&str> {
-    fn visit<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
-        match e {
-            Expr::Column(name) => {
-                if !out.contains(&name.as_str()) {
-                    out.push(name.as_str());
-                }
-            }
-            Expr::Literal(_) => {}
-            Expr::Binary { left, right, .. } => {
-                visit(left, out);
-                visit(right, out);
-            }
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => visit(expr, out),
-            Expr::Case {
-                operand,
-                when_then,
-                else_expr,
-            } => {
-                if let Some(op) = operand {
-                    visit(op, out);
-                }
-                for (w, t) in when_then {
-                    visit(w, out);
-                    visit(t, out);
-                }
-                if let Some(el) = else_expr {
-                    visit(el, out);
-                }
-            }
-            Expr::InList { expr, list, .. } => {
-                visit(expr, out);
-                for item in list {
-                    visit(item, out);
-                }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                visit(expr, out);
-                visit(low, out);
-                visit(high, out);
-            }
-            Expr::Call { args, .. } => {
-                for arg in args {
-                    visit(arg, out);
-                }
-            }
-        }
-    }
-    let mut cols = Vec::new();
-    visit(expr, &mut cols);
-    cols
-}
-
 fn eval_conjunct_on_row(
     conjunct: &Expr,
-    cols: &[&str],
+    cols: &[String],
     part_map: &HashMap<&str, Option<&str>>,
     schema_hint: Option<&Schema>,
 ) -> Result<bool, SaciError> {
     let mut fields = Vec::with_capacity(cols.len());
     let mut arrays = Vec::with_capacity(cols.len());
-    for &col in cols {
+    for col in cols {
+        let col = col.as_str();
         let raw_val = part_map.get(col).copied().flatten();
         let target_ty = schema_hint
             .and_then(|s| s.field_with_name(col).ok())
@@ -643,49 +667,35 @@ fn eval_conjunct_on_row(
     Ok(pred.len() == 1 && !pred.is_null(0) && pred.value(0))
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum StatVal {
-    Int(i128),
-    Num(f64),
-    Text(String),
-    Bool(bool),
+/// What the pruning check reads of one file or manifest: a lower and an upper
+/// bound per column.
+trait Bounds {
+    fn lower(&self, col: &str) -> Option<&StatValue>;
+    fn upper(&self, col: &str) -> Option<&StatValue>;
 }
 
-impl StatVal {
-    fn from_json(v: &serde_json::Value) -> Option<Self> {
-        match v {
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .map(i128::from)
-                .or_else(|| n.as_u64().map(i128::from))
-                .map(Self::Int)
-                .or_else(|| n.as_f64().map(Self::Num)),
-            serde_json::Value::String(s) => Some(Self::Text(s.clone())),
-            serde_json::Value::Bool(b) => Some(Self::Bool(*b)),
-            _ => None,
-        }
-    }
+struct StatMaps<'a> {
+    lower: &'a BTreeMap<String, StatValue>,
+    upper: &'a BTreeMap<String, StatValue>,
+}
 
-    fn from_scalar(s: &ScalarValue) -> Option<Self> {
-        match s {
-            ScalarValue::Int64(n) => Some(Self::Int(i128::from(*n))),
-            ScalarValue::Float64(n) => Some(Self::Num(*n)),
-            ScalarValue::Utf8(t) => Some(Self::Text(t.clone())),
-            ScalarValue::Bool(b) => Some(Self::Bool(*b)),
-            ScalarValue::Null => None,
-        }
+impl Bounds for StatMaps<'_> {
+    fn lower(&self, col: &str) -> Option<&StatValue> {
+        self.lower.get(col)
     }
+    fn upper(&self, col: &str) -> Option<&StatValue> {
+        self.upper.get(col)
+    }
+}
 
-    fn partial_cmp_same(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        match (self, other) {
-            (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
-            (Self::Int(a), Self::Num(b)) => (*a as f64).partial_cmp(b),
-            (Self::Num(a), Self::Int(b)) => a.partial_cmp(&(*b as f64)),
-            (Self::Num(a), Self::Num(b)) => a.partial_cmp(b),
-            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
-            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
-            _ => None,
-        }
+struct ColumnBounds<'a>(&'a BTreeMap<String, ColumnStats>);
+
+impl Bounds for ColumnBounds<'_> {
+    fn lower(&self, col: &str) -> Option<&StatValue> {
+        self.0.get(col)?.lower.as_ref()
+    }
+    fn upper(&self, col: &str) -> Option<&StatValue> {
+        self.0.get(col)?.upper.as_ref()
     }
 }
 
@@ -701,113 +711,158 @@ fn flip_op(op: BinaryOp) -> Option<BinaryOp> {
     }
 }
 
+/// Fractional-second digits (trailing zeros ignored) in a timestamp text, with
+/// any zone offset cut off first.
+fn fraction_digits(text: &str) -> usize {
+    let Some(colon) = text.find(':') else {
+        return 0;
+    };
+    let tail = &text[colon..];
+    let end = tail.find(['+', '-', 'Z', 'z']).unwrap_or(tail.len());
+    let Some(dot) = tail[..end].find('.') else {
+        return 0;
+    };
+    tail[dot + 1..end]
+        .trim_end_matches('0')
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count()
+}
+
+/// Parse `text` to the integer a Date32 or Timestamp column stores, with the
+/// text rules the expression evaluator applies to a string literal: a date
+/// carries no time part and a timestamp no digits finer than its unit, since
+/// Arrow's parser would silently drop either.
+fn text_to_int(text: &str, ty: &DataType) -> Option<i64> {
+    let text = text.trim();
+    let precision = match ty {
+        DataType::Date32 => {
+            if text.len() > 10 {
+                return None;
+            }
+            0
+        }
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => 0,
+            TimeUnit::Millisecond => 3,
+            TimeUnit::Microsecond => 6,
+            TimeUnit::Nanosecond => 9,
+        },
+        _ => return None,
+    };
+    if fraction_digits(text) > precision {
+        return None;
+    }
+    let one = StringArray::from(vec![Some(text)]);
+    let cast = cast_with_options(&one, ty, &CastOptions::default()).ok()?;
+    if cast.is_null(0) {
+        return None;
+    }
+    let wide = arrow_cast::cast(&cast, &DataType::Int64).ok()?;
+    wide.as_any()
+        .downcast_ref::<arrow_array::Int64Array>()
+        .map(|a| a.value(0))
+}
+
+/// Two floats compare only when they differ by more than rounding noise.
+fn cmp_f64_guarded(a: f64, b: f64) -> Option<Ordering> {
+    let guard = 1e-9 * a.abs().max(b.abs()).max(1.0);
+    if (a - b).abs() <= guard {
+        return None;
+    }
+    a.partial_cmp(&b)
+}
+
+/// 10^scale as an `i128`, `None` when it does not fit.
+fn pow10(scale: i8) -> Option<i128> {
+    u32::try_from(scale)
+        .ok()
+        .and_then(|s| 10i128.checked_pow(s))
+}
+
+fn cmp_decimal(stat: i128, lit: &ScalarValue, ty: Option<&DataType>) -> Option<Ordering> {
+    let Some(DataType::Decimal128(_, scale)) = ty else {
+        return None;
+    };
+    let unit = pow10(*scale)?;
+    match lit {
+        ScalarValue::Int64(n) => Some(stat.cmp(&i128::from(*n).checked_mul(unit)?)),
+        ScalarValue::Float64(x) => cmp_f64_guarded(stat as f64 / unit as f64, *x),
+        _ => None,
+    }
+}
+
+/// How the bound `stat` orders against `lit` on a column of type `ty`, or
+/// `None` when the pair does not compare.
+fn cmp_stat(stat: &StatValue, lit: &ScalarValue, ty: Option<&DataType>) -> Option<Ordering> {
+    match (stat, lit) {
+        (StatValue::Int(a), ScalarValue::Int64(b)) => Some(a.cmp(b)),
+        (StatValue::Int(a), ScalarValue::Utf8(text)) => text_to_int(text, ty?).map(|b| a.cmp(&b)),
+        (StatValue::Float(a), ScalarValue::Float64(b)) => a.partial_cmp(b),
+        (StatValue::Float(a), ScalarValue::Int64(b)) => {
+            const EXACT: i64 = 1 << 53;
+            (-EXACT..=EXACT)
+                .contains(b)
+                .then(|| a.partial_cmp(&(*b as f64)))
+                .flatten()
+        }
+        (StatValue::Decimal(a), _) => cmp_decimal(*a, lit, ty),
+        // Text bounds order lexically: right for a string column, wrong for a
+        // timestamp or date column that a foreign writer recorded as text.
+        (StatValue::Utf8(a), ScalarValue::Utf8(b))
+            if ty.is_none_or(|t| {
+                matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+            }) =>
+        {
+            Some(a.as_str().cmp(b.as_str()))
+        }
+        (StatValue::Bool(a), ScalarValue::Bool(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
 fn check_stats_range(
     col: &str,
     op: BinaryOp,
     lit: &ScalarValue,
-    min_values: &BTreeMap<String, serde_json::Value>,
-    max_values: &BTreeMap<String, serde_json::Value>,
+    bounds: &dyn Bounds,
+    schema_hint: Option<&Schema>,
 ) -> bool {
-    let Some(target) = StatVal::from_scalar(lit) else {
-        return true;
+    let ty = schema_hint
+        .and_then(|s| s.field_with_name(col).ok())
+        .map(Field::data_type);
+    // How each bound sits against the literal.
+    let lower = bounds.lower(col).and_then(|s| cmp_stat(s, lit, ty));
+    let upper = bounds.upper(col).and_then(|s| cmp_stat(s, lit, ty));
+    use Ordering::{Equal, Greater, Less};
+    let prune = match op {
+        // The literal lies outside [lower, upper].
+        BinaryOp::Eq => lower == Some(Greater) || upper == Some(Less),
+        // Every value equals the literal.
+        BinaryOp::Ne => lower == Some(Equal) && upper == Some(Equal),
+        // No value exceeds the literal.
+        BinaryOp::Gt => matches!(upper, Some(Less | Equal)),
+        BinaryOp::Ge => upper == Some(Less),
+        // No value is below the literal.
+        BinaryOp::Lt => matches!(lower, Some(Greater | Equal)),
+        BinaryOp::Le => lower == Some(Greater),
+        _ => false,
     };
-    let min = min_values.get(col).and_then(StatVal::from_json);
-    let max = max_values.get(col).and_then(StatVal::from_json);
-    match op {
-        BinaryOp::Eq => {
-            if let Some(min_v) = &min
-                && matches!(
-                    target.partial_cmp_same(min_v),
-                    Some(std::cmp::Ordering::Less)
-                )
-            {
-                return false;
-            }
-            if let Some(max_v) = &max
-                && matches!(
-                    target.partial_cmp_same(max_v),
-                    Some(std::cmp::Ordering::Greater)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        BinaryOp::Ne => {
-            if let (Some(min_v), Some(max_v)) = (&min, &max)
-                && matches!(
-                    target.partial_cmp_same(min_v),
-                    Some(std::cmp::Ordering::Equal)
-                )
-                && matches!(
-                    target.partial_cmp_same(max_v),
-                    Some(std::cmp::Ordering::Equal)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        BinaryOp::Gt => {
-            if let Some(max_v) = &max
-                && !matches!(
-                    max_v.partial_cmp_same(&target),
-                    Some(std::cmp::Ordering::Greater)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        BinaryOp::Ge => {
-            if let Some(max_v) = &max
-                && matches!(
-                    max_v.partial_cmp_same(&target),
-                    Some(std::cmp::Ordering::Less)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        BinaryOp::Lt => {
-            if let Some(min_v) = &min
-                && !matches!(
-                    min_v.partial_cmp_same(&target),
-                    Some(std::cmp::Ordering::Less)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        BinaryOp::Le => {
-            if let Some(min_v) = &min
-                && matches!(
-                    min_v.partial_cmp_same(&target),
-                    Some(std::cmp::Ordering::Greater)
-                )
-            {
-                return false;
-            }
-            true
-        }
-        _ => true,
-    }
+    !prune
 }
 
 fn check_stats_conjunct(
     conjunct: &Expr,
-    min_values: &BTreeMap<String, serde_json::Value>,
-    max_values: &BTreeMap<String, serde_json::Value>,
+    bounds: &dyn Bounds,
+    schema_hint: Option<&Schema>,
 ) -> bool {
     match conjunct {
         Expr::Binary { left, op, right } => match (left.as_ref(), right.as_ref()) {
             (Expr::Column(col), Expr::Literal(lit)) => {
-                check_stats_range(col, *op, lit, min_values, max_values)
+                check_stats_range(col, *op, lit, bounds, schema_hint)
             }
             (Expr::Literal(lit), Expr::Column(col)) => match flip_op(*op) {
-                Some(flipped) => check_stats_range(col, flipped, lit, min_values, max_values),
+                Some(flipped) => check_stats_range(col, flipped, lit, bounds, schema_hint),
                 None => true,
             },
             _ => true,
@@ -819,8 +874,8 @@ fn check_stats_conjunct(
             negated: false,
         } => match (expr.as_ref(), low.as_ref(), high.as_ref()) {
             (Expr::Column(col), Expr::Literal(lo), Expr::Literal(hi)) => {
-                check_stats_range(col, BinaryOp::Ge, lo, min_values, max_values)
-                    && check_stats_range(col, BinaryOp::Le, hi, min_values, max_values)
+                check_stats_range(col, BinaryOp::Ge, lo, bounds, schema_hint)
+                    && check_stats_range(col, BinaryOp::Le, hi, bounds, schema_hint)
             }
             _ => true,
         },
@@ -834,7 +889,7 @@ fn check_stats_conjunct(
             {
                 list.iter().any(|item| match item {
                     Expr::Literal(lit) => {
-                        check_stats_range(col, BinaryOp::Eq, lit, min_values, max_values)
+                        check_stats_range(col, BinaryOp::Eq, lit, bounds, schema_hint)
                     }
                     _ => true,
                 })
@@ -847,54 +902,6 @@ fn check_stats_conjunct(
         } => true,
         _ => true,
     }
-}
-
-/// Convert an Arrow scalar at `(col, row)` into a JSON value for table statistics.
-pub fn array_value_to_json(col: &dyn Array, row: usize) -> Option<serde_json::Value> {
-    if col.is_null(row) {
-        return None;
-    }
-    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int32Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int16Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::Int8Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::UInt16Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::UInt8Array>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-        return serde_json::Number::from_f64(a.value(row)).map(serde_json::Value::Number);
-    }
-    if let Some(a) = col.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return serde_json::Number::from_f64(f64::from(a.value(row)))
-            .map(serde_json::Value::Number);
-    }
-    if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-        return Some(serde_json::Value::from(a.value(row)));
-    }
-    if let Ok(fmt) = ArrayFormatter::try_new(col, &FormatOptions::default()) {
-        return Some(serde_json::Value::String(fmt.value(row).to_string()));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -954,6 +961,20 @@ mod tests {
         assert_eq!(full.num_rows(), 1);
     }
 
+    fn ints(pairs: &[(&str, i64)]) -> BTreeMap<String, StatValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), StatValue::Int(*v)))
+            .collect()
+    }
+
+    fn texts(pairs: &[(&str, &str)]) -> BTreeMap<String, StatValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), StatValue::Utf8((*v).to_string())))
+            .collect()
+    }
+
     #[test]
     fn partition_filter_prunes_paths_and_min_max_stats() {
         let filter = PartitionFilter::parse("dt >= '2026-11-27' AND country = 'US' AND id > 100")
@@ -971,16 +992,14 @@ mod tests {
         assert!(filter.matches(&p_us_new, Some(&schema)).unwrap());
         assert!(!filter.matches(&p_ca, Some(&schema)).unwrap());
 
-        let min_low = BTreeMap::from([("id".to_string(), serde_json::json!(1))]);
-        let max_low = BTreeMap::from([("id".to_string(), serde_json::json!(50))]);
+        let (min_low, max_low) = (ints(&[("id", 1)]), ints(&[("id", 50)]));
         assert!(
             !filter
                 .matches_stats(&p_us_new, &min_low, &max_low, Some(&schema))
                 .unwrap()
         );
 
-        let min_hi = BTreeMap::from([("id".to_string(), serde_json::json!(80))]);
-        let max_hi = BTreeMap::from([("id".to_string(), serde_json::json!(150))]);
+        let (min_hi, max_hi) = (ints(&[("id", 80)]), ints(&[("id", 150)]));
         assert!(
             filter
                 .matches_stats(&p_us_new, &min_hi, &max_hi, Some(&schema))
@@ -1002,15 +1021,20 @@ mod tests {
         assert!(is_ignorable_storage_artifact(
             "_delta_log/00000000000000000000.json"
         ));
-        assert!(is_ignorable_storage_artifact(
-            "sub/metadata/v1.metadata.json"
-        ));
         assert!(is_ignorable_storage_artifact("dt=2026-11-28/_SUCCESS"));
         assert!(is_ignorable_storage_artifact("_last_checkpoint"));
         assert!(is_ignorable_storage_artifact("dt=2026-11-28/.DS_Store"));
+        assert!(is_ignorable_storage_artifact(
+            "dt=2026-11-28/.part-0.parquet.tmp"
+        ));
         assert!(!is_ignorable_storage_artifact(
             "dt=2026-11-28/part-0.parquet"
         ));
+        assert!(
+            !is_ignorable_storage_artifact("metadata/part-0.parquet"),
+            "a user directory named metadata is data"
+        );
+        assert!(!is_ignorable_storage_artifact("_region=eu/part-0.parquet"));
     }
 
     #[test]
@@ -1020,20 +1044,14 @@ mod tests {
 
         // 1_732_800_000_000_000_000 and 1_732_800_000_000_000_001 collapse to the same f64,
         // so integer stats must compare at full i64 precision.
-        let max_equal = BTreeMap::from([(
-            "ts".to_string(),
-            serde_json::json!(1_732_800_000_000_000_000_i64),
-        )]);
+        let max_equal = ints(&[("ts", 1_732_800_000_000_000_000)]);
         assert!(
             !filter
                 .matches_stats(&[], &max_equal, &max_equal, Some(&schema))
                 .expect("stats eval")
         );
 
-        let max_greater = BTreeMap::from([(
-            "ts".to_string(),
-            serde_json::json!(1_732_800_000_000_000_001_i64),
-        )]);
+        let max_greater = ints(&[("ts", 1_732_800_000_000_000_001)]);
         assert!(
             filter
                 .matches_stats(&[], &max_equal, &max_greater, Some(&schema))
@@ -1052,43 +1070,50 @@ mod tests {
     }
 
     #[test]
+    fn unhinted_partition_values_compare_numerically() {
+        // With no schema hint a partition value is text, and a number in the
+        // filter makes the comparison numeric: "20" < 100, where text order
+        // would put it after "100".
+        let filter = PartitionFilter::parse("id < 100").expect("parse");
+        let part = |v: &str| vec![("id".to_string(), Some(v.to_string()))];
+        assert!(filter.matches(&part("20"), None).expect("numeric"));
+        assert!(!filter.matches(&part("200"), None).expect("numeric"));
+        assert!(
+            filter.matches(&part("abc"), None).is_err(),
+            "a value that is not a number fails the read"
+        );
+    }
+
+    #[test]
     fn stats_pruning_handles_not_eq_and_in_list_predicates() {
         let schema = Schema::new(vec![
             Field::new("status", DataType::Utf8, false),
             Field::new("region", DataType::Utf8, false),
         ]);
-        let min_only_archived = BTreeMap::from([
-            ("status".to_string(), serde_json::json!("archived")),
-            ("region".to_string(), serde_json::json!("US")),
-        ]);
-        let max_only_archived = BTreeMap::from([
-            ("status".to_string(), serde_json::json!("archived")),
-            ("region".to_string(), serde_json::json!("US")),
-        ]);
+        let only_archived = texts(&[("status", "archived"), ("region", "US")]);
 
         let filter = PartitionFilter::parse("status != 'archived'").expect("parse");
         assert!(
             !filter
-                .matches_stats(&[], &min_only_archived, &max_only_archived, Some(&schema))
+                .matches_stats(&[], &only_archived, &only_archived, Some(&schema))
                 .expect("constant archived file pruned")
         );
 
-        let mixed_max = BTreeMap::from([("status".to_string(), serde_json::json!("open"))]);
+        let mixed_max = texts(&[("status", "open")]);
         assert!(
             filter
-                .matches_stats(&[], &min_only_archived, &mixed_max, Some(&schema))
+                .matches_stats(&[], &only_archived, &mixed_max, Some(&schema))
                 .expect("mixed status file kept")
         );
 
         let in_filter = PartitionFilter::parse("region IN ('EU', 'APAC')").expect("parse in");
         assert!(
             !in_filter
-                .matches_stats(&[], &min_only_archived, &max_only_archived, Some(&schema))
+                .matches_stats(&[], &only_archived, &only_archived, Some(&schema))
                 .expect("US-only file pruned against EU/APAC")
         );
 
-        let eu_us_min = BTreeMap::from([("region".to_string(), serde_json::json!("CA"))]);
-        let eu_us_max = BTreeMap::from([("region".to_string(), serde_json::json!("US"))]);
+        let (eu_us_min, eu_us_max) = (texts(&[("region", "CA")]), texts(&[("region", "US")]));
         assert!(
             in_filter
                 .matches_stats(&[], &eu_us_min, &eu_us_max, Some(&schema))
@@ -1097,35 +1122,147 @@ mod tests {
     }
 
     #[test]
-    fn small_integer_stats_serialize_as_numbers_and_prune_numerically() {
-        let i8_arr = arrow_array::Int8Array::from(vec![-5, 9]);
-        let i16_arr = arrow_array::Int16Array::from(vec![9, 10]);
-        let u8_arr = arrow_array::UInt8Array::from(vec![2, 9]);
-        let u16_arr = arrow_array::UInt16Array::from(vec![9, 1000]);
-
-        assert_eq!(array_value_to_json(&i8_arr, 0), Some(serde_json::json!(-5)));
-        assert_eq!(
-            array_value_to_json(&i16_arr, 1),
-            Some(serde_json::json!(10))
-        );
-        assert_eq!(array_value_to_json(&u8_arr, 1), Some(serde_json::json!(9)));
-        assert_eq!(array_value_to_json(&u16_arr, 0), Some(serde_json::json!(9)));
-
-        // Lexicographically "10" < "9", so numeric JSON stats are required for >= 10 pruning.
+    fn small_integer_stats_prune_numerically() {
+        // Lexicographically "10" < "9", so integer stats are what make >= 10 prune.
         let schema = Schema::new(vec![Field::new("small_u8", DataType::UInt8, false)]);
-        let min_v = BTreeMap::from([(
-            "small_u8".to_string(),
-            array_value_to_json(&u8_arr, 0).unwrap(),
-        )]);
-        let max_v = BTreeMap::from([(
-            "small_u8".to_string(),
-            array_value_to_json(&u8_arr, 1).unwrap(),
-        )]);
         let filter = PartitionFilter::parse("small_u8 >= 10").expect("parse");
+        let (low, nine, ten) = (
+            ints(&[("small_u8", 2)]),
+            ints(&[("small_u8", 9)]),
+            ints(&[("small_u8", 10)]),
+        );
         assert!(
             !filter
-                .matches_stats(&[], &min_v, &max_v, Some(&schema))
+                .matches_stats(&[], &low, &nine, Some(&schema))
                 .expect("max 9 must be pruned for >= 10")
         );
+        assert!(
+            filter
+                .matches_stats(&[], &low, &ten, Some(&schema))
+                .expect("max 10 is kept")
+        );
+    }
+
+    #[test]
+    fn hive_escape_covers_windows_reserved_and_separators() {
+        let hostile = r#"..\..\x: a*b?<>|""#;
+        let encoded = encode_hive_value(hostile);
+        for bad in ['\\', ':', '*', '?', '<', '>', '|', '"'] {
+            assert!(!encoded.contains(bad), "{bad:?} left in {encoded:?}");
+        }
+        assert_eq!(decode_hive_value(&encoded), hostile);
+        for trailing in ["name.", "name ", "name..", "a. "] {
+            let encoded = encode_hive_value(trailing);
+            assert!(!encoded.ends_with(['.', ' ']), "{encoded:?}");
+            assert_eq!(decode_hive_value(&encoded), trailing);
+        }
+        assert_eq!(encode_hive_value("plain.value"), "plain.value");
+    }
+
+    #[test]
+    fn timestamp_stats_never_prune_on_text() {
+        let schema = Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("col", DataType::Utf8, true),
+            Field::new("price", DataType::Decimal128(10, 2), true),
+        ]);
+        // 2026-11-27T10:00:00 and 12:00:00 UTC in microseconds.
+        let (ten, twelve) = (1_795_773_600_000_000_i64, 1_795_780_800_000_000_i64);
+        let ts_filter = PartitionFilter::parse("ts < '2026-11-27 11:00:00'").expect("parse");
+        let (lo, hi, hi_only) = (
+            ints(&[("ts", ten)]),
+            ints(&[("ts", twelve)]),
+            ints(&[("ts", twelve)]),
+        );
+        assert!(
+            ts_filter
+                .matches_stats(&[], &lo, &hi, Some(&schema))
+                .expect("stats eval"),
+            "a file straddling the literal is kept"
+        );
+        assert!(
+            !ts_filter
+                .matches_stats(&[], &hi_only, &hi, Some(&schema))
+                .expect("stats eval"),
+            "a file entirely at or after the literal is pruned by value"
+        );
+        // A string bound on a timestamp column is the old mistake: no pruning.
+        let as_text = texts(&[("ts", "2026-11-27T12:00:00")]);
+        assert!(
+            ts_filter
+                .matches_stats(&[], &as_text, &as_text, Some(&schema))
+                .expect("stats eval")
+        );
+        // More digits than the unit holds: the literal does not parse, so it cannot prune.
+        let fine = PartitionFilter::parse("ts < '2026-11-27 11:00:00.1234567'").expect("parse");
+        assert!(
+            fine.matches_stats(&[], &hi_only, &hi, Some(&schema))
+                .expect("stats eval")
+        );
+
+        let date_filter = PartitionFilter::parse("d >= '2026-11-28'").expect("parse");
+        let day = |n: i64| ints(&[("d", n)]);
+        assert!(
+            !date_filter
+                .matches_stats(&[], &day(20_000), &day(20_400), Some(&schema))
+                .expect("stats eval")
+        );
+        assert!(
+            date_filter
+                .matches_stats(&[], &day(20_000), &day(20_800), Some(&schema))
+                .expect("stats eval")
+        );
+
+        let str_filter = PartitionFilter::parse("col < 'a'").expect("parse");
+        assert!(
+            !str_filter
+                .matches_stats(
+                    &[],
+                    &texts(&[("col", "b")]),
+                    &texts(&[("col", "c")]),
+                    Some(&schema)
+                )
+                .expect("stats eval"),
+            "a string stat still prunes a string column"
+        );
+
+        let price = |v: i128| BTreeMap::from([("price".to_string(), StatValue::Decimal(v))]);
+        let price_filter = PartitionFilter::parse("price > 20").expect("parse");
+        assert!(
+            !price_filter
+                .matches_stats(&[], &price(1_050), &price(1_999), Some(&schema))
+                .expect("stats eval"),
+            "decimal(10,2) 19.99 is not above 20"
+        );
+        assert!(
+            price_filter
+                .matches_stats(&[], &price(1_050), &price(2_001), Some(&schema))
+                .expect("stats eval")
+        );
+    }
+
+    #[test]
+    fn rows_whose_values_concatenate_alike_land_in_different_partitions() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Utf8, false),
+            Field::new("y", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "ab", "a"])),
+                Arc::new(StringArray::from(vec!["bc", "c", "bc"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .expect("batch");
+        let parts = split_batch_by_partitions(&batch, &["x".to_string(), "y".to_string()], true)
+            .expect("split");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "x=a/y=bc");
+        assert_eq!(parts[0].2.num_rows(), 2);
+        assert_eq!(parts[1].0, "x=ab/y=c");
     }
 }

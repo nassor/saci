@@ -249,9 +249,10 @@ default error-only level and a `RUST_LOG` cannot silence it.
 trip, deduplicated or not, so it matches `saci_flow_backoff_total`.
 
 Three cases carry no controller and so publish none of the three series: every
-source under `run "once"`, every source in `mode "cluster"`, and a source on a
-path to a windowed node under `run "stream"`. A source with
-`flow_control { enabled #false }` publishes none either.
+source under `run "once"`, a source on a path to a windowed node under
+`run "stream"`, and the registered-batch workflow of `mode "cluster"`, which
+has no source at all. The sources of a cluster DAG workflow carry one. A
+source with `flow_control { enabled #false }` publishes none either.
 
 Linux/macOS:
 
@@ -313,7 +314,7 @@ finite number greater than 1.0, got 0.5`.
 | `flow_control: backoff_factor must be a finite number greater than 1.0, got 1` | Use a value above 1.0; a divisor of 1.0 would back off to the same size. |
 | `flow_control: improve_threshold must be within 0.0..1.0, got 5` | Use a fraction, not a percentage. |
 | `flow_control: min_samples_per_arm must be at least 1` | Set it to 1 or more. |
-| ``mode "cluster" does not take a `flow_control` block: a cluster workflow declares no source node, so there is no admission to govern`` | Delete the block; a cluster node ingests through claims, not sources. |
+| ``mode "cluster" does not take a `flow_control` block when every workflow is a registered-batch workflow: a registered-batch workflow declares no source node, so there is no admission to govern`` | Delete the block, or add a cluster DAG workflow, one with a `source`. |
 
 ## Next
 

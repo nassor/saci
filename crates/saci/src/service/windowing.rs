@@ -842,6 +842,7 @@ mod tests {
             out[from].push(BuiltEdge {
                 node: to,
                 branch: None,
+                partition_by: None,
             });
         }
         out

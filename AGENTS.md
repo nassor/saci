@@ -51,6 +51,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps  # Rus
 cargo fmt --all -- --check                                   # Check formatting
 cargo clippy --all-targets --all-features -- -D warnings     # Lint (warnings are errors)
 cargo clippy -p saci --no-default-features --features service --all-targets -- -D warnings  # Same gate on the narrowest runnable service; catches an item that is dead only when a feature is off
+cargo clippy -p saci --no-default-features --features service-cluster --all-targets -- -D warnings  # The cluster node alone; catches a cfg mismatch between service-cluster and the features it does not imply
 cargo nextest run -p saci --no-default-features --features service,connector-channel --lib  # Runs that build plus the channel connector its unit tests drive; the only place the cfg(not(feature = ...)) tests needing neither processor host execute
 cargo nextest run -p saci --no-default-features --features service,wasm-host,plugin-host,connector-channel --lib  # Both hosts, no windowing engine; the only place the three window-block refusal tests execute
 cargo nextest run --workspace --lib                          # The library default: the engine alone
@@ -64,7 +65,7 @@ cargo run -p saci --example scheduler_etl                    # Run an example
 cargo run -p saci --example first_pipeline                   # The native tutorial's example
 cargo run -p saci --example distributed_scheduler --features distributed  # No external service
 cargo run -p saci --example scheduler_etl_parallel
-cargo audit                                                  # Security audit (needs cargo-audit)
+cargo audit                                                  # Security audit (needs cargo-audit); required before every push, see Conventions
 cargo xtask quickstart                                       # Build the two Quick Start processors
 cargo xtask ui                                               # Rebuild the /ui dashboard bundle
 cargo xtask validate                                         # Validate example configs: build+run the registry, parse-check the rest
@@ -107,14 +108,19 @@ alone; which to reach for depends on why you're running tests:
   cluster tests in `raft_consensus_chaos` (its `unit` and `idempotency` modules are Docker-free
   and stay), the two Docker-backed tests each in `kafka_service` and `nats_service` (a source to
   sink round trip and the dead letter store's record, replay and consume cycle), one apiece in
-  `postgres_service` and `s3_service`, and two in `mariadb_service`. The one non-Docker
-  exclusion is `saci::turso_synced_roundtrip`, which drives a synced replica against whatever
-  remote endpoint `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table there. Run this
-  constantly; it should stay fast regardless of how large the Docker-backed suites grow. The
+  `postgres_service` and `s3_service`, and two in `mariadb_service`. Two non-Docker exclusions
+  remain. `saci::turso_synced_roundtrip` drives a synced replica against whatever remote endpoint
+  `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table there. `saci::iceberg_interop`
+  reads and writes Iceberg tables with pyiceberg and duckdb, which `python3 -m pip install --user
+  -r crates/saci/tests/fixtures/iceberg/requirements.txt` installs; `ci.yml` installs them and the
+  `ci` profile runs it. Run this constantly; it should stay fast regardless of how large the
+  Docker-backed suites grow. The
   embedded store suite (`redb_store`) and the other distributed suites (`distributed_scheduler`,
   `runner_chaos`, `checkpoint_chaos`, `wasm_chaos`, `distributed_processor_state`) need no daemon
   either: the first drives a local redb file, the rest the in-memory store fixture in
-  `tests/common/memory_store.rs`.
+  `tests/common/memory_store.rs`. Neither does `distributed_cluster_dag`, which starts real
+  two- to four-node Raft clusters in-process, each node binding one Raft listener, which the
+  exchange shares, and one HTTP listener on `127.0.0.1` ports the OS assigns.
 - `cargo nextest run --workspace --all-features --profile ci --run-ignored all` (the `ci`
   profile): the full suite, including everything `default` skips and any `#[ignore]`d test (today,
   `saci`'s lib unit test `test_second_init_returns_error` (a global-tracing-subscriber
@@ -160,9 +166,9 @@ is off that line entirely: both processor hosts with no `windows`, the only conf
 `window` block sits on a node the build can host and finds no engine, which is what the three
 window-block refusal tests need. A unit test that drives a connector or a byte format through a
 module other than its own is gated on that feature, so each rung compiles. Current scale at the
-four `--lib` rungs is 419, 801, 1338 and 890 tests. Every count here is what nextest runs under
-the `default` profile, which `cargo nextest list` reports too; the profile's excluded tests are
-in neither.
+four `--lib` rungs, in the order above, is 458, 1204, 2018 and 3454 tests, and 1297 at the fifth.
+Every count here is what nextest runs under the `default` profile, which `cargo nextest list`
+reports too; the profile's excluded tests are in neither.
 
 Docker-backed tests soft-skip rather than fail when no daemon is reachable: each connector's
 `crates/saci/tests/common/<connector>.rs`, included as that suite's `common` module, exposes a
@@ -211,6 +217,12 @@ to the group means adding it to both `filter` expressions. The connector matrix'
 outside the group on purpose: they start no container of their own, so they run in parallel
 against the ones `cargo xtask matrix` started.
 
+`distributed_cluster_dag` has a group of its own, `cluster-loopback`, also `max-threads = 1` and
+applied in both profiles, and both overrides set `threads-required = 4`, the worker count of its
+multi-thread tests. It needs no Docker, but two of its multi-node clusters at once contend for
+enough CPU to miss election and delivery deadlines, and each node's exchange shares its Raft
+listener, so a starved node misses both.
+
 ## Workspace layout
 
 ```
@@ -230,9 +242,16 @@ crates/
 │                             #                 BatchWriter, MessageDecoder, ReadInput, and one
 │                             #                 child module per byte format. skill saci-codecs
 │                             #   operators     Tokio-free Arrow relational, analytical & stream
-│                             #                 operators (Filter, Project, GroupBy, Sort/TopN,
-│                             #                 Unnest, Join, IntervalJoin, LookupJoin,
-│                             #                 Deduplicate, Expr, SqlSystem)
+│                             #                 operators (Filter, Project, GroupBy, Route,
+│                             #                 DataQuality, Sort/TopN, Unnest, Join,
+│                             #                 IntervalJoin, LookupJoin, Deduplicate, Exchange,
+│                             #                 Expr, SqlSystem, plus WindowAggregate with
+│                             #                 `windows`)
+│                             #   tls           Shared rustls client and server helpers
+│                             #                 (ClientTlsConfig, ServerTlsConfig)
+│                             #   crypto        AEAD payload and field encryption (Cipher,
+│                             #                 KeyProvider, EncryptedCodec, EncryptingSink,
+│                             #                 DecryptingSource)
 │                             #   processor     Processor SDK; `wit/` holds the canonical WIT
 │                             #                 package. skill saci-processors
 │                             #   plugin, plugin_abi
@@ -292,6 +311,10 @@ Engine:
   the events and the three nested spans `pipeline/execution.rs` opens (`pipeline.run`,
   `pipeline.stage`, `system.execute`).
 - `metrics`: the OpenTelemetry instruments of the host and the connectors.
+- `tls`: `saci::tls`, the shared rustls helper (`ClientTlsConfig`, `ServerTlsConfig`), turned on by
+  `connector-http`, `connector-peer`, `connector-tcp`, `connector-otlp`, `connector-postgresql`
+  and `codec-avro`.
+- `crypto`: `saci::crypto`, AEAD payload and field encryption. Implies `engine`, and is in `server`.
 
 Authoring SDKs, each for a different artifact:
 
@@ -310,18 +333,19 @@ Connectors and formats: `connector-<name>` compiles `saci::connector::<name>`,
 that need nothing installed or already running (`channel`, `file`, `redb`, `http`, `tcp`, `udp`,
 `peer`); `codecs` enables all five formats. `connector-kafka`, `connector-nats` and
 `connector-udp` imply `codec-ndjson`, `connector-tcp` implies `codec-arrow-ipc`.
-TLS is always compiled into the PostgreSQL, MariaDB and ClickHouse connectors.
+`connector-mariadb` and `connector-clickhouse` compile rustls themselves.
 `connector-kafka` needs `cmake` and a C toolchain for vendored librdkafka.
 
 Host: `service` (KDL config, Registry, runners, HTTP control plane, the `saci-service` binary),
 `wasm-host` and `plugin-host` (the two processor hosts, `saci::wasm_host` and
 `saci::plugin_host`), `distributed`, `distributed-raft`, `service-cluster`, `inspector`,
-`parquet-checkpoint`, `trace-context`, `mimalloc`. A `connector-*` feature registers its
-connector only when `service` is on too. The full table and what each implies is in skill
+`parquet-checkpoint`, `trace-context`, `mimalloc`. `distributed-raft` implies `windows`, so every
+Raft replica can decode the window accumulators it re-shards. A `connector-*` feature registers
+its connector only when `service` is on too. The full table and what each implies is in skill
 `saci-service`.
 
 Bundles: `server` is what `cargo install saci --features server` builds: `service`, `wasm-host`,
-`windows`, `parquet-checkpoint`, `mimalloc`, the seven self-contained connectors and every
+`windows`, `parquet-checkpoint`, `crypto`, `mimalloc`, the seven self-contained connectors and every
 format. `all` turns on every capability, including the eight opt-in connectors, the plugin
 host and a Raft cluster node, but excludes `conformance`, the corpus generator's own switch.
 `crates/saci/tests/feature_bundles.rs` holds both bundles to those rules.
@@ -350,8 +374,13 @@ owns its startup calls `saci::service::serve(config, builder, ServeOptions { .. 
 - **`Source`/`Sink` traits** (`src/io/`, `engine` feature): `Source::finish`, like `Sink::finish`, is
   called once after the last `next_batch`, and defaults to nothing. It is where a source whose
   delivery is a commitment makes it durable, so a caller that dropped the source instead sees the
-  same data again; every wrapper (`Box`, `RetryingSource`, `HealingSource`)
-  forwards it, and the service's runners call it per exit path after the sinks are finished.
+  same data again; the service's runners call it per exit path after the sinks are finished,
+  except the cluster DAG runner, which drops a source unfinished when its drain did not
+  complete, so that input is read again. `Source::position` returns an opaque replay token
+  (default `None`), which a `redb` checkpoint stores, and `Source::seek(&SeekTarget)` (default
+  `SeekOutcome::Unsupported`) is what a cursor reset calls before the first `next_batch`. Every
+  wrapper (`Box`, `RetryingSource`, `HealingSource`, `DecryptingSource`, `TimeWindowSource`)
+  forwards `finish`, `seek` and `position`.
 - **`System` trait** (`src/system.rs`): `meta()` declares field-level read/write access,
   `async fn run(&self, data: &mut Dataset)` does the work, `run_sync` is an optional sync fast path,
   and `retry()` returns the `RetryMode` for the system (default `RetryMode::None`).
@@ -424,7 +453,13 @@ beyond `name()`. `RuntimeDescriptorInfo::name` is not `name()`: the latter is wh
 passed at construction, and what that is differs per runtime kind. A config-loaded `wasm` node gets
 its own declared node id (`ServiceBuilder` calls `loader.load(&spec.id, &spec)`, forwarded into
 `WasmPipelineRuntime::from_bytes`), a `plugin` node gets the plugin manifest's name, and a
-`ServiceBuilder::runtime` native pipeline gets the pipeline's own name.
+`ServiceBuilder::runtime` native pipeline gets the pipeline's own name. Four provided methods
+serve a runtime that keeps its state in memory: `keeps_live_state` (default `false`),
+`restore_live_state(blob)`, `run_live(data)` and `encode_live_state()`. `Pipeline` overrides them
+when it was built with `Pipeline::live_state::<C>()`, which declares the state component like
+`state::<C>()` but leaves it decoded between batches and encodes it only to persist it; every
+other runtime keeps the defaults and runs through `run_batch` with a prior. A stateful operator's
+`state_id` names its own row of that component.
 
 #### System & SystemMeta (`src/system.rs`)
 
@@ -478,13 +513,14 @@ core and take `&RetryMode`: `run_with_retries` (async, `tokio::time::sleep`) and
 
 Tokio-free vectorized Arrow operators compiled in every feature configuration (including
 `wasm32-wasip3` `--features processor`): `FilterSystem`, `ProjectSystem`, `GroupBySystem`,
-`SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem` (`Inner`, `Left`, `Right`, `Full`,
-`Semi`, `Anti`), stateful event-time `IntervalJoinSystem` (`sdk::State<IntervalJoinState>`),
-stateful `LookupJoinSystem` (`sdk::State<LookupJoinState>`), `DeduplicateSystem`
-(`sdk::State<DeduplicateState>` with TTL and `max_keys` bounds), `Expr` parser/evaluator, and
-`SqlSystem` / `SqlQuery`. Re-exported at `saci::operators` and in `saci::prelude`. Operators whose
-output row count differs from the input dataset row count write via `Dataset::set_batch` /
-`Dataset::set_batch_named`.
+`RouteSystem`, `DataQualitySystem`, `SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem`
+(`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`), stateful event-time `IntervalJoinSystem`
+(`sdk::State<IntervalJoinState>`), stateful `LookupJoinSystem` (`sdk::State<LookupJoinState>`),
+`DeduplicateSystem` (`sdk::State<DeduplicateState>` with TTL and `max_keys` bounds),
+`ExchangeSystem`, `Expr` parser/evaluator, and `SqlSystem` / `SqlQuery`, plus `WindowAggregateSystem`
+with `windows` and `DistributedExchangeResource` with `distributed`. Re-exported at
+`saci::operators` and in `saci::prelude`. Operators whose output row count differs from the input
+dataset row count write via `Dataset::set_batch` / `Dataset::set_batch_named`.
 
 #### Windowed aggregation (`src/windows/`, `windows` feature)
 
@@ -555,6 +591,15 @@ the in-process inspector (`src/inspector/`) with the `/ui` dashboard (`crates/sa
   changed file (ownership/error-handling intent, no unproven `unwrap`/`expect`/`panic!`,
   Clippy-clean, public-item docs, and test coverage of the new behavior and its error paths), in
   addition to the `cargo fmt`/`cargo clippy`/`cargo test` gates already required above.
+- Security is a finishing check, not optional: run `cargo audit` (`cargo install cargo-audit
+  --locked`) at the end of every task and before every push, and keep it passing; CI's
+  `security_audit` job runs it on every PR. `Cargo.lock` is not committed, so CI resolves the
+  newest compatible versions and a fresh advisory can fail a branch nobody touched: run
+  `cargo update` first to audit what CI will build. Fix a vulnerability by upgrading the crate or
+  its parent. Only when no release fixes it, and the advisory's own conditions show this
+  workspace is unaffected, add its id to `.cargo/audit.toml` with a comment naming the crate, why
+  the workspace is unaffected, the dependency path, and what lets the entry be removed. An
+  `unmaintained` warning does not fail the audit; note it, don't silence it.
 - Performance is a finishing check, not optional: `cargo clippy --all-targets --all-features -- -D
   warnings` (already required above) covers Clippy's Perf lint group on every task. A change that
   touches a hot path (`Dataset`/`System`/`Pipeline` execution in the engine, Arrow IPC ser/de at
@@ -606,7 +651,7 @@ Cutting release `X.Y.Z`:
    the `version` of the `saci` and `saci-macros` entries in `[workspace.dependencies]`. Then
    `cargo update -p saci -p saci-macros --offline` refreshes `Cargo.lock`.
 4. Gate: `cargo fmt --all -- --check`, both `cargo clippy` lines from Commands, the fast nextest
-   suite, `cargo test --workspace --all-features --doc`, and
+   suite, `cargo test --workspace --all-features --doc`, `cargo audit`, and
    `cargo publish -p saci-macros -p saci --dry-run --allow-dirty`. The dry run must print no
    `unused dependency` warning; an `ignoring example` warning is expected for each example outside
    `crates/saci/`.

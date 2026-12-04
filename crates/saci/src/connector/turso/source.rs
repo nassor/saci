@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use crate::error::SaciError;
-use crate::io::Source;
+use crate::io::{SeekOutcome, SeekTarget, Source};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
@@ -237,6 +237,110 @@ impl Source for TursoSource {
             State::Dump(state) => dump_next(config, schema, conn, state, metrics, &what).await,
             State::Cdc(state) => cdc_next(config, schema, conn, state, metrics, &what).await,
         }
+    }
+
+    /// A `polling` or `cdc` source rewrites its offset row. A `dump` holds no
+    /// position: it re-reads the whole table every cycle.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        self.ensure_open().await?;
+        let what = self.what();
+        let conn = self.conn.as_ref().expect("opened above");
+        let name = self.config.name.as_str();
+        let position = match &mut self.state {
+            State::Dump(_) => {
+                return Ok(SeekOutcome::Unsupported(
+                    "a dump re-reads the whole table every cycle, so it holds no position",
+                ));
+            }
+            State::Polling(state) => {
+                let position = if let Some(token) = &target.position {
+                    let (cursor, tiebreak) = decode_cursor(token)?;
+                    state
+                        .store
+                        .save(conn, &what, name, &cursor, tiebreak.as_deref())
+                        .await?;
+                    let position = describe_cursor(&cursor, tiebreak.as_deref());
+                    state.committed = Some((cursor, tiebreak));
+                    position
+                } else if target.is_origin() {
+                    state.store.delete(conn, &what, name).await?;
+                    state.committed = None;
+                    "the start of the table".to_string()
+                } else {
+                    return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+                };
+                state.pending = None;
+                state.loaded = true;
+                position
+            }
+            State::Cdc(state) => {
+                let change_id = if let Some(token) = &target.position {
+                    let change_id = decode_change_id(token)?;
+                    state
+                        .store
+                        .save(conn, &what, name, &change_id.to_string(), None)
+                        .await?;
+                    change_id
+                } else if target.is_origin() {
+                    state.store.delete(conn, &what, name).await?;
+                    0
+                } else {
+                    return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+                };
+                state.committed = change_id;
+                state.pending = None;
+                state.loaded = true;
+                format!("change {change_id}")
+            }
+        };
+        Ok(SeekOutcome::Rewound { position })
+    }
+
+    /// The last position handed out: a cursor and tiebreak as JSON for
+    /// `polling`, a change id as decimal text for `cdc`.
+    fn position(&self) -> Option<Vec<u8>> {
+        match &self.state {
+            State::Dump(_) => None,
+            State::Polling(state) => {
+                let (cursor, tiebreak) = state.pending.as_ref().or(state.committed.as_ref())?;
+                serde_json::to_vec(&(cursor, tiebreak)).ok()
+            }
+            State::Cdc(state) => Some(
+                state
+                    .pending
+                    .unwrap_or(state.committed)
+                    .to_string()
+                    .into_bytes(),
+            ),
+        }
+    }
+}
+
+/// Why a database source cannot seek to a time it holds no position for.
+const NO_STORED_POSITION: &str =
+    "no stored position at or before the target; only a reset to origin can seek this source";
+
+fn decode_cursor(token: &[u8]) -> Result<(String, Option<String>), SaciError> {
+    serde_json::from_slice(token).map_err(|e| {
+        SaciError::generic(format!(
+            "TursoSource: the stored position is not a cursor position: {e}"
+        ))
+    })
+}
+
+fn decode_change_id(token: &[u8]) -> Result<i64, SaciError> {
+    std::str::from_utf8(token)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or_else(|| {
+            SaciError::generic("TursoSource: the stored position is not a change id".to_string())
+        })
+}
+
+fn describe_cursor(cursor: &str, tiebreak: Option<&str>) -> String {
+    match tiebreak {
+        Some(tiebreak) => format!("cursor {cursor} (tiebreak {tiebreak})"),
+        None => format!("cursor {cursor}"),
     }
 }
 

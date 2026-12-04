@@ -4,13 +4,17 @@
 //! `RecordBatch`. Each claim is uniquely identified by a `Uuid` and has a
 //! lease that must be renewed before it expires.
 
+use std::io::Cursor;
 use std::ops::Range;
 use std::time::Instant;
 
+use arrow_array::RecordBatch;
+use arrow_ipc::reader::StreamReader;
+use arrow_select::concat::concat_batches;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::SaciResult;
+use crate::{SaciError, SaciResult};
 
 /// Hard cap on the Arrow IPC bytes of a single persisted payload: the master
 /// batch a partition source registers, and one stage checkpoint, since this
@@ -149,6 +153,114 @@ pub trait PartitionSource: Send + Sync {
     async fn reclaim_expired(&self, _now_millis: u64) -> SaciResult<u32> {
         Ok(0)
     }
+
+    /// Disqualify a master batch no runner can process, so it is never
+    /// claimed again.
+    ///
+    /// [`DistributedRunner`](crate::distributed::runner::DistributedRunner)
+    /// calls it after `RunnerConfig::max_claim_releases` consecutive releases
+    /// of the batch's claims. The default implementation cannot poison and
+    /// returns an error, which the runner logs; the batch stays claimable and
+    /// the runner keeps backing off between releases. A source that keeps
+    /// batches overrides it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot record the poisoning, and always
+    /// from the default implementation.
+    async fn poison_batch(&self, _batch_id: u64) -> SaciResult<()> {
+        Err(crate::SaciError::configuration(
+            "this partition source cannot poison batches",
+        ))
+    }
+
+    /// Load the rows `claim` covers from the master batch this store holds.
+    ///
+    /// `Ok(None)` means the store keeps no payload for the batch, so the
+    /// caller's world factory supplies the data. The default implementation
+    /// returns `Ok(None)`, which suits a source fed by an external data hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a payload exists but its rows cannot be produced:
+    /// the master batch is missing, its bytes do not decode, or the claimed
+    /// range runs past its rows. The caller must not ack such a claim.
+    async fn load_claimed_batch(&self, _claim: &BatchClaim) -> SaciResult<Option<RecordBatch>> {
+        Ok(None)
+    }
+}
+
+/// Decode a master batch's stored IPC bytes and slice rows
+/// `[row_start, row_end)`.
+///
+/// Empty `ipc_bytes` means the batch carries no payload and returns `Ok(None)`.
+/// The bytes are read as an Arrow IPC stream first, then as a
+/// [`Dataset`](crate::dataset::Dataset) IPC image holding `component`.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Store`] when non-empty bytes decode as neither form, when
+/// the stream decode panics (a malformed buffer span the Arrow reader asserts
+/// on), when a dataset image lacks `component`, or when `row_end` exceeds the
+/// batch's rows.
+pub(crate) fn decode_master_batch_slice(
+    component: &str,
+    ipc_bytes: &[u8],
+    row_start: u32,
+    row_end: u32,
+) -> SaciResult<Option<RecordBatch>> {
+    if ipc_bytes.is_empty() {
+        return Ok(None);
+    }
+    let full = if let Ok(reader) = StreamReader::try_new(Cursor::new(ipc_bytes), None) {
+        // `AssertUnwindSafe` is sound: a panic ends this decode with `Err`,
+        // and nothing outside the closure observes the reader afterwards.
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let schema = reader.schema();
+            let mut parts = Vec::new();
+            for item in reader {
+                parts.push(item.map_err(|e| {
+                    SaciError::store(format!("master batch IPC stream decode failed: {e}"))
+                })?);
+            }
+            if parts.len() == 1 {
+                Ok(parts.pop().expect("len == 1"))
+            } else {
+                concat_batches(&schema, &parts)
+                    .map_err(|e| SaciError::store(format!("master batch IPC concat failed: {e}")))
+            }
+        }));
+        match decoded {
+            Ok(batch) => batch?,
+            Err(payload) => {
+                return Err(SaciError::store(format!(
+                    "master batch IPC stream decode panicked: {}",
+                    crate::dataset::panic_payload_message(&*payload)
+                )));
+            }
+        }
+    } else if let Ok(dataset) = crate::dataset::Dataset::read_ipc(&mut &*ipc_bytes) {
+        dataset.batch_named(component).cloned().map_err(|_| {
+            SaciError::store(format!(
+                "master batch dataset image holds no component '{component}'"
+            ))
+        })?
+    } else {
+        return Err(SaciError::store(
+            "master batch payload is neither an Arrow IPC stream nor a dataset image",
+        ));
+    };
+
+    let total = full.num_rows();
+    if row_end as usize > total {
+        return Err(SaciError::store(format!(
+            "claim row range {row_start}..{row_end} exceeds master batch rows {total}"
+        )));
+    }
+    let start = row_start as usize;
+    Ok(Some(
+        full.slice(start, (row_end as usize).saturating_sub(start)),
+    ))
 }
 
 #[cfg(test)]
@@ -262,5 +374,67 @@ mod tests {
     #[test]
     fn test_max_log_entry_bytes_is_one_mib() {
         assert_eq!(MAX_LOG_ENTRY_BYTES, 1_048_576);
+    }
+
+    fn ipc_stream(batch: &RecordBatch) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        buf
+    }
+
+    #[test]
+    fn decode_master_batch_slice_rejects_garbage_and_out_of_range() {
+        use std::sync::Arc;
+
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30, 40]))],
+        )
+        .unwrap();
+        let bytes = ipc_stream(&batch);
+
+        assert!(decode_master_batch_slice("c", &[], 0, 4).unwrap().is_none());
+
+        let slice = decode_master_batch_slice("c", &bytes, 1, 3)
+            .unwrap()
+            .expect("payload present");
+        let values = slice
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[20, 30]);
+
+        let garbage = decode_master_batch_slice("c", &[0u8; 64], 0, 4).unwrap_err();
+        assert!(matches!(garbage, SaciError::Store(_)), "{garbage}");
+
+        let past_end = decode_master_batch_slice("c", &bytes, 2, 5).unwrap_err();
+        assert!(
+            past_end
+                .to_string()
+                .contains("claim row range 2..5 exceeds master batch rows 4"),
+            "{past_end}"
+        );
+    }
+
+    /// A buffer span past its message body makes the Arrow reader assert; the
+    /// decode must return an error instead of unwinding into the runner.
+    #[test]
+    fn decode_master_batch_slice_errors_on_overrunning_buffer() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/arrow-ipc-conformance/vectors/buffer_overruns_body.saci");
+        let vector = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("read conformance vector {}: {e}", path.display()));
+        let len = u32::from_le_bytes(vector[..4].try_into().unwrap()) as usize;
+        let frame = &vector[4..4 + len];
+        assert!(decode_master_batch_slice("c", frame, 0, 1).is_err());
     }
 }

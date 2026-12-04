@@ -9,9 +9,14 @@
 //! - `derive`: `#[derive(Component)]`, included in `engine`, `processor` and
 //!   `plugin`.
 //! - `windows`: Beam-style windowed aggregation in `windows`.
+//! - `tls`: shared rustls client and server helpers in `tls`. The `http`,
+//!   `peer`, `tcp`, `otlp` and `postgresql` connectors and the `avro` codec
+//!   turn it on.
+//! - `crypto`: AEAD payload and field encryption in `crypto`. Implies
+//!   `engine`.
 //! - `connector-<name>`: one connector in `connector::<name>`. `connectors`
 //!   enables the seven that need nothing installed or already running:
-//!   `channel`, `file`, `redb`, `http`, `tcp`, `udp` and `saci`. `kafka`,
+//!   `channel`, `file`, `redb`, `http`, `tcp`, `udp` and `peer`. `kafka`,
 //!   `mariadb`, `nats`, `postgresql`, `s3`, `turso`, `clickhouse` and
 //!   `otlp` each need a specific broker, database, object store or
 //!   OTLP endpoint running first.
@@ -29,8 +34,8 @@
 //!   plane and the `saci-service` binary. `wasm-host` and `plugin-host` add
 //!   the two processor hosts, `service-cluster` a Raft cluster node.
 //!   `server` is the bundle `cargo install saci --features server` builds:
-//!   the service, the WebAssembly host, the seven connectors above and every
-//!   byte format.
+//!   the service, the WebAssembly host, `crypto`, the seven connectors above
+//!   and every byte format.
 //! - `all`: every feature above in one build.
 //!
 //! A custom server is the same binary with a different feature set, or a
@@ -88,7 +93,7 @@ pub use async_trait::async_trait;
 pub use component::Component;
 pub use dataset::Dataset;
 pub use error::{SaciError, SaciResult};
-pub use partition::KeyPartition;
+pub use partition::{KeyPartition, PartitionMode, partition_batch};
 pub use pipeline::{Pipeline, RunStats};
 pub use retry::RetryMode;
 pub use row::Row;
@@ -198,11 +203,11 @@ pub mod prelude {
     pub use crate::column::ComponentView;
     pub use crate::operators::{
         AggregateOp, AggregateSpec, BinaryOp, BranchPayloads, BranchRule, DataQualityState,
-        DataQualitySystem, DeduplicateState, DeduplicateSystem, Expr, FilterSystem, GroupBySystem,
-        IntervalJoinState, IntervalJoinSystem, JoinKey, JoinKind, JoinSystem, KeepPolicy,
-        LookupJoinState, LookupJoinSystem, ProjectItem, ProjectSystem, QualityFailureAction,
-        QualityRule, QualitySplit, RouteMode, RouteSystem, ScalarFunc, ScalarValue, SortKey,
-        SortSystem, SqlSystem, TopNSystem, UnaryOp, UnnestSystem,
+        DataQualitySystem, DeduplicateState, DeduplicateSystem, ExchangeSystem, Expr, FilterSystem,
+        GroupBySystem, IntervalJoinState, IntervalJoinSystem, JoinKey, JoinKind, JoinSystem,
+        KeepPolicy, LookupJoinState, LookupJoinSystem, ProjectItem, ProjectSystem,
+        QualityFailureAction, QualityRule, QualitySplit, RouteMode, RouteSystem, ScalarFunc,
+        ScalarValue, SortKey, SortSystem, SqlSystem, TopNSystem, UnaryOp, UnnestSystem,
     };
     #[cfg(feature = "windows")]
     pub use crate::operators::{WindowAggregateState, WindowAggregateSystem, WindowColumns};
@@ -212,9 +217,10 @@ pub mod prelude {
     pub use crate::processor;
     pub use crate::sdk;
     pub use crate::{
-        Component, Dataset, FieldRef, KeyPartition, ParallelSystem, Pipeline, PipelineConfig,
-        RetryMode, Row, RunStats, SaciError, SaciResult, Scheduler, SchemaRegistry, SliceWriteSet,
-        System, SystemMeta, WriteSet, async_trait, parallel_fn, system_fn,
+        Component, Dataset, FieldRef, KeyPartition, ParallelSystem, PartitionMode, Pipeline,
+        PipelineConfig, RetryMode, Row, RunStats, SaciError, SaciResult, Scheduler, SchemaRegistry,
+        SliceWriteSet, System, SystemMeta, WriteSet, async_trait, parallel_fn, partition_batch,
+        system_fn,
     };
     #[cfg(feature = "engine")]
     pub use crate::{

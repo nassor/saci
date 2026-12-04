@@ -29,10 +29,10 @@ mod stream;
 
 #[cfg(feature = "codec-api")]
 pub use codec::EncryptedCodec;
-pub use envelope::Cipher;
+pub use envelope::{Cipher, Opener, Sealer};
 pub use fields::{
     EncryptionMode, FieldEncoding, PAYLOAD_COLUMN, decrypt_batch, encrypt_batch, wire_schema,
 };
 pub use io::{DecryptingSource, EncryptingSink};
 pub use keys::{ActiveKey, Algorithm, KeyMaterial, KeyProvider, StaticKeyProvider};
-pub use stream::EncryptingWriter;
+pub use stream::{EncryptingWriter, decrypt_stream};

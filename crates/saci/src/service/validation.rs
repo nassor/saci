@@ -121,6 +121,8 @@ pub fn validate_workflow_graph(workflow_id: &str, nodes: &[BuiltNode]) -> SaciRe
                 edge.branch.as_deref(),
                 evolution,
             )?;
+            validate_edge_partition_keys(workflow_id, nodes, &declared, &templates, i, edge)?;
+            validate_partitioned_edge_components(workflow_id, nodes, &declared, i, edge)?;
         }
     }
 
@@ -476,6 +478,133 @@ fn validate_edge(
     Ok(())
 }
 
+fn validate_edge_partition_keys(
+    workflow_id: &str,
+    nodes: &[BuiltNode],
+    declared: &[Option<Vec<String>>],
+    templates: &[Option<Dataset>],
+    from: usize,
+    edge: &super::builder::BuiltEdge,
+) -> SaciResult<()> {
+    let Some(crate::partition::PartitionMode::Hash { keys }) = &edge.partition_by else {
+        return Ok(());
+    };
+    let from_node = &nodes[from];
+    let to = edge.node;
+    let to_node = &nodes[to];
+
+    let mut candidate_schemas: Vec<(String, arrow_schema::Fields)> = Vec::new();
+    match (&from_node.kind, &to_node.kind) {
+        (BuiltNodeKind::Source(source), _) => {
+            let component = from_node
+                .component
+                .expect("a source node always declares its component")
+                .to_string();
+            candidate_schemas.push((component, source.schema().fields().clone()));
+        }
+        (BuiltNodeKind::Processor { .. }, BuiltNodeKind::Sink(sink)) => {
+            let component = to_node
+                .component
+                .expect("a sink node always declares its component");
+            let up_fields = templates[from]
+                .as_ref()
+                .and_then(|t| output_fields_of(t, component));
+            let fields = up_fields.unwrap_or_else(|| sink.schema().fields().clone());
+            candidate_schemas.push((component.to_string(), fields));
+        }
+        (BuiltNodeKind::Processor { .. }, BuiltNodeKind::Processor { .. }) => {
+            let up_template = templates[from].as_ref();
+            let down_template = templates[to].as_ref();
+            let components = processor_link_components(declared, from, to);
+            for component in components {
+                let fields = up_template
+                    .and_then(|t| output_fields_of(t, component))
+                    .or_else(|| down_template.and_then(|t| fields_of(t, component)));
+                if let Some(fields) = fields {
+                    candidate_schemas.push((component.clone(), fields));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for (component, fields) in &candidate_schemas {
+        let diag_ok_fields = if matches!(
+            from_node.connector.as_str(),
+            "operator:quality" | "operator:assert"
+        ) && edge.branch.as_deref() == Some("quarantine")
+        {
+            Some(with_quality_diagnostic_fields(fields))
+        } else {
+            None
+        };
+        let active_fields = diag_ok_fields.as_ref().unwrap_or(fields);
+        for key in keys {
+            if !active_fields.iter().any(|f| f.name() == key.as_str()) {
+                return Err(SaciError::configuration(format!(
+                    "workflow '{workflow_id}': link '{}' -> '{}': partition_by column '{key}' not found in component '{component}' schema",
+                    from_node.id, to_node.id
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The components a link between two processors carries: what both declare,
+/// or what the one that declares any declares.
+fn processor_link_components(
+    declared: &[Option<Vec<String>>],
+    from: usize,
+    to: usize,
+) -> Vec<&String> {
+    let up = declared[from].as_deref().unwrap_or(&[]);
+    let down = declared[to].as_deref().unwrap_or(&[]);
+    if !up.is_empty() && !down.is_empty() {
+        down.iter().filter(|c| up.contains(c)).collect()
+    } else if !up.is_empty() {
+        up.iter().collect()
+    } else {
+        down.iter().collect()
+    }
+}
+
+/// A `partition_by` link between two processors carries exactly one
+/// component: each component is routed and delivered on its own, so a second
+/// one would reach the receiver paired with rows of other entities.
+fn validate_partitioned_edge_components(
+    workflow_id: &str,
+    nodes: &[BuiltNode],
+    declared: &[Option<Vec<String>>],
+    from: usize,
+    edge: &super::builder::BuiltEdge,
+) -> SaciResult<()> {
+    let (from_node, to_node) = (&nodes[from], &nodes[edge.node]);
+    if edge.partition_by.is_none()
+        || !matches!(from_node.kind, BuiltNodeKind::Processor { .. })
+        || !matches!(to_node.kind, BuiltNodeKind::Processor { .. })
+    {
+        return Ok(());
+    }
+    let components = processor_link_components(declared, from, edge.node);
+    if components.len() > 1 {
+        let list = components
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SaciError::configuration(format!(
+            "workflow '{workflow_id}': link '{}' -> '{}': partition_by carries {} components \
+             ({list}); a partitioned link between processors must carry exactly one component",
+            from_node.id,
+            to_node.id,
+            components.len()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_processor_coverage(
     workflow_id: &str,
     nodes: &[BuiltNode],
@@ -608,6 +737,10 @@ pub fn validate_schema_fingerprint(runtime: u32, persisted: Option<u32>) -> Saci
 /// host is absent, the host it needs, and the `--features` flag that carries
 /// it.
 pub fn validate_build_capabilities(config: &ServiceConfig) -> SaciResult<()> {
+    if !cfg!(feature = "service-cluster") && matches!(config.mode, ServiceMode::Cluster { .. }) {
+        return Err(missing_cluster_host_error());
+    }
+
     for workflow in &config.workflows {
         if !cfg!(feature = "wasm-host")
             && let Some(spec) = workflow.wasm.first()
@@ -638,10 +771,6 @@ pub fn validate_build_capabilities(config: &ServiceConfig) -> SaciResult<()> {
                 ));
             }
         }
-    }
-
-    if !cfg!(feature = "service-cluster") && matches!(config.mode, ServiceMode::Cluster { .. }) {
-        return Err(missing_cluster_host_error());
     }
 
     if !cfg!(feature = "crypto") {
@@ -748,6 +877,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", order_schema());
         validate_workflow_graph("w", &[src, sink]).expect("matching schemas");
@@ -761,6 +891,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", other_schema);
         let err = validate_workflow_graph("w", &[src, sink]).unwrap_err();
@@ -778,6 +909,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -793,6 +925,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         validate_workflow_graph("w", &[src, proc]).expect("matching component and schema");
@@ -807,6 +940,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -824,6 +958,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let down_node = processor_node("down", downstream);
         validate_workflow_graph("w", &[up_node, down_node]).expect("identical single component");
@@ -853,6 +988,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let down_node = processor_node("down", downstream);
         let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
@@ -868,6 +1004,7 @@ mod tests {
         proc.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Order", order_schema());
         validate_workflow_graph("w", &[proc, sink]).expect("matching component and schema");
@@ -882,6 +1019,7 @@ mod tests {
         proc.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "Invoice", order_schema());
         let err = validate_workflow_graph("w", &[proc, sink]).unwrap_err();
@@ -917,6 +1055,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -939,6 +1078,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         validate_workflow_graph("w", &[src, proc])
@@ -1003,11 +1143,13 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.downstream.push(BuiltEdge {
             node: 2,
             branch: None,
+            partition_by: None,
         });
         let sink = sink_node("out", "WindowTotal", window_total_schema());
         validate_workflow_graph("w", &[src, proc, sink])
@@ -1033,6 +1175,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let proc = processor_node("p", pipeline);
         let err = validate_workflow_graph("w", &[src, proc]).unwrap_err();
@@ -1074,6 +1217,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.window = Some(window());
@@ -1097,6 +1241,7 @@ mod tests {
         src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut proc = processor_node("p", pipeline);
         proc.window = Some(window());
@@ -1122,6 +1267,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut down_node = processor_node("down", down);
         down_node.window = Some(window());
@@ -1140,6 +1286,7 @@ mod tests {
         up_node.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut down_node = processor_node("down", down);
         down_node.window = Some(window());
@@ -1201,6 +1348,7 @@ mod tests {
         strict_src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let strict_sink = sink_node("out", "Order", evolved_sink_schema.clone());
         assert!(
@@ -1212,6 +1360,7 @@ mod tests {
         compat_src.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         compat_src.edge_evolutions = vec![crate::schema::EvolutionPolicy::compatible()];
         let compat_sink = sink_node("out", "Order", evolved_sink_schema);
@@ -1244,15 +1393,161 @@ mod tests {
         dq.downstream.push(BuiltEdge {
             node: 1,
             branch: Some("valid".to_string()),
+            partition_by: None,
         });
         dq.downstream.push(BuiltEdge {
             node: 2,
             branch: Some("quarantine".to_string()),
+            partition_by: None,
         });
         let valid_sink = sink_node("valid_out", "Order", in_schema);
         let q_sink = sink_node("bad_out", "Order", q_diag_schema);
         validate_workflow_graph("w", &[dq, valid_sink, q_sink]).expect(
             "quarantine branch with diagnostic columns must validate without quarantine_into",
         );
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn validate_edge_rejects_missing_partition_by_column() {
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("customer_id", DataType::Utf8, false),
+            Field::new("amount", DataType::Int64, false),
+        ]));
+        let mut src = source_node("in", "Order", in_schema.clone());
+        src.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: Some(crate::partition::PartitionMode::Hash {
+                keys: vec!["missing_col".to_string()],
+            }),
+        });
+        let sink = sink_node("out", "Order", in_schema);
+        let err = validate_workflow_graph("w", &[src, sink])
+            .expect_err("partition_by referencing unknown column must fail validation");
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.to_string().contains("missing_col"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn hash_on(key: &str) -> Option<crate::partition::PartitionMode> {
+        Some(crate::partition::PartitionMode::Hash {
+            keys: vec![key.to_string()],
+        })
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn partition_by_missing_key_on_processor_to_sink_is_rejected() {
+        let mut pipeline = Pipeline::new("p");
+        pipeline.data_mut().register::<Order>().unwrap();
+        let mut proc = processor_node("p", pipeline);
+        proc.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("missing_col"),
+        });
+        let sink = sink_node("out", "Order", order_schema());
+        let err = validate_workflow_graph("w", &[proc, sink]).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "link 'p' -> 'out': partition_by column 'missing_col' not found in component 'Order' schema"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn partition_by_missing_key_on_processor_to_processor_is_rejected() {
+        let mut upstream = Pipeline::new("up");
+        upstream.data_mut().register::<Order>().unwrap();
+        let mut downstream = Pipeline::new("down");
+        downstream.data_mut().register::<Order>().unwrap();
+        let mut up_node = processor_node("up", upstream);
+        up_node.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("missing_col"),
+        });
+        let down_node = processor_node("down", downstream);
+        let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "link 'up' -> 'down': partition_by column 'missing_col' not found in component 'Order' schema"
+            ),
+            "{err}"
+        );
+
+        let mut upstream = Pipeline::new("up");
+        upstream.data_mut().register::<Order>().unwrap();
+        let mut downstream = Pipeline::new("down");
+        downstream.data_mut().register::<Order>().unwrap();
+        let mut up_node = processor_node("up", upstream);
+        up_node.downstream.push(BuiltEdge {
+            node: 1,
+            branch: None,
+            partition_by: hash_on("id"),
+        });
+        let down_node = processor_node("down", downstream);
+        validate_workflow_graph("w", &[up_node, down_node]).expect("a present key validates");
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn partition_by_dq_rule_on_quarantine_edge_validates() {
+        let in_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut proc_pipeline = Pipeline::new("dq");
+        proc_pipeline
+            .data_mut()
+            .register_schema("Order", in_schema.clone())
+            .unwrap();
+        let mut dq = processor_node("dq", proc_pipeline);
+        dq.connector = "operator:quality".to_string();
+        dq.downstream.push(BuiltEdge {
+            node: 1,
+            branch: Some("quarantine".to_string()),
+            partition_by: hash_on("__dq_rule"),
+        });
+        let q_sink = sink_node("bad_out", "Order", in_schema);
+        validate_workflow_graph("w", &[dq, q_sink])
+            .expect("a quarantine edge may be keyed on a diagnostic column");
+    }
+
+    /// Each component of a partitioned link is routed on its own, so a link
+    /// between processors that carries two would pair rows of different
+    /// entities at the receiver; any partition mode is refused.
+    #[test]
+    fn partition_by_between_processors_refuses_two_components() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let pipeline = |name: &str| {
+            let mut p = Pipeline::new(name);
+            p.data_mut().register_schema("A", schema.clone()).unwrap();
+            p.data_mut().register_schema("B", schema.clone()).unwrap();
+            p
+        };
+        for mode in [
+            hash_on("id"),
+            Some(crate::partition::PartitionMode::RoundRobin),
+        ] {
+            let mut up_node = processor_node("up", pipeline("up"));
+            up_node.downstream.push(BuiltEdge {
+                node: 1,
+                branch: None,
+                partition_by: mode,
+            });
+            let down_node = processor_node("down", pipeline("down"));
+            let err = validate_workflow_graph("w", &[up_node, down_node]).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("link 'up' -> 'down': partition_by carries 2 components (")
+                    && (msg.contains("(A, B)") || msg.contains("(B, A)"))
+                    && msg.contains(
+                        "a partitioned link between processors must carry exactly one component"
+                    ),
+                "{msg}"
+            );
+        }
     }
 }

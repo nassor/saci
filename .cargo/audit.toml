@@ -1,29 +1,15 @@
-# cargo audit policy. `cargo audit` exits nonzero on any unignored advisory.
-
-# RUSTSEC-2026-0258 (h2 0.3.27), RUSTSEC-2024-0437 (protobuf 2.28.0), and
-# RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104 (rustls-webpki
-# 0.101.7) affect the legacy transitive stack pinned by tikv-client 0.4.0 and
-# raft 0.7.0, both at their latest releases.
+# cargo audit policy. `cargo audit` exits nonzero on any unignored vulnerability.
 #
-# This workspace cannot upgrade them away: tikv-client 0.4.0 and raft 0.7.0
-# pin tonic 0.10, which requires h2 0.3 (EOL, no further patches) and the
-# rustls 0.21 line (rustls-webpki 0.101.7); raft-proto 0.7.0 requires protobuf
-# 2.x non-optionally. No newer release of tikv-client, raft, or raft-proto
-# exists that lifts these pins.
-#
-# Reachability is limited: saci-connectors talks to TiKV only via the
-# operator-configured endpoint of TikvSharedStore/TikvStateClient, and the raft
-# dev-dependency exchanges messages only with cluster peers, not unauthenticated
-# input.
-#
-# Remove these entries when tikv-client or raft-rs publishes a release on
-# tonic >=0.11 / rustls >=0.23 / protobuf >=3, then run `cargo update` and
-# re-verify `cargo audit`.
+# RUSTSEC-2026-0620 (curve25519-dalek 4.1.3): an arithmetic bug in the AVX-512
+# backend. curve25519-dalek 4.0.0-4.1.3 selects that backend only when built
+# with a nightly compiler on a CPU with avx512ifma and avx512vl; this workspace
+# builds with the stable toolchain (MSRV 1.100), which uses the serial or AVX2
+# backend, neither of which is affected. The crate arrives through
+# async-nats 0.53.0 -> nkeys 0.4.5 -> ed25519-dalek 2.2.0, all at their latest
+# releases; the fix is in curve25519-dalek 5.1.0, which only ed25519-dalek 3
+# uses. Remove this entry once async-nats moves to an nkeys release on
+# ed25519-dalek 3, then run `cargo update` and re-verify `cargo audit`.
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0258",
-    "RUSTSEC-2024-0437",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0620",
 ]

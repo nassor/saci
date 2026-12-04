@@ -1,11 +1,13 @@
 //! [`CsvCodec`]: the `csv` format, both surfaces.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use arrow_csv::{ReaderBuilder, WriterBuilder};
-use arrow_schema::Schema;
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, GenericStringArray, OffsetSizeTrait, RecordBatch, StringViewArray};
+use arrow_csv::{QuoteStyle, ReaderBuilder, WriterBuilder};
+use arrow_schema::{DataType, Schema};
 use arrow_select::concat::concat_batches;
 use regex::Regex;
 
@@ -23,6 +25,14 @@ const DEFAULT_DELIMITER: u8 = b',';
 /// Default quote byte.
 const DEFAULT_QUOTE: u8 = b'"';
 
+/// A `null_value` literal with the pattern that matches it on read, compiled
+/// once when the option is set.
+#[derive(Debug, Clone)]
+struct NullValue {
+    literal: String,
+    matcher: Regex,
+}
+
 /// The `csv` byte format.
 ///
 /// CSV carries no schema, so reading needs a declared one and the declared
@@ -38,6 +48,13 @@ const DEFAULT_QUOTE: u8 = b'"';
 /// Additional dialect options (`delimiter`, `quote`, `escape`, `comment`,
 /// `null_value`, `null_regex`, `truncated_rows`) apply consistently across both
 /// surfaces.
+///
+/// What the writer emits reads back through the same options. With `escape`
+/// set, a value holding the escape byte or a quote is quoted, its quotes are
+/// escaped with the escape byte, and the escape byte itself is doubled. With
+/// `comment` set, every field is quoted, so a row whose first field starts with
+/// the comment byte is not read back as a comment. `escape` must differ from
+/// `quote`.
 #[derive(Debug, Clone)]
 pub struct CsvCodec {
     has_headers: bool,
@@ -45,7 +62,7 @@ pub struct CsvCodec {
     quote: u8,
     escape: Option<u8>,
     comment: Option<u8>,
-    null_value: Option<String>,
+    null_value: Option<NullValue>,
     null_regex: Option<Regex>,
     truncated_rows: bool,
 }
@@ -98,9 +115,20 @@ impl CsvCodec {
 
     /// Set the string literal used for null values on write (and on read when
     /// `null_regex` is unset).
-    pub fn null_value(mut self, null_value: impl Into<String>) -> Self {
-        self.null_value = Some(null_value.into());
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the literal is too long to compile
+    /// into the pattern that matches it on read.
+    pub fn null_value(mut self, null_value: impl Into<String>) -> Result<Self, SaciError> {
+        let literal = null_value.into();
+        let matcher = Regex::new(&format!("^{}$", regex::escape(&literal))).map_err(|e| {
+            SaciError::configuration(format!(
+                "csv: option 'null_value' cannot be matched on read: {e}"
+            ))
+        })?;
+        self.null_value = Some(NullValue { literal, matcher });
+        Ok(self)
     }
 
     /// Set a compiled regular expression matching null fields on read.
@@ -116,16 +144,6 @@ impl CsvCodec {
         self
     }
 
-    fn effective_null_regex(&self) -> Option<Regex> {
-        if let Some(re) = &self.null_regex {
-            return Some(re.clone());
-        }
-        self.null_value.as_ref().and_then(|val| {
-            let pat = format!("^{}$", regex::escape(val));
-            Regex::new(&pat).ok()
-        })
-    }
-
     fn reader_builder(&self, schema: Arc<Schema>, with_header: bool) -> ReaderBuilder {
         let mut builder = ReaderBuilder::new(schema)
             .with_header(with_header)
@@ -138,10 +156,21 @@ impl CsvCodec {
         if let Some(comment) = self.comment {
             builder = builder.with_comment(comment);
         }
-        if let Some(re) = self.effective_null_regex() {
-            builder = builder.with_null_regex(re);
+        let null_regex = self
+            .null_regex
+            .as_ref()
+            .or_else(|| self.null_value.as_ref().map(|null| &null.matcher));
+        if let Some(re) = null_regex {
+            builder = builder.with_null_regex(re.clone());
         }
         builder
+    }
+
+    /// The escape byte as a `char` when the writer must double it in the text
+    /// it writes. An ASCII byte only: a non-ASCII byte could sit inside a
+    /// multi-byte character, where doubling it would corrupt the text.
+    fn doubled_escape(&self) -> Option<char> {
+        self.escape.filter(u8::is_ascii).map(char::from)
     }
 
     fn writer_builder(&self, with_header: bool) -> WriterBuilder {
@@ -150,10 +179,23 @@ impl CsvCodec {
             .with_delimiter(self.delimiter)
             .with_quote(self.quote);
         if let Some(escape) = self.escape {
-            builder = builder.with_escape(escape);
+            // `with_escape` alone changes nothing: arrow-csv writes the escape byte
+            // only when double quoting is off. Off, quotes inside a value are
+            // escaped with it and every value holding it is quoted, which is what
+            // a reader with an escape byte needs to take the byte back out.
+            builder = builder.with_escape(escape).with_double_quote(false);
         }
-        if let Some(null_value) = &self.null_value {
-            builder = builder.with_null(null_value.clone());
+        if self.comment.is_some() {
+            // A row whose first field starts with the comment byte would read back as
+            // a comment line, and arrow-csv cannot quote just that field.
+            builder = builder.with_quote_style(QuoteStyle::Always);
+        }
+        if let Some(null) = &self.null_value {
+            let mut literal = null.literal.clone();
+            if let Some(escape) = self.doubled_escape() {
+                literal = literal.replace(escape, &format!("{escape}{escape}"));
+            }
+            builder = builder.with_null(literal);
         }
         builder
     }
@@ -184,6 +226,7 @@ impl Codec for CsvCodec {
             codec: self.clone(),
             skip_corrupt: false,
             corrupt: Vec::new(),
+            decoder: None,
         }))
     }
 
@@ -199,6 +242,7 @@ impl Codec for CsvCodec {
         Ok(Box::new(CsvBatchWriter {
             writer,
             has_headers: self.has_headers,
+            escape: self.doubled_escape(),
         }))
     }
 
@@ -231,6 +275,7 @@ impl Codec for CsvCodec {
     /// encoding of the batch on newlines, because a quoted field may carry a
     /// newline of its own and a split would cut the record in half.
     fn encode_messages(&self, batch: &RecordBatch) -> Result<Vec<Vec<u8>>, SaciError> {
+        let batch = double_escapes(batch, self.doubled_escape())?;
         let mut payloads = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
             let mut writer = self.writer_builder(false).build(Vec::with_capacity(64));
@@ -262,14 +307,87 @@ impl Codec for CsvCodec {
     }
 }
 
+/// `batch` with `escape` doubled in every string column.
+///
+/// Written with an escape byte, a value that holds it is quoted, and the
+/// writer does not escape the byte itself, while the reader takes the byte
+/// after an escape literally inside quotes: left alone, `a\b` would read back
+/// as `ab`. Batches with no such value, and codecs with no escape, are
+/// returned as they are.
+fn double_escapes(
+    batch: &RecordBatch,
+    escape: Option<char>,
+) -> Result<Cow<'_, RecordBatch>, SaciError> {
+    let Some(escape) = escape else {
+        return Ok(Cow::Borrowed(batch));
+    };
+    let twice = format!("{escape}{escape}");
+    let mut columns: Option<Vec<ArrayRef>> = None;
+    for (index, column) in batch.columns().iter().enumerate() {
+        let rewritten: Option<ArrayRef> = match column.data_type() {
+            DataType::Utf8 => doubled(column.as_string::<i32>(), escape, &twice)
+                .map(|array| Arc::new(array) as ArrayRef),
+            DataType::LargeUtf8 => doubled(column.as_string::<i64>(), escape, &twice)
+                .map(|array| Arc::new(array) as ArrayRef),
+            DataType::Utf8View => doubled_view(column.as_string_view(), escape, &twice)
+                .map(|array| Arc::new(array) as ArrayRef),
+            _ => None,
+        };
+        if let Some(rewritten) = rewritten {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[index] = rewritten;
+        }
+    }
+    match columns {
+        None => Ok(Cow::Borrowed(batch)),
+        Some(columns) => RecordBatch::try_new(batch.schema(), columns)
+            .map(Cow::Owned)
+            .map_err(|e| SaciError::generic(format!("csv: escaping values: {e}"))),
+    }
+}
+
+/// `array` with `escape` replaced by `twice` in every value, or `None` when no
+/// value holds it.
+fn doubled<O: OffsetSizeTrait>(
+    array: &GenericStringArray<O>,
+    escape: char,
+    twice: &str,
+) -> Option<GenericStringArray<O>> {
+    array
+        .iter()
+        .flatten()
+        .any(|value| value.contains(escape))
+        .then(|| {
+            array
+                .iter()
+                .map(|value| value.map(|value| value.replace(escape, twice)))
+                .collect()
+        })
+}
+
+/// [`doubled`] for a string view column.
+fn doubled_view(array: &StringViewArray, escape: char, twice: &str) -> Option<StringViewArray> {
+    array
+        .iter()
+        .flatten()
+        .any(|value| value.contains(escape))
+        .then(|| {
+            array
+                .iter()
+                .map(|value| value.map(|value| value.replace(escape, twice)))
+                .collect()
+        })
+}
+
 /// Factory for [`CsvCodec`].
 ///
 /// `config`:
 /// - `has_headers` (bool, optional, default `true`), stream surface only.
 /// - `delimiter` (string, optional, default `","`): single ASCII byte or `"tab"`/`"\\t"`.
 /// - `quote` (string, optional, default `"\""`): single ASCII byte.
-/// - `escape` (string, optional): single ASCII byte.
-/// - `comment` (string, optional): single ASCII byte.
+/// - `escape` (string, optional): single ASCII byte, different from `quote`. Written
+///   values that hold it are quoted and the byte is doubled, so they read back.
+/// - `comment` (string, optional): single ASCII byte. Set, the writer quotes every
+///   field, so a row that starts with the byte is not read back as a comment.
 /// - `null_value` (string, optional): literal string representing null.
 /// - `null_regex` (string, optional): regex matching null values on read.
 /// - `truncated_rows` (bool, optional, default `false`): allow short rows on read.
@@ -335,7 +453,7 @@ impl CodecFactory for CsvCodecFactory {
             let null_val = value.as_str().ok_or_else(|| {
                 SaciError::configuration("csv: option 'null_value' must be a string")
             })?;
-            codec = codec.null_value(null_val);
+            codec = codec.null_value(null_val)?;
         }
         if let Some(value) = options.get("null_regex") {
             let pattern = value.as_str().ok_or_else(|| {
@@ -352,6 +470,11 @@ impl CodecFactory for CsvCodecFactory {
             codec = codec.truncated_rows(value.as_bool().ok_or_else(|| {
                 SaciError::configuration("csv: option 'truncated_rows' must be a boolean")
             })?);
+        }
+        if codec.escape == Some(codec.quote) {
+            return Err(SaciError::configuration(
+                "csv: escape and quote must differ",
+            ));
         }
         Ok(Arc::new(codec))
     }
@@ -373,6 +496,24 @@ struct CsvBatchReader {
     codec: CsvCodec,
     skip_corrupt: bool,
     corrupt: Vec<CorruptRecord>,
+    /// The decoder the `skip_corrupt` path decodes lines with, reused until a
+    /// line it cannot decode leaves it half-written.
+    decoder: Option<arrow_csv::reader::Decoder>,
+}
+
+/// Feed `chunk` to `decoder`, which must have room for it; a record it cannot
+/// finish is an error.
+fn feed(decoder: &mut arrow_csv::reader::Decoder, mut chunk: &[u8]) -> Result<(), SaciError> {
+    while !chunk.is_empty() {
+        let read = decoder
+            .decode(chunk)
+            .map_err(|e| SaciError::generic(format!("csv: decode: {e}")))?;
+        if read == 0 {
+            return Err(SaciError::generic("csv: payload is not a complete record"));
+        }
+        chunk = &chunk[read..];
+    }
+    Ok(())
 }
 
 fn has_unclosed_quote(raw: &[u8], quote: u8, escape: Option<u8>) -> bool {
@@ -396,24 +537,22 @@ fn has_unclosed_quote(raw: &[u8], quote: u8, escape: Option<u8>) -> bool {
 }
 
 impl CsvBatchReader {
-    fn decode_csv_bytes(&self, bytes: &[u8]) -> Result<Option<RecordBatch>, SaciError> {
-        let mut decoder = self
-            .codec
-            .reader_builder(Arc::clone(&self.schema), false)
-            .build_decoder();
-        let mut rem = bytes;
-        while !rem.is_empty() {
-            let read = decoder
-                .decode(rem)
-                .map_err(|e| SaciError::generic(format!("csv: decode: {e}")))?;
-            if read == 0 {
-                return Err(SaciError::generic("csv: incomplete CSV record"));
-            }
-            rem = &rem[read..];
-        }
-        decoder
+    fn decode_csv_bytes(&mut self, bytes: &[u8]) -> Result<Option<RecordBatch>, SaciError> {
+        let mut decoder = match self.decoder.take() {
+            Some(decoder) => decoder,
+            None => self
+                .codec
+                .reader_builder(Arc::clone(&self.schema), false)
+                .build_decoder(),
+        };
+        // An error drops the decoder, which a failed decode left half-written:
+        // the next call builds a fresh one.
+        feed(&mut decoder, bytes)?;
+        let batch = decoder
             .flush()
-            .map_err(|e| SaciError::generic(format!("csv: flush: {e}")))
+            .map_err(|e| SaciError::generic(format!("csv: flush: {e}")))?;
+        self.decoder = Some(decoder);
+        Ok(batch)
     }
 
     fn next_safe_batch(
@@ -586,12 +725,15 @@ struct CsvBatchWriter {
     /// The header line goes out with the first batch only, so a writer
     /// reopened after that would not repeat it but a restarted one would.
     has_headers: bool,
+    /// The escape byte the string columns have doubled before they are written.
+    escape: Option<char>,
 }
 
 impl BatchWriter for CsvBatchWriter {
     fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
+        let batch = double_escapes(batch, self.escape)?;
         self.writer
-            .write(batch)
+            .write(&batch)
             .map_err(|e| SaciError::generic(format!("csv: write error: {e}")))
     }
 
@@ -638,6 +780,15 @@ impl CsvMessageDecoder {
         }
         Ok(())
     }
+
+    /// Decode one record on its own, so a bad one costs only itself.
+    fn decode_isolated(&mut self, body: &[u8]) -> Result<Option<RecordBatch>, SaciError> {
+        feed(&mut self.decoder, body)?;
+        feed(&mut self.decoder, b"\n")?;
+        self.decoder
+            .flush()
+            .map_err(|e| SaciError::generic(format!("csv: flush: {e}")))
+    }
 }
 
 impl MessageDecoder for CsvMessageDecoder {
@@ -668,36 +819,21 @@ impl MessageDecoder for CsvMessageDecoder {
             return Err(SaciError::generic("csv: empty payload"));
         }
         if self.skip_corrupt {
-            let decode_one = || -> Result<Option<RecordBatch>, SaciError> {
-                let mut iso = self
-                    .codec
-                    .reader_builder(Arc::clone(&self.schema), false)
-                    .build_decoder();
-                for chunk in [body, b"\n".as_slice()] {
-                    let mut remaining = chunk;
-                    while !remaining.is_empty() {
-                        let read = iso
-                            .decode(remaining)
-                            .map_err(|e| SaciError::generic(format!("csv: decode: {e}")))?;
-                        if read == 0 {
-                            return Err(SaciError::generic(
-                                "csv: payload is not a complete record",
-                            ));
-                        }
-                        remaining = &remaining[read..];
-                    }
-                }
-                iso.flush()
-                    .map_err(|e| SaciError::generic(format!("csv: flush: {e}")))
-            };
-            match decode_one() {
+            match self.decode_isolated(body) {
                 Ok(Some(batch)) if batch.num_rows() > 0 => self.pending.push(batch),
                 Ok(_) => {}
-                Err(e) => self.corrupt.push(CorruptRecord {
-                    format: "csv",
-                    payload: payload.to_vec(),
-                    error: e.to_string(),
-                }),
+                Err(e) => {
+                    self.corrupt.push(CorruptRecord {
+                        format: "csv",
+                        payload: payload.to_vec(),
+                        error: e.to_string(),
+                    });
+                    // The failed record left the decoder half-written.
+                    self.decoder = self
+                        .codec
+                        .reader_builder(Arc::clone(&self.schema), false)
+                        .build_decoder();
+                }
             }
             return Ok(());
         }
@@ -746,7 +882,7 @@ mod tests {
     use std::io::Seek;
     use std::sync::Arc;
 
-    use arrow_array::{Float64Array, Int64Array, StringArray, UInt64Array};
+    use arrow_array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
     use arrow_schema::{DataType, Field};
     use tempfile::NamedTempFile;
 
@@ -1154,8 +1290,12 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&declared),
             vec![
-                Arc::new(Int64Array::from(vec![1i64, 2])),
-                Arc::new(StringArray::from(vec![Some("hello|world"), None])),
+                Arc::new(Int64Array::from(vec![1i64, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    Some("hello|world"),
+                    None,
+                    Some("a|b\\c"),
+                ])),
             ],
         )
         .expect("batch");
@@ -1179,8 +1319,12 @@ mod tests {
             writer.finish().expect("finish");
         }
         let text = std::fs::read_to_string(file.path()).expect("read utf8");
-        assert!(text.contains("id|note\n"), "got: {text}");
-        assert!(text.contains("2|\\N\n"), "got: {text}");
+        // `comment` quotes every field, and `escape` doubles the escape byte inside
+        // the quoted null marker and value, so each reads back as it was written.
+        assert_eq!(
+            text,
+            "'id'|'note'\n'1'|'hello|world'\n'2'|'\\\\N'\n'3'|'a|b\\\\c'\n"
+        );
 
         // Prepend a comment line:
         let with_comment = format!("# ignored comment\n{text}");
@@ -1195,7 +1339,7 @@ mod tests {
 
         // Message surface preserves custom delimiter & null_value
         let payloads = codec.encode_messages(&batch).expect("encode messages");
-        assert_eq!(payloads[1], b"2|\\N");
+        assert_eq!(payloads[1], b"'2'|'\\\\N'");
         let mut decoder = codec
             .open_message_decoder(Arc::clone(&declared))
             .expect("decoder");
@@ -1270,5 +1414,107 @@ mod tests {
         assert_eq!(notes.value(0), "hello \"quoted\"\nworld");
         assert_eq!(notes.value(1), "clean");
         assert_eq!(reader.drain_corrupt().len(), 1);
+    }
+
+    /// `batch` written through `codec`'s stream surface and read back.
+    fn stream_round_trip(codec: &CsvCodec, batch: &RecordBatch) -> RecordBatch {
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer = codec
+            .open_writer(
+                Box::new(file.reopen().expect("reopen for write")),
+                batch.schema(),
+            )
+            .expect("writer");
+        writer.write_batch(batch).expect("write");
+        writer.finish().expect("finish");
+        let bytes = std::fs::read(file.path()).expect("read back");
+        let mut reader = codec
+            .open_reader(bytes.into(), Some(batch.schema()))
+            .expect("reader");
+        reader
+            .next_batch()
+            .expect("read")
+            .expect("the written rows read back")
+    }
+
+    fn text_batch(first: Vec<Option<&str>>) -> RecordBatch {
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("note", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let numbers = Int64Array::from_iter_values(0..first.len() as i64);
+        RecordBatch::try_new(
+            declared,
+            vec![Arc::new(StringArray::from(first)), Arc::new(numbers)],
+        )
+        .expect("batch")
+    }
+
+    #[test]
+    fn a_value_holding_the_delimiter_and_the_escape_byte_reads_back() {
+        let batch = text_batch(vec![
+            Some("a,b\\c"),
+            Some("say \"hi\""),
+            Some("ends\\"),
+            Some("plain"),
+            None,
+        ]);
+        let codec = CsvCodec::new().escape(b'\\');
+
+        assert_eq!(stream_round_trip(&codec, &batch), batch);
+        let payloads = codec.encode_messages(&batch).expect("encode");
+        let decoded = decode_window(&codec, batch.schema(), &payloads).expect("one batch");
+        assert_eq!(decoded, batch);
+    }
+
+    #[test]
+    fn a_row_whose_first_field_starts_with_the_comment_byte_reads_back() {
+        let batch = text_batch(vec![Some("#tag"), Some("plain"), Some("# spaced")]);
+        let codec = CsvCodec::new().comment(b'#');
+
+        assert_eq!(stream_round_trip(&codec, &batch), batch);
+        let payloads = codec.encode_messages(&batch).expect("encode");
+        let decoded = decode_window(&codec, batch.schema(), &payloads).expect("one batch");
+        assert_eq!(decoded, batch);
+    }
+
+    #[test]
+    fn an_escape_equal_to_the_quote_is_a_configuration_error() {
+        for source in ["escape \"\\\"\"", "quote \"'\"\nescape \"'\""] {
+            let options = crate::codec::from_kdl_str(source).expect("kdl");
+            let Err(err) = CsvCodecFactory.build(&options) else {
+                panic!("{source}: one byte cannot both quote and escape");
+            };
+            assert_eq!(err.category(), "configuration");
+            assert_eq!(err.message(), "csv: escape and quote must differ");
+        }
+    }
+
+    #[test]
+    fn a_null_value_is_matched_literally_and_whole() {
+        let declared = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        // `.` is a regex metacharacter: only the literal dot is null.
+        let codec = CsvCodec::new()
+            .null_value(".")
+            .expect("a literal always compiles");
+        let decoded = decode_window(&codec, declared, &[b".,x".to_vec(), b"y,..".to_vec()])
+            .expect("one batch");
+        let a = decoded
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b = decoded
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(a.is_null(0));
+        assert_eq!(b.value(0), "x");
+        assert_eq!(a.value(1), "y");
+        assert_eq!(b.value(1), "..", "the match is anchored at both ends");
     }
 }

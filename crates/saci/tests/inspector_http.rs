@@ -134,6 +134,8 @@ fn state_with(inspector: Option<Inspector>) -> ServiceState {
         lifecycle: None,
         dlq: None,
         lineage: None,
+        cluster: saci::service::ClusterSlot::default(),
+        cluster_control: false,
     }
 }
 

@@ -268,8 +268,8 @@ mod unit {
         claim_range(&db2, 3, 0, 50, c4, 0, 30_000);
 
         // Restore db1 snapshot into db2.
-        let (batches, claims, checkpoints, instances) = dump_state(&db1).unwrap();
-        restore_state(&db2, batches, claims, checkpoints, instances, None).unwrap();
+        let (batches, claims, checkpoints, instances, meta) = dump_state(&db1).unwrap();
+        restore_state(&db2, batches, claims, checkpoints, instances, None, meta).unwrap();
 
         // db2 must contain exactly db1's state.
         assert!(
@@ -307,7 +307,7 @@ mod unit {
         assert_eq!(&snap[..8], b"ARROWSNA", "magic bytes must match");
 
         let version = u32::from_le_bytes(snap[8..12].try_into().unwrap());
-        assert_eq!(version, 2, "snapshot version must be 2");
+        assert_eq!(version, 3, "snapshot version must be 3");
 
         // Valid snapshot installs cleanly.
         let (db2, _p2) = temp_db();

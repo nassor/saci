@@ -222,6 +222,8 @@ pub struct PeerSpec {
     pub addr: String,
 }
 
+pub(crate) use crate::distributed::peer_addr::validate_peer_addr;
+
 fn default_election_timeout() -> u64 {
     1_500
 }
@@ -238,6 +240,12 @@ fn default_lease_ttl() -> u64 {
 // `skip_serializing_if` predicates: a field at its default is not written.
 fn is_false(value: &bool) -> bool {
     !*value
+}
+fn is_true(value: &bool) -> bool {
+    *value
+}
+fn default_auto_rebalance() -> bool {
+    true
 }
 fn is_default_election_timeout(value: &u64) -> bool {
     *value == default_election_timeout()
@@ -256,7 +264,11 @@ fn is_default_lease_ttl(value: &u64) -> bool {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
-    /// All peers in the cluster, including this node. One `peer` node each.
+    /// The cluster's peers, one `peer` node (`id`, `addr`) each. On a listed
+    /// node the list is the initial voter set and must include this node; on
+    /// a dynamic joiner (`node.id` not listed) it is the seed list the node
+    /// asks to admit it. `addr` is the peer (Raft and exchange) address, not
+    /// the HTTP port. Ids and addresses must be unique.
     #[serde(rename = "peer", deserialize_with = "one_or_many")]
     pub peers: Vec<PeerSpec>,
     /// Bootstrap a fresh cluster when `data_dir` is empty.
@@ -281,7 +293,9 @@ pub struct ClusterConfig {
         skip_serializing_if = "is_default_lease_ttl"
     )]
     pub lease_ttl_ms: u64,
-    /// Raft election timeout in milliseconds.
+    /// Raft election timeout in milliseconds: the lower bound of the
+    /// randomised timeout, whose upper bound is twice it. Must be greater than
+    /// `heartbeat_interval_ms`.
     #[serde(
         default = "default_election_timeout",
         skip_serializing_if = "is_default_election_timeout"
@@ -301,6 +315,21 @@ pub struct ClusterConfig {
         skip_serializing_if = "is_default_snapshot_log_interval"
     )]
     pub snapshot_log_interval: u64,
+    /// The `ip:port` this node binds and advertises as its peer address. Set
+    /// it on a dynamic joiner, which is not in the `peer` list, or when this
+    /// node's own `peer` addr is not an `ip:port`. When the node is also
+    /// listed, both addresses must be the same socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// On the leader, re-shard window accumulators to the voter count after
+    /// each membership change (defaults to `true`). With it off, run
+    /// `cluster rebalance` by hand.
+    #[serde(
+        default = "default_auto_rebalance",
+        deserialize_with = "de_bool_flexible",
+        skip_serializing_if = "is_true"
+    )]
+    pub auto_rebalance: bool,
 }
 
 /// Which runtime mode the service runs in.
@@ -530,5 +559,68 @@ cluster {{
         assert!(parse_run(r#"run "cron" expr="invalid""#).is_err());
         assert!(parse_run(r#"run "cron" expr="* * * * *" timezone="Mars/Base""#).is_err());
         assert!(parse_run(r#"run "cron" expr="* * * * *" every_ms=100"#).is_err());
+    }
+
+    #[test]
+    fn auto_rebalance_defaults_true_parses_flexibly_and_is_omitted_by_to_kdl() {
+        let with = |line: &str| {
+            format!(
+                r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-cluster"
+cluster {{
+    bootstrap #true
+    peer id=1 addr="127.0.0.1:9000"
+    {line}
+}}
+{TRIVIAL_WORKFLOW}
+"#
+            )
+        };
+        let auto = |raw: &str| match parse(raw).expect("parse").mode {
+            ServiceMode::Cluster { config } => config.auto_rebalance,
+            ServiceMode::Standalone { .. } => panic!("expected cluster mode"),
+        };
+        assert!(auto(&with("")), "auto_rebalance defaults to true");
+        assert!(!auto(&with("auto_rebalance #false")));
+        assert!(!auto(&with(r#"auto_rebalance "false""#)));
+        assert!(auto(&with(r#"auto_rebalance " true ""#)));
+
+        let default_written = parse(&with("")).unwrap().to_kdl().expect("writes");
+        assert!(
+            !default_written.contains("auto_rebalance"),
+            "the default is omitted: {default_written}"
+        );
+        let off_written = parse(&with("auto_rebalance #false"))
+            .unwrap()
+            .to_kdl()
+            .expect("writes");
+        assert!(!auto(&off_written), "#false survives a round trip");
+    }
+
+    /// The election ceiling is twice the timeout, so a timeout above half of `u64::MAX` is
+    /// refused instead of overflowing it.
+    #[test]
+    fn election_timeout_above_half_of_u64_max_is_refused() {
+        let mut cfg = parse(&minimal_cluster_kdl()).expect("parse");
+        let ServiceMode::Cluster { config } = &mut cfg.mode else {
+            panic!("expected cluster mode");
+        };
+        config.election_timeout_ms = u64::MAX / 2 + 1;
+        let err = cfg.validate().expect_err("too large").to_string();
+        assert!(
+            err.contains("election_timeout_ms") && err.contains("too large"),
+            "{err}"
+        );
+
+        let ServiceMode::Cluster { config } = &mut cfg.mode else {
+            unreachable!("mode did not change")
+        };
+        config.election_timeout_ms = u64::MAX / 2;
+        let err = cfg.validate().expect_err("lease check").to_string();
+        assert!(
+            !err.contains("too large"),
+            "the ceiling itself is allowed by this check: {err}"
+        );
     }
 }

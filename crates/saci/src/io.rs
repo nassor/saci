@@ -20,7 +20,7 @@ pub use cast::{
 };
 pub use retry::{RetryingSink, RetryingSource};
 pub use sink::Sink;
-pub use source::{CorruptRecord, Source};
+pub use source::{CorruptRecord, SeekOutcome, SeekTarget, Source};
 
 use crate::dataset::Dataset;
 use crate::error::SaciResult;

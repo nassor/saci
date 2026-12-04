@@ -35,10 +35,10 @@ use crate::io::Source;
 /// # }
 /// ```
 pub struct ChannelSource {
-    rx: mpsc::Receiver<RecordBatch>,
+    /// `None` only while [`Drop`] hands the receiver back to the slot.
+    rx: Option<mpsc::Receiver<RecordBatch>>,
     schema: Arc<Schema>,
     slot: Option<Arc<ChannelSlot>>,
-    generation: u64,
 }
 
 impl ChannelSource {
@@ -50,10 +50,9 @@ impl ChannelSource {
         let (tx, rx) = mpsc::channel(buffer);
         (
             Self {
-                rx,
+                rx: Some(rx),
                 schema,
                 slot: None,
-                generation: 0,
             },
             tx,
         )
@@ -64,10 +63,9 @@ impl ChannelSource {
     /// bridge's source-side constructor.
     pub fn with_receiver(schema: Arc<Schema>, rx: mpsc::Receiver<RecordBatch>) -> Self {
         Self {
-            rx,
+            rx: Some(rx),
             schema,
             slot: None,
-            generation: 0,
         }
     }
 
@@ -75,13 +73,11 @@ impl ChannelSource {
         schema: Arc<Schema>,
         rx: mpsc::Receiver<RecordBatch>,
         slot: Arc<ChannelSlot>,
-        generation: u64,
     ) -> Self {
         Self {
-            rx,
+            rx: Some(rx),
             schema,
             slot: Some(slot),
-            generation,
         }
     }
 }
@@ -89,7 +85,7 @@ impl ChannelSource {
 impl Drop for ChannelSource {
     fn drop(&mut self) {
         if let Some(slot) = &self.slot {
-            slot.release_source(self.generation);
+            slot.release_source(self.rx.take());
         }
     }
 }
@@ -102,12 +98,15 @@ impl Source for ChannelSource {
 
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
         loop {
-            match self.rx.recv().await {
+            let Some(rx) = self.rx.as_mut() else {
+                return Ok(None);
+            };
+            match rx.recv().await {
                 None => {
                     if let Some(slot) = &self.slot
-                        && let Some(new_rx) = slot.take_newer_rx(&mut self.generation)
+                        && let Some(new_rx) = slot.take_next_rx()
                     {
-                        self.rx = new_rx;
+                        self.rx = Some(new_rx);
                         continue;
                     }
                     return Ok(None);

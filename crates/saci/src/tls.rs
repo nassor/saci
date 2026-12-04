@@ -70,11 +70,17 @@ pub struct ServerTlsConfig {
     pub client_ca_file: Option<PathBuf>,
 }
 
-/// Read one named PEM file, naming `key` and `path` on failure.
-pub(crate) fn read_pem(what: &str, key: &str, path: &Path) -> Result<Vec<u8>, SaciError> {
+/// What the `tls` block's client identity files are called in error messages.
+const TLS_IDENTITY_OPTIONS: (&str, &str) = ("tls.cert_file", "tls.key_file");
+
+/// Read one named PEM file, naming `option` and `path` on failure.
+///
+/// `option` is the setting as the user wrote it (`tls.ca_file`,
+/// `connection.sslkey`), so a connector with no `tls` block does not blame one.
+pub(crate) fn read_pem(what: &str, option: &str, path: &Path) -> Result<Vec<u8>, SaciError> {
     std::fs::read(path).map_err(|e| {
         SaciError::configuration(format!(
-            "{what}: cannot read tls.{key} '{}': {e}",
+            "{what}: cannot read {option} '{}': {e}",
             path.display()
         ))
     })
@@ -83,7 +89,7 @@ pub(crate) fn read_pem(what: &str, key: &str, path: &Path) -> Result<Vec<u8>, Sa
 /// Parse every X.509 certificate in a PEM bundle, refusing an empty bundle.
 pub(crate) fn parse_certs(
     what: &str,
-    key: &str,
+    option: &str,
     path: &Path,
     pem: &[u8],
 ) -> Result<Vec<CertificateDer<'static>>, SaciError> {
@@ -91,14 +97,14 @@ pub(crate) fn parse_certs(
     for cert in CertificateDer::pem_slice_iter(pem) {
         chain.push(cert.map_err(|e| {
             SaciError::configuration(format!(
-                "{what}: tls.{key} '{}' is not a valid PEM bundle: {e}",
+                "{what}: {option} '{}' is not a valid PEM bundle: {e}",
                 path.display()
             ))
         })?);
     }
     if chain.is_empty() {
         return Err(SaciError::configuration(format!(
-            "{what}: tls.{key} '{}' contains no certificates",
+            "{what}: {option} '{}' contains no certificates",
             path.display()
         )));
     }
@@ -108,30 +114,34 @@ pub(crate) fn parse_certs(
 /// Parse one private key from a PEM file.
 pub(crate) fn parse_private_key(
     what: &str,
-    key: &str,
+    option: &str,
     path: &Path,
     pem: &[u8],
 ) -> Result<PrivateKeyDer<'static>, SaciError> {
     PrivateKeyDer::from_pem_slice(pem).map_err(|e| {
         SaciError::configuration(format!(
-            "{what}: tls.{key} '{}' holds no private key: {e}",
+            "{what}: {option} '{}' holds no private key: {e}",
             path.display()
         ))
     })
 }
 
 /// Load client identity `(chain, key)` when both `cert_file` and `key_file` are set.
+///
+/// The first pair of `options` names the certificate file and the second the
+/// key file in error messages.
 pub(crate) fn load_client_identity(
     what: &str,
+    (cert_option, key_option): (&str, &str),
     cert_file: Option<&Path>,
     key_file: Option<&Path>,
 ) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>, SaciError> {
     match (cert_file, key_file) {
         (Some(cert_path), Some(key_path)) => {
-            let cert_pem = read_pem(what, "cert_file", cert_path)?;
-            let chain = parse_certs(what, "cert_file", cert_path, &cert_pem)?;
-            let key_pem = read_pem(what, "key_file", key_path)?;
-            let key = parse_private_key(what, "key_file", key_path, &key_pem)?;
+            let cert_pem = read_pem(what, cert_option, cert_path)?;
+            let chain = parse_certs(what, cert_option, cert_path, &cert_pem)?;
+            let key_pem = read_pem(what, key_option, key_path)?;
+            let key = parse_private_key(what, key_option, key_path, &key_pem)?;
             Ok(Some((chain, key)))
         }
         (None, None) => Ok(None),
@@ -153,16 +163,33 @@ pub fn load_client_config(
     cfg: &ClientTlsConfig,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, SaciError> {
-    let provider = Arc::new(default_provider());
     let roots = match &cfg.ca_file {
         Some(path) => {
-            let pem = read_pem(what, "ca_file", path)?;
-            parse_certs(what, "ca_file", path, &pem)?
+            let pem = read_pem(what, "tls.ca_file", path)?;
+            parse_certs(what, "tls.ca_file", path, &pem)?
         }
         None => Vec::new(),
     };
+    let identity = load_client_identity(
+        what,
+        TLS_IDENTITY_OPTIONS,
+        cfg.cert_file.as_deref(),
+        cfg.key_file.as_deref(),
+    )?;
+    build_client_config(what, roots, cfg.use_platform_roots, identity, alpn)
+}
 
-    let identity = load_client_identity(what, cfg.cert_file.as_deref(), cfg.key_file.as_deref())?;
+/// [`load_client_config`] over trust anchors and a client identity that are
+/// already parsed, which is how a connector that keeps the parsed files for
+/// other transports reaches the one rustls configuration.
+pub(crate) fn build_client_config(
+    what: &str,
+    roots: Vec<CertificateDer<'static>>,
+    use_platform_roots: bool,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    alpn: &[&[u8]],
+) -> Result<Arc<rustls::ClientConfig>, SaciError> {
+    let provider = Arc::new(default_provider());
 
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -170,7 +197,7 @@ pub fn load_client_config(
             SaciError::configuration(format!("{what}: cannot build a rustls configuration: {e}"))
         })?;
 
-    let with_verifier = if cfg.use_platform_roots {
+    let with_verifier = if use_platform_roots {
         let verifier = if roots.is_empty() {
             rustls_platform_verifier::Verifier::new(provider)
         } else {
@@ -213,6 +240,9 @@ pub fn load_client_config(
     Ok(Arc::new(client))
 }
 
+/// `new_with_extra_roots` is where a private CA is added to the platform store.
+/// Android's platform verifier has no such entry point, so a `ca_file` there is
+/// refused rather than silently dropped, the way reqwest refuses it.
 #[cfg(not(target_os = "android"))]
 fn extra_roots_verifier(
     _what: &str,
@@ -251,10 +281,10 @@ pub fn load_server_config(
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, SaciError> {
     let provider = Arc::new(default_provider());
-    let cert_pem = read_pem(what, "cert_file", &cfg.cert_file)?;
-    let chain = parse_certs(what, "cert_file", &cfg.cert_file, &cert_pem)?;
-    let key_pem = read_pem(what, "key_file", &cfg.key_file)?;
-    let key = parse_private_key(what, "key_file", &cfg.key_file, &key_pem)?;
+    let cert_pem = read_pem(what, "tls.cert_file", &cfg.cert_file)?;
+    let chain = parse_certs(what, "tls.cert_file", &cfg.cert_file, &cert_pem)?;
+    let key_pem = read_pem(what, "tls.key_file", &cfg.key_file)?;
+    let key = parse_private_key(what, "tls.key_file", &cfg.key_file, &key_pem)?;
 
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -264,8 +294,8 @@ pub fn load_server_config(
 
     let with_auth = match &cfg.client_ca_file {
         Some(ca_path) => {
-            let ca_pem = read_pem(what, "client_ca_file", ca_path)?;
-            let ca_certs = parse_certs(what, "client_ca_file", ca_path, &ca_pem)?;
+            let ca_pem = read_pem(what, "tls.client_ca_file", ca_path)?;
+            let ca_certs = parse_certs(what, "tls.client_ca_file", ca_path, &ca_pem)?;
             let mut store = RootCertStore::empty();
             for cert in ca_certs {
                 store.add(cert).map_err(|e| {

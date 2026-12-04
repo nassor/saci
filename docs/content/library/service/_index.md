@@ -355,6 +355,18 @@ if exit == ServeExit::ShutdownBudgetExceeded {
 :   stops the service when cancelled, as SIGINT and SIGTERM do. `None` leaves the signals
     as the only way to stop it.
 
+`http_listener` <small>`Option<Arc<std::net::TcpListener>>`</small>
+:   a listener you bound yourself, served in place of `http.bind`. Bind `127.0.0.1:0`
+    and read its `local_addr()` to learn the port before `serve` starts; no other process
+    can take it in between. `serve` takes the socket over, sets it non-blocking and writes
+    its address into `http.bind`. The `Arc` keeps `ServeOptions` `Clone`.
+
+Without a listener, an `http.bind` on port 0 is bound once and that socket is served, so
+the address `announce` prints is the one the control plane answers on. A bind of any other
+address that fails is logged as `http server failed` and the service runs on without its
+control plane. Code that serves the control plane without `serve` passes its own listener to
+`serve_http_on`.
+
 `ServeExit::Clean` means every runner, the HTTP server and the watchdog drained inside the
 30 second shutdown budget. `ServeExit::ShutdownBudgetExceeded` means the budget ran out.
 `serve` installs the process-wide tracing subscriber and meter provider, so it runs at

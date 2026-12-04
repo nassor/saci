@@ -178,6 +178,20 @@ batches; a producer that gets ahead waits for the consumer.
 End of stream is the producing side finishing. The sink is the channel's only writer, so once its
 workflow is done the consuming source reports EOF and its own workflow drains and ends.
 
+A consumer under `once`, `continuous`, `interval` or `cron` reads a pass until the producing sink
+closes, its flow-control credit is spent, or the workflow stops, and writes what it read when the
+pass ends. When the workflow stops mid-pass, rows read straight into a sink are written, and rows
+read for a processor are dropped: the processor does not run, and the channel has already released
+them. A `stream` consumer writes each item as it arrives.
+
+A sink that finishes before any source attaches leaves its batches queued. The source that starts
+later reads them, then reaches EOF. Successive sink runs queue in order, and the source drains each
+run before it starts the next. Each queued run holds at most `buffer` batches, and a producer that
+is still running waits once `buffer` batches are queued and no source is reading.
+
+A consumer that restarts leaves its channel in place. Batches queued for the stopped source reach
+the source that starts next.
+
 A batch that does not match the declared schema is refused, and the error names both schemas.
 
 A channel is process memory, so nothing survives a restart. Rows in flight when the process stops

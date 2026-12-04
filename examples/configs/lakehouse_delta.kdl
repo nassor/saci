@@ -1,5 +1,7 @@
-// SACI standalone service configuration writing a partitioned, Zstd-compressed
-// Delta Lake table over local storage with MERGE INTO upserts and compaction.
+// SACI standalone service configuration writing a partitioned Delta Lake table
+// over local storage with MERGE INTO upserts and compaction. The data files
+// are Parquet with Zstd column compression (set on the codec); a table sink
+// refuses a whole-file `compression`, which no Delta reader could open.
 //
 // Run:
 //   cargo run --features server,connector-file,codec-parquet,wasm-host --bin saci-service -- validate \
@@ -40,7 +42,7 @@ workflow "orders_lakehouse" {
     sink "orders_delta" connector="file" component="Order" codec="parquet_zstd" {
         config {
             path "${SACI_DELTA_DIR:-/tmp/saci-orders-delta}"
-            compression "zstd"
+            // No `compression` here: it would wrap each data file in zstd.
             partition_by "dt"
             include_partition_columns #false
 
@@ -49,7 +51,7 @@ workflow "orders_lakehouse" {
                 max_bytes 134217728
                 max_age_ms 60000
                 prefix "part"
-                suffix ".parquet.zst"
+                suffix ".parquet"
             }
 
             table_format {

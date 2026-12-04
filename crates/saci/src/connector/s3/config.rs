@@ -6,6 +6,7 @@
 //! silently.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use serde::Deserialize;
 
 use crate::connector::SchemaFrom;
-use crate::connector::compression::FileCompression;
+use crate::connector::compression::{DEFAULT_MAX_DECOMPRESSED_BYTES, FileCompression};
 use crate::connector::table_format::{TableFormatSinkConfig, TableFormatSourceConfig};
 use crate::error::SaciError;
 
@@ -41,7 +42,7 @@ pub enum ObjectStoreProvider {
 }
 
 /// Typed server-side encryption configuration for S3 objects.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum S3EncryptionConfig {
     /// Server-side encryption with Amazon S3 managed keys (`AES256`).
@@ -63,8 +64,37 @@ pub enum S3EncryptionConfig {
     },
 }
 
+impl fmt::Debug for S3EncryptionConfig {
+    /// Key material prints as `<redacted>`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SseS3 => f.write_str("SseS3"),
+            Self::SseKms { kms_key_id } => f
+                .debug_struct("SseKms")
+                .field("kms_key_id", kms_key_id)
+                .finish(),
+            Self::SseC {
+                customer_key_base64,
+                customer_key_file,
+            } => f
+                .debug_struct("SseC")
+                .field(
+                    "customer_key_base64",
+                    &redacted(customer_key_base64.as_ref()),
+                )
+                .field("customer_key_file", customer_key_file)
+                .finish(),
+        }
+    }
+}
+
+/// `Some("<redacted>")` for a value that is set, `None` for one that is not.
+fn redacted(secret: Option<&String>) -> Option<&'static str> {
+    secret.map(|_| "<redacted>")
+}
+
 /// Endpoint, credentials and client options shared by both halves.
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionConfig {
     /// Cloud object store backend (`"s3"` default, `"gcs"`, or `"azure"`).
@@ -138,7 +168,72 @@ pub struct ConnectionConfig {
     pub options: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for ConnectionConfig {
+    /// Credentials and tokens print as `<redacted>`, and `options`, which can
+    /// carry any provider key, prints its names only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("provider", &self.provider)
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &redacted(self.secret_access_key.as_ref()),
+            )
+            .field("session_token", &redacted(self.session_token.as_ref()))
+            .field("allow_http", &self.allow_http)
+            .field("virtual_hosted_style", &self.virtual_hosted_style)
+            .field("skip_signature", &self.skip_signature)
+            .field("from_env", &self.from_env)
+            .field("encryption", &self.encryption)
+            .field("service_account_path", &self.service_account_path)
+            .field(
+                "service_account_key",
+                &redacted(self.service_account_key.as_ref()),
+            )
+            .field(
+                "application_credentials",
+                &redacted(self.application_credentials.as_ref()),
+            )
+            .field("account_name", &self.account_name)
+            .field("access_key", &redacted(self.access_key.as_ref()))
+            .field("sas_token", &redacted(self.sas_token.as_ref()))
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redacted(self.client_secret.as_ref()))
+            .field("tenant_id", &self.tenant_id)
+            .field("use_emulator", &self.use_emulator)
+            .field("options", &self.options.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 impl ConnectionConfig {
+    /// The absolute URI of `prefix` in this store, the form a table format
+    /// writes into its metadata: `s3://bucket/prefix`, `gs://bucket/prefix`, or
+    /// for Azure `abfss://container@account.dfs.core.windows.net/prefix` (with
+    /// an account name) or `az://container/prefix`.
+    #[must_use]
+    pub fn table_uri(&self, prefix: &str) -> String {
+        let prefix = prefix.trim_matches('/');
+        let root = match self.provider {
+            ObjectStoreProvider::S3 => format!("s3://{}", self.bucket),
+            ObjectStoreProvider::Gcs => format!("gs://{}", self.bucket),
+            ObjectStoreProvider::Azure => match &self.account_name {
+                Some(account) => {
+                    format!("abfss://{}@{account}.dfs.core.windows.net", self.bucket)
+                }
+                None => format!("az://{}", self.bucket),
+            },
+        };
+        if prefix.is_empty() {
+            root
+        } else {
+            format!("{root}/{prefix}")
+        }
+    }
+
     /// Build the object client both halves share.
     ///
     /// Synchronous and opens no connection: construction never touches the
@@ -315,19 +410,19 @@ impl ConnectionConfig {
             builder = builder.with_access_key(key);
         }
         if let Some(sas) = &self.sas_token {
-            let pairs: Vec<(String, String)> = sas
+            let has_pair = sas
                 .trim_start_matches('?')
                 .split('&')
-                .filter(|seg| !seg.is_empty())
-                .filter_map(|seg| seg.split_once('='))
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            if pairs.is_empty() {
+                .any(|seg| seg.contains('='));
+            if !has_pair {
                 return Err(SaciError::configuration(format!(
                     "{what}: connection.sas_token must contain key=value pairs"
                 )));
             }
-            builder = builder.with_sas_authorization(pairs);
+            // The builder percent-decodes the token and encodes each pair once
+            // when it signs a request; pairs split by hand would be encoded
+            // twice.
+            builder = builder.with_config(AzureConfigKey::SasKey, sas);
         }
         if let Some(cid) = &self.client_id {
             builder = builder.with_client_id(cid);
@@ -436,7 +531,7 @@ fn apply_s3_encryption(
 }
 
 /// Configuration for [`crate::connector::s3::source::S3Source`].
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct S3SourceConfig {
     /// Endpoint, credentials and client options.
@@ -459,6 +554,29 @@ pub struct S3SourceConfig {
     /// Optional open lakehouse table format (`delta` or `iceberg`).
     #[serde(default)]
     pub table_format: Option<TableFormatSourceConfig>,
+    /// The most bytes one decompressed object may expand to, so a compression
+    /// bomb fails instead of filling the disk (default 16 GiB, at least `1`).
+    #[serde(default = "default_max_decompressed_bytes")]
+    pub max_decompressed_bytes: u64,
+}
+
+fn default_max_decompressed_bytes() -> u64 {
+    DEFAULT_MAX_DECOMPRESSED_BYTES
+}
+
+impl Default for S3SourceConfig {
+    fn default() -> Self {
+        Self {
+            connection: ConnectionConfig::default(),
+            prefix: String::new(),
+            schema_from: SchemaFrom::default(),
+            compression: FileCompression::default(),
+            hive_partitioning: false,
+            partition_filter: None,
+            table_format: None,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+        }
+    }
 }
 
 /// Configuration for [`crate::connector::s3::sink::S3Sink`].
@@ -606,6 +724,83 @@ mod tests {
         let err = cfg.build_store("S3Source").expect_err("unknown option");
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("bogus_key"));
+    }
+
+    #[tokio::test]
+    async fn sas_token_percent_encoded_signature_builds_and_garbage_is_configuration() {
+        use object_store::ObjectStoreExt as _;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = head_tx.send(head.lines().next().unwrap_or_default().to_string());
+                let _ = conn.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        let cfg = ConnectionConfig::deserialize(config(&format!(
+            r#"provider "azure"
+               bucket "c"
+               account_name "acct"
+               endpoint "http://127.0.0.1:{port}"
+               allow_http #true
+               sas_token "sv=2022-11-02&sig=AbC%2Bd%3D""#
+        )))
+        .expect("config parses");
+        let store = cfg.build_store("S3Sink").expect("a decoded SAS builds");
+        let _ = store.head(&object_store::path::Path::from("k")).await;
+        let request_line = head_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the store sent a request");
+        assert!(
+            request_line.contains("sig=AbC%2Bd%3D"),
+            "the signature must reach the wire encoded exactly once: {request_line}"
+        );
+        assert!(!request_line.contains("%252B"), "{request_line}");
+
+        let garbage = ConnectionConfig::deserialize(config(
+            r#"provider "azure"
+               bucket "c"
+               account_name "acct"
+               sas_token "sv""#,
+        ))
+        .expect("config parses");
+        let err = garbage
+            .build_store("S3Sink")
+            .expect_err("no key=value pair");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("sas_token"), "{err}");
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let cfg = ConnectionConfig {
+            bucket: "b".to_string(),
+            secret_access_key: Some("S3CR3T".to_string()),
+            session_token: Some("TOKEN-VALUE".to_string()),
+            options: BTreeMap::from([("aws_secret_option".to_string(), "OPT-SECRET".to_string())]),
+            encryption: Some(Box::new(S3EncryptionConfig::SseC {
+                customer_key_base64: Some("KEY-MATERIAL".to_string()),
+                customer_key_file: None,
+            })),
+            ..Default::default()
+        };
+        let shown = format!("{cfg:?}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        for secret in ["S3CR3T", "TOKEN-VALUE", "OPT-SECRET", "KEY-MATERIAL"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(
+            shown.contains("aws_secret_option"),
+            "option keys still show"
+        );
     }
 
     #[test]

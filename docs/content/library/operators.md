@@ -1,6 +1,6 @@
 +++
 title = "Relational & stream operators"
-description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, DataQualitySystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
+description = "Tokio-free Arrow operators in saci::operators: FilterSystem, ProjectSystem, GroupBySystem, WindowAggregateSystem, RouteSystem, DataQualitySystem, ExchangeSystem, SortSystem, TopNSystem, UnnestSystem, JoinSystem, IntervalJoinSystem, LookupJoinSystem, DeduplicateSystem, Expr, and SqlSystem."
 template = "page.html"
 weight = 8
 +++
@@ -97,6 +97,7 @@ The `saci::operators` module (re-exported in `saci::prelude`) provides a Tokio-f
 | `WindowAggregateSystem` | Stateful cross-batch tumbling, sliding, and session window aggregations (`windows` feature) | `sdk::State<WindowAggregateState>` |
 | `RouteSystem` | Evaluates boolean predicates to partition rows (`RouteMode::Row`) or route batches (`FirstRow`, `BatchAny`, `BatchAll`) | Stateless |
 | `DataQualitySystem` | Checks declarative `QualityRule` assertions (`NotNull`, `NotEmpty`, `Regex`, `Range`, `InSet`, `Unique`, `Check`) and routes passing/quarantined rows with optional `__dq_*` diagnostics | Optional `sdk::State<DataQualityState>` (when a `Unique` rule has `stateful: true`) |
+| `ExchangeSystem` | Repartitions or shuffles batches (`Hash`, `RoundRobin`, `Broadcast`, `Gather`) locally via `KeyPartition` or across cluster peers via `DistributedExchangeResource` | Stateless |
 | `SqlSystem` | Embedded SQL `SELECT [DISTINCT] ... FROM ... [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ... OFFSET ...]` | Stateless |
 
 ## Composing operators in Rust
@@ -150,9 +151,13 @@ let sql = SqlSystem::parse(
 
 ## Joins, deduplication, and unnesting in Rust
 
-Use `JoinSystem` for in-batch joins, `IntervalJoinSystem` / `LookupJoinSystem` / `DeduplicateSystem` (paired with `Pipeline::state::<S>()` for checkpoint persistence across `run_batch` calls), and `UnnestSystem` to explode nested list columns:
+Use `JoinSystem` for in-batch joins, `IntervalJoinSystem` / `LookupJoinSystem` / `DeduplicateSystem` for state that outlives one batch, and `UnnestSystem` to explode nested list columns.
 
-```rust,name=Relational joins and stateful stream operators in Rust
+Each stateful operator keeps its state as a row keyed by `state_id`, which defaults to the operator's component names and keys. A pipeline holds one state type, so each stateful operator gets a pipeline of its own. `Pipeline::live_state::<S>()` keeps that state in memory between runs, with no decode or encode per call, and a host that persists it asks the runtime for the bytes at a persist point (`PipelineRuntime::encode_live_state`). A system that returns an error leaves the state as it found it. A run that is cancelled leaves the state lost, and `restore_live_state` recovers it. `Pipeline::state::<S>()` keeps the decode, run and encode cycle with exact rollback, for state you write yourself. Two operators whose default ids match need an explicit `state_id`.
+
+A `PipelineRuntime` has four provided methods for live state. `keeps_live_state` answers whether the runtime holds state in memory (`false` by default, `true` for a `Pipeline` with `live_state`). When it answers `false`, a host keeps passing `prior` and reading `RuntimeOutput::state` through `run_batch`. When it answers `true`, the host calls `restore_live_state(blob)` once at start with the stored checkpoint, or `None` for a cold start, and runs each batch with `run_live`, which returns no state bytes. At a persist point it calls `encode_live_state` for the checkpoint blob. `run_live` and `encode_live_state` fail with a non-retryable error while the state is lost, and `restore_live_state` is the way back. Wasm and native plugin hosts, the distributed runner, and a runtime injected with `ServiceBuilder::runtime` keep the `run_batch` path.
+
+```rust,name=Relational joins and one pipeline per stateful stream operator in Rust
 use saci::prelude::*;
 
 let batch_join = JoinSystem::new(
@@ -163,17 +168,19 @@ let batch_join = JoinSystem::new(
     vec![JoinKey::new("customer_id", "id")],
 )?;
 
-let stream_pipeline = Pipeline::new("stream_enrich")
-    .state::<DeduplicateState>()
-    .state::<IntervalJoinState>()
-    .state::<LookupJoinState>()
+let dedup = Pipeline::new("dedup_orders")
+    .live_state::<DeduplicateState>()
     .system(
         DeduplicateSystem::in_place("Orders", ["order_id"])?
             .keep(KeepPolicy::Last)
             .time_field("created_at")
             .ttl_ms(600_000)
-            .max_keys(100_000),
-    )
+            .max_keys(100_000)
+            .state_id("dedup_orders"),
+    );
+
+let paid = Pipeline::new("paid_orders")
+    .live_state::<IntervalJoinState>()
     .system(
         IntervalJoinSystem::new(
             "Orders",
@@ -187,7 +194,10 @@ let stream_pipeline = Pipeline::new("stream_enrich")
         )?
         .allowed_lateness_ms(5_000)
         .max_buffered_rows(10_000),
-    )
+    );
+
+let enrich = Pipeline::new("enrich_orders")
+    .live_state::<LookupJoinState>()
     .system(
         LookupJoinSystem::new(
             "PaidOrders",
@@ -197,7 +207,9 @@ let stream_pipeline = Pipeline::new("stream_enrich")
             vec![JoinKey::new("customer_id", "id")],
         )?
         .right_prefix("cust_"),
-    )
+    );
+
+let unnest = Pipeline::new("unnest_tags")
     .system(UnnestSystem::new("EnrichedOrders", "EnrichedTags", "tags", "tag")?.preserve_empty(true));
 ```
 
@@ -267,6 +279,44 @@ let quality = DataQualitySystem::new(
 .quarantine_into("QuarantinedOrder")
 .include_diagnostics(true);
 ```
+
+## Distributed shuffle & repartitioning in Rust
+
+Use `ExchangeSystem` with `PartitionMode` (`Hash`, `RoundRobin`, `Broadcast`, `Gather`) to repartition components in place or into a downstream component, or call `saci::partition_batch` directly on an Arrow `RecordBatch`. In `cluster` mode with `DistributedExchangeResource` attached, `ExchangeSystem` shuffles slices to the owning peer over Arrow IPC; locally with `KeyPartition` or `.with_partitions(n)`, it filters or re-buckets rows in-process:
+
+```rust,name=ExchangeSystem and partition_batch in Rust
+use saci::prelude::*;
+
+let hash_shuffle = ExchangeSystem::new(
+    "Orders",
+    "ShuffledOrders",
+    PartitionMode::Hash {
+        keys: vec!["customer_id".to_string()],
+    },
+)?
+.with_stage_id("shuffle_orders");
+
+let rr_local = ExchangeSystem::in_place("Orders", PartitionMode::RoundRobin)?
+    .with_partitions(4);
+
+let batch = saci::arrow_array::RecordBatch::new_empty(std::sync::Arc::new(
+    saci::arrow_schema::Schema::new(vec![saci::arrow_schema::Field::new(
+        "customer_id",
+        saci::arrow_schema::DataType::Utf8,
+        false,
+    )]),
+));
+let slices = saci::partition_batch(
+    &batch,
+    &PartitionMode::Hash {
+        keys: vec!["customer_id".to_string()],
+    },
+    4,
+    0,
+)?;
+```
+
+Give each `ExchangeSystem` in a pipeline its own `with_stage_id`, the same on every node. A peer's rows are queued under the stage id the sender names, so rows sent under an id no local stage uses are lost without an error. Two systems left at the default `"exchange"` share one inbox and drain each other's rows. A batch from a peer is aligned to the local schema by column name; one whose columns, types or nullability differ, including one with an extra column, is dropped on its own, logged on `saci::cluster` as `exchange stage dropped a peer batch whose schema differs from this node's` and counted in `saci_workflow_pass_errors_total`, and the stage returns every row that aligned.
 
 ## Resizing batches with `set_batch`
 

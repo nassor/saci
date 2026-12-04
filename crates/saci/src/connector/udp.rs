@@ -32,8 +32,8 @@
 //! sockets.
 //!
 //! The source never reaches EOF, so only the stream runner can drive it. Its
-//! `config` table takes `bind`, an optional `buffer` and `multicast_group`,
-//! and a `field` entry per column declaring the Arrow schema. The sink's takes
+//! `config` table takes `bind`, an optional `buffer`, `multicast_group` and
+//! `multicast_interface`, and a `field` entry per column declaring the Arrow schema. The sink's takes
 //! `connect`, an optional `broadcast`, `max_datagram_bytes` and `probe` node,
 //! and `field` entries, and it runs under any run mode.
 //!

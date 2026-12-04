@@ -202,7 +202,7 @@ workflow "analytics" {{
     link from="s" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -286,7 +286,7 @@ workflow "sql_join" {{
     link from="q" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -391,7 +391,7 @@ workflow "stream_ops" {{
     link from="top" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -479,7 +479,7 @@ workflow "lookup" {{
     link from="lj" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -555,7 +555,7 @@ async fn kdl_stateful_interval_join_and_lookup_join() {
         r#"
 mode "standalone"
 node id=1 data_dir="{dir}"
-run "continuous"
+run "stream"
 
 workflow "interval" {{
     source "src_l" connector="mem" component="Left" {{ config key="l" }}
@@ -569,19 +569,20 @@ workflow "interval" {{
     link from="ij" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
     cfg.validate().unwrap();
     let built = ServiceBuilder::empty().connector(conn).build(&cfg).unwrap();
-    let cancel = CancellationToken::new();
-    let cancel_child = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        cancel_child.cancel();
-    });
-    built.into_iter().next().unwrap().run(cancel).await.unwrap();
+    // Stream mode ends when both sources are exhausted: no wall-clock cancel to race.
+    built
+        .into_iter()
+        .next()
+        .unwrap()
+        .run(CancellationToken::new())
+        .await
+        .unwrap();
 
     let batches = captured.lock().unwrap();
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -643,7 +644,7 @@ workflow "in_place_ops" {{
     link from="q" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -814,7 +815,7 @@ workflow "window_fanin" {{
     link from="win" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -924,7 +925,7 @@ workflow "session_win" {{
     link from="sess" to="out"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();
@@ -1014,7 +1015,7 @@ workflow "declarative_branching" {{
     link from="router" to="out_standard" branch="standard"
 }}
 "#,
-        dir = dir.path().display()
+        dir = dir.path().to_string_lossy().replace('\\', "/")
     );
 
     let cfg = ServiceConfig::from_kdl(&kdl).unwrap();

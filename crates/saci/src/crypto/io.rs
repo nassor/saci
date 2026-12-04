@@ -179,6 +179,17 @@ impl<S: Source> Source for DecryptingSource<S> {
         drained.append(&mut self.corrupt);
         drained
     }
+
+    async fn seek(
+        &mut self,
+        target: &crate::io::SeekTarget,
+    ) -> Result<crate::io::SeekOutcome, SaciError> {
+        self.inner.seek(target).await
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        self.inner.position()
+    }
 }
 
 #[cfg(test)]

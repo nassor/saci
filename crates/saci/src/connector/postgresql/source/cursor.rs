@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::SaciError;
+use crate::io::{SeekOutcome, SeekTarget};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use tokio_postgres::types::ToSql;
@@ -769,6 +770,50 @@ impl CursorReader {
             Some(Some(_))
         ))
     }
+
+    /// The committed position as a token for [`seek`](Self::seek): the
+    /// cursor and tiebreak, which a cycle that failed replays from.
+    pub(crate) fn position(&self) -> Option<Vec<u8>> {
+        encode_offset(self.committed.as_ref()?)
+    }
+
+    /// Move the durable cursor to `target`, so the next cycle re-reads from
+    /// there.
+    ///
+    /// A token is written back as the offset row. The origin deletes the row
+    /// and resolves `initial` again, as a source that never ran would. Either
+    /// way the new position is durable before this returns.
+    pub(crate) async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        self.ensure_session().await?;
+        let position = if let Some(token) = &target.position {
+            let offset = decode_offset(token)?;
+            let client = self
+                .connection
+                .as_ref()
+                .expect("session established")
+                .client();
+            self.offsets.store(client, &offset).await?;
+            let position = describe_offset(&offset);
+            self.offset = Some(offset);
+            position
+        } else if target.is_origin() {
+            let client = self
+                .connection
+                .as_ref()
+                .expect("session established")
+                .client();
+            self.offsets.delete(client).await?;
+            self.offset = self.resolve_initial().await?;
+            self.offset
+                .as_ref()
+                .map_or_else(|| "the start of the table".to_string(), describe_offset)
+        } else {
+            return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+        };
+        self.committed = self.offset.clone();
+        self.cycle_start = false;
+        Ok(SeekOutcome::Rewound { position })
+    }
 }
 
 /// Which cursor predicate a statement carries. `pub(crate)` so `source.rs`'s
@@ -784,11 +829,56 @@ pub(crate) enum Shape {
     Pair,
 }
 
+/// Why a database source cannot seek to a time it holds no position for.
+pub(crate) const NO_STORED_POSITION: &str =
+    "no stored position at or before the target; only a reset to origin can seek this source";
+
+/// A committed position as the token [`Source::position`](crate::io::Source::position)
+/// reports: the cursor and the tiebreak, as JSON.
+fn encode_offset(offset: &Offset) -> Option<Vec<u8>> {
+    serde_json::to_vec(&(&offset.cursor, &offset.tiebreak)).ok()
+}
+
+fn decode_offset(token: &[u8]) -> Result<Offset, SaciError> {
+    let (cursor, tiebreak): (String, Option<String>) =
+        serde_json::from_slice(token).map_err(|e| {
+            SaciError::generic(format!(
+                "PostgresSource: the stored position is not a cursor position: {e}"
+            ))
+        })?;
+    Ok(Offset { cursor, tiebreak })
+}
+
+fn describe_offset(offset: &Offset) -> String {
+    match &offset.tiebreak {
+        Some(tiebreak) => format!("cursor {} (tiebreak {tiebreak})", offset.cursor),
+        None => format!("cursor {}", offset.cursor),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::from_kdl_str;
     use serde::Deserialize as _;
+
+    #[test]
+    fn offset_token_round_trips() {
+        for offset in [
+            Offset {
+                cursor: "2026-01-02 03:04:05.123456".to_string(),
+                tiebreak: Some("42".to_string()),
+            },
+            Offset {
+                cursor: "7".to_string(),
+                tiebreak: None,
+            },
+        ] {
+            let token = encode_offset(&offset).expect("the offset encodes");
+            assert_eq!(decode_offset(&token).expect("the token decodes"), offset);
+        }
+        assert!(decode_offset(b"not a position").is_err());
+    }
 
     fn config(extra_mode: &str, fields: &str) -> PostgresSourceConfig {
         let text = format!(

@@ -508,6 +508,212 @@ async fn a_request_for_another_path_is_refused() {
     assert_eq!(response.status(), 404, "another path is refused");
 }
 
+/// Gzip `bytes` the way an OpenTelemetry Collector's `otlphttp` exporter
+/// does before it sends them with `content-encoding: gzip`.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).expect("the bytes compress");
+    encoder.finish().expect("the stream finishes")
+}
+
+/// POST one body at `endpoint` with a `content-encoding` header.
+async fn post_encoded(
+    endpoint: &str,
+    content_type: &str,
+    content_encoding: &str,
+    body: Vec<u8>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    install_ring();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?
+        .post(endpoint)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .header(reqwest::header::CONTENT_ENCODING, content_encoding)
+        .body(body)
+        .send()
+        .await
+}
+
+/// The body the Collector would send for `canonical_batch`, protobuf.
+fn canonical_body() -> Vec<u8> {
+    let request = schema::record_batch_to_export_request(&canonical_batch(), None, None)
+        .expect("the rows build");
+    schema::encode(Encoding::Protobuf, &request).expect("the body encodes")
+}
+
+#[tokio::test]
+async fn a_gzip_body_is_decompressed_and_read_like_a_plain_one() {
+    for header in ["gzip", "identity"] {
+        let mut source =
+            OtlpMetricsSource::new(push_config("/v1/metrics"), None).expect("the listener binds");
+        let endpoint = format!(
+            "http://{}{}",
+            source.local_addr().expect("the push mode binds"),
+            saci::connector::otlp::config::DEFAULT_PATH
+        );
+        let reader = tokio::spawn(async move {
+            source
+                .next_batch()
+                .await
+                .expect("the read succeeds")
+                .expect("a request arrives")
+        });
+        let body = if header == "gzip" {
+            gzip(&canonical_body())
+        } else {
+            canonical_body()
+        };
+        let response = post_encoded(&endpoint, schema::CONTENT_TYPE_PROTOBUF, header, body)
+            .await
+            .expect("the request is answered");
+        assert_eq!(response.status(), 200, "content-encoding: {header}");
+        let received = reader.await.expect("the read task finishes");
+        assert_eq!(received, canonical_batch(), "content-encoding: {header}");
+    }
+}
+
+#[tokio::test]
+async fn a_content_encoding_the_connector_does_not_read_is_refused() {
+    let source =
+        OtlpMetricsSource::new(push_config("/v1/metrics"), None).expect("the listener binds");
+    let endpoint = format!(
+        "http://{}{}",
+        source.local_addr().expect("the push mode binds"),
+        saci::connector::otlp::config::DEFAULT_PATH
+    );
+    start_listening(source);
+    for header in ["br", "deflate", "gzip, br"] {
+        let response = post_encoded(
+            &endpoint,
+            schema::CONTENT_TYPE_PROTOBUF,
+            header,
+            canonical_body(),
+        )
+        .await
+        .expect("the request is answered");
+        assert_eq!(response.status(), 415, "content-encoding: {header}");
+    }
+}
+
+/// A body that is small on the wire and large once inflated must hit the same
+/// cap a plain body does, or a few kilobytes could cost the receiver gigabytes.
+#[tokio::test]
+async fn a_gzip_body_that_inflates_past_the_cap_is_refused() {
+    let mut config = push_config("/v1/metrics");
+    config.max_body_bytes = Some(64 * 1024);
+    let source = OtlpMetricsSource::new(config, None).expect("the listener binds");
+    let endpoint = format!(
+        "http://{}{}",
+        source.local_addr().expect("the push mode binds"),
+        saci::connector::otlp::config::DEFAULT_PATH
+    );
+    start_listening(source);
+    let bomb = gzip(&vec![0_u8; 16 * 1024 * 1024]);
+    assert!(
+        bomb.len() < 64 * 1024,
+        "the bomb fits the wire cap, so only the inflated size can refuse it"
+    );
+    let response = post_encoded(&endpoint, schema::CONTENT_TYPE_PROTOBUF, "gzip", bomb)
+        .await
+        .expect("the request is answered");
+    assert_eq!(
+        response.status(),
+        413,
+        "an oversized inflated body is refused"
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_gzip_under_a_gzip_header_is_a_bad_request() {
+    let source =
+        OtlpMetricsSource::new(push_config("/v1/metrics"), None).expect("the listener binds");
+    let endpoint = format!(
+        "http://{}{}",
+        source.local_addr().expect("the push mode binds"),
+        saci::connector::otlp::config::DEFAULT_PATH
+    );
+    start_listening(source);
+    let response = post_encoded(
+        &endpoint,
+        schema::CONTENT_TYPE_PROTOBUF,
+        "gzip",
+        canonical_body(),
+    )
+    .await
+    .expect("the request is answered");
+    assert_eq!(response.status(), 400);
+}
+
+/// A span whose ids are the wrong length cannot be represented, so the
+/// receiver drops it and says so in `partial_success`, and the valid span
+/// beside it is still delivered.
+#[tokio::test]
+async fn a_span_with_a_wrong_length_id_is_reported_as_rejected() {
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTraceServiceRequest, ExportTraceServiceResponse,
+    };
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+    use saci::connector::otlp::{OtlpTracesSource, OtlpTracesSourceConfig};
+
+    let mut source = OtlpTracesSource::new(
+        OtlpTracesSourceConfig {
+            bind: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("listener binds");
+    let endpoint = format!(
+        "http://{}/v1/traces",
+        source.local_addr().expect("push addr")
+    );
+    let reader = tokio::spawn(async move {
+        source
+            .next_batch()
+            .await
+            .expect("read ok")
+            .expect("some batch")
+    });
+    let span = |trace_id: Vec<u8>, span_id: Vec<u8>| Span {
+        trace_id,
+        span_id,
+        name: "op".to_string(),
+        start_time_unix_nano: 1,
+        end_time_unix_nano: 2,
+        ..Default::default()
+    };
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: None,
+            scope_spans: vec![ScopeSpans {
+                scope: None,
+                spans: vec![span(vec![1; 8], vec![2; 8]), span(vec![1; 16], vec![2; 8])],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    let response = post(
+        &endpoint,
+        schema::CONTENT_TYPE_PROTOBUF,
+        request.encode_to_vec(),
+    )
+    .await
+    .expect("the request is answered");
+    assert_eq!(response.status(), 200);
+    let answer = ExportTraceServiceResponse::decode(response.bytes().await.expect("a body"))
+        .expect("a trace response");
+    let partial = answer
+        .partial_success
+        .expect("the dropped span is reported");
+    assert_eq!(partial.rejected_spans, 1);
+    assert!(!partial.error_message.is_empty());
+    let received = reader.await.expect("join");
+    assert_eq!(received.num_rows(), 1, "only the valid span is delivered");
+}
+
 /// Install the workspace's `ring` crypto provider, once per process.
 ///
 /// `reqwest` is built with `rustls-no-provider`, so its client refuses to build
@@ -614,6 +820,7 @@ async fn otlp_logs_round_trips_protobuf_and_json_over_http() {
                 Arc::new(StringArray::from(vec![Some("order created")])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
                 Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
                 Arc::new(StringArray::from(vec![Some("orders.created")])),
                 Arc::new(StringArray::from(vec![Some("{\"order_id\":1}")])),
@@ -678,6 +885,7 @@ async fn otlp_traces_round_trips_protobuf_and_json_over_http() {
                 Arc::new(StringArray::from(vec!["0123456789abcdef"])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
                 Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
                 Arc::new(StringArray::from(vec!["GET /health"])),
                 Arc::new(StringArray::from(vec!["server"])),
                 Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
@@ -802,6 +1010,7 @@ async fn otlp_logs_and_traces_accept_and_emit_otlp_json_hex_trace_and_span_ids()
             Arc::new(StringArray::from(vec![span_hex])),
             Arc::new(StringArray::from(vec![Some(parent_hex)])),
             Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(arrow_array::UInt32Array::from(vec![None::<u32>])),
             Arc::new(StringArray::from(vec!["GET /spec"])),
             Arc::new(StringArray::from(vec!["server"])),
             Arc::new(UInt64Array::from(vec![1_700_000_000_000_000_000])),
@@ -834,6 +1043,7 @@ async fn otlp_logs_and_traces_accept_and_emit_otlp_json_hex_trace_and_span_ids()
             Arc::new(arrow_array::Int32Array::from(vec![9])),
             Arc::new(StringArray::from(vec![Some("INFO")])),
             Arc::new(StringArray::from(vec![Some("hex check")])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
             Arc::new(StringArray::from(vec![Some(trace_hex)])),
             Arc::new(StringArray::from(vec![Some(span_hex)])),
             Arc::new(arrow_array::UInt32Array::from(vec![Some(1)])),

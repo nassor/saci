@@ -31,8 +31,9 @@ use crate::connector::http::source::{
 };
 use crate::connector::http::tls::TlsFiles;
 use crate::connector::http::{
-    HttpListenConfig, HttpListenSource, HttpSink, HttpSource, HttpVersion, ServerTls,
+    HttpListenConfig, HttpListenSource, HttpSink, HttpSource, HttpVersion,
 };
+use crate::tls::ServerTlsConfig;
 
 /// Whole-request budget when `timeout_ms` is absent.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -729,7 +730,7 @@ fn listen_methods(config: &ConfigValue, what: &str) -> Result<Vec<String>, SaciE
 }
 
 /// The listening source's `tls` block: `cert_file` + `key_file`, plus optional `client_ca_file`.
-fn listen_tls(config: &ConfigValue, what: &str) -> Result<Option<ServerTls>, SaciError> {
+fn listen_tls(config: &ConfigValue, what: &str) -> Result<Option<ServerTlsConfig>, SaciError> {
     let Some(value) = config.get("tls") else {
         return Ok(None);
     };
@@ -764,7 +765,7 @@ fn listen_tls(config: &ConfigValue, what: &str) -> Result<Option<ServerTls>, Sac
     }
     match (cert_file, key_file, client_ca_file) {
         (None, None, None) => Ok(None),
-        (Some(cert_file), Some(key_file), client_ca_file) => Ok(Some(ServerTls {
+        (Some(cert_file), Some(key_file), client_ca_file) => Ok(Some(ServerTlsConfig {
             cert_file,
             key_file,
             client_ca_file,

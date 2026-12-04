@@ -14,8 +14,9 @@
 
 use async_trait::async_trait;
 
+use crate::pipeline::LiveCell;
 use crate::sdk::RouteDecision;
-use crate::{Dataset, Pipeline, SaciResult};
+use crate::{Dataset, Pipeline, SaciError, SaciResult};
 
 /// What a runtime reports about itself beyond [`PipelineRuntime::name`].
 ///
@@ -128,6 +129,50 @@ pub trait PipelineRuntime: Send {
     /// opaque `ensure_plan` failure. A runtime that cannot build a valid template
     /// (e.g. corrupted processor describe) must fail in its constructor instead.
     fn template_dataset(&self) -> Dataset;
+
+    /// `true` when this runtime holds its state in memory between batches and
+    /// serves [`run_live`](Self::run_live): a [`Pipeline`] declared with
+    /// [`live_state`](Pipeline::live_state). A host that sees `false` keeps
+    /// handing `prior` and `RuntimeOutput::state` through
+    /// [`run_batch`](Self::run_batch). The default is `false`.
+    fn keeps_live_state(&self) -> bool {
+        false
+    }
+
+    /// Load the in-memory state from a checkpoint blob, or start cold with
+    /// `None`. This is also the way back from a lost state (a cancelled run, a
+    /// system that replaced the dataset). The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// `blob` does not decode as the runtime's state.
+    fn restore_live_state(&self, _blob: Option<&[u8]>) -> SaciResult<()> {
+        Ok(())
+    }
+
+    /// Run a batch against the in-memory state, without encoding it. The
+    /// returned [`RuntimeOutput::state`] is `None`: ask for the bytes with
+    /// [`encode_live_state`](Self::encode_live_state) when persisting. A
+    /// runtime without live state runs as [`run_batch`](Self::run_batch) with
+    /// no prior.
+    ///
+    /// # Errors
+    ///
+    /// The run's own error, or a non-retryable error when the live state was
+    /// lost and not restored.
+    async fn run_live(&self, data: &mut Dataset) -> SaciResult<RuntimeOutput> {
+        self.run_batch(data, None).await
+    }
+
+    /// The checkpoint blob of the in-memory state, for a host that persists
+    /// it. `None` for a runtime without live state.
+    ///
+    /// # Errors
+    ///
+    /// The live state was lost and not restored, or does not encode.
+    fn encode_live_state(&self) -> SaciResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// A [`PipelineRuntime`] whose state lives entirely in the [`Dataset`].
@@ -240,6 +285,29 @@ impl<T: StatelessRuntime> PipelineRuntime for T {
     }
 }
 
+fn live_state_lost() -> SaciError {
+    SaciError::generic(
+        "live state lost: a run was cancelled or a system replaced the dataset; \
+         restore_live_state to recover",
+    )
+}
+
+/// The routing decision and per-branch payloads the run left on `data`.
+fn take_routing(
+    data: &mut Dataset,
+) -> (
+    Option<Vec<String>>,
+    Option<crate::operators::BranchPayloads>,
+) {
+    let routes = data
+        .take_resource::<RouteDecision>()
+        .map(RouteDecision::into_branches);
+    (
+        routes,
+        data.take_resource::<crate::operators::BranchPayloads>(),
+    )
+}
+
 #[async_trait(?Send)]
 impl PipelineRuntime for Pipeline {
     fn name(&self) -> &str {
@@ -254,10 +322,7 @@ impl PipelineRuntime for Pipeline {
         self.restore_state(data, prior)?;
         Pipeline::run_on(self, data).await?;
         let state = self.capture_state(data)?;
-        let routes = data
-            .take_resource::<RouteDecision>()
-            .map(RouteDecision::into_branches);
-        let branch_batches = data.take_resource::<crate::operators::BranchPayloads>();
+        let (routes, branch_batches) = take_routing(data);
         Ok(RuntimeOutput {
             state,
             routes,
@@ -277,6 +342,85 @@ impl PipelineRuntime for Pipeline {
         RuntimeDescriptorInfo {
             stateful: self.is_stateful(),
             ..Default::default()
+        }
+    }
+
+    fn keeps_live_state(&self) -> bool {
+        self.live_hooks().is_some()
+    }
+
+    fn restore_live_state(&self, blob: Option<&[u8]>) -> SaciResult<()> {
+        let Some(hooks) = self.live_hooks() else {
+            return Ok(());
+        };
+        let cell = match blob {
+            None => LiveCell::Cold,
+            Some(blob) => {
+                let mut scratch = Dataset::new();
+                self.restore_state(&mut scratch, Some(blob))?;
+                match (hooks.extract)(&mut scratch) {
+                    Some(state) => LiveCell::Live(state),
+                    None => LiveCell::Cold,
+                }
+            }
+        };
+        *self.live_cell() = cell;
+        Ok(())
+    }
+
+    async fn run_live(&self, data: &mut Dataset) -> SaciResult<RuntimeOutput> {
+        let Some(hooks) = self.live_hooks() else {
+            return self.run_batch(data, None).await;
+        };
+        // The state leaves the cell for the run, so a run that never finishes
+        // leaves `Lost` behind instead of a stale copy.
+        let previous = std::mem::replace(&mut *self.live_cell(), LiveCell::Lost);
+        match previous {
+            LiveCell::Cold => self.restore_state(data, None)?,
+            LiveCell::Live(state) => (hooks.inject)(data, state),
+            LiveCell::Lost => return Err(live_state_lost()),
+        }
+        let run = Pipeline::run_on(self, data).await;
+        if let Some(state) = (hooks.extract)(data) {
+            *self.live_cell() = LiveCell::Live(state);
+        }
+        run?;
+        if matches!(*self.live_cell(), LiveCell::Lost) {
+            // The same error a bytes host gets when a system dropped the state.
+            return Err(self
+                .capture_state(data)
+                .err()
+                .unwrap_or_else(live_state_lost));
+        }
+        let (routes, branch_batches) = take_routing(data);
+        Ok(RuntimeOutput {
+            state: None,
+            routes,
+            branch_batches,
+        })
+    }
+
+    fn encode_live_state(&self) -> SaciResult<Option<Vec<u8>>> {
+        let Some(hooks) = self.live_hooks() else {
+            return Ok(None);
+        };
+        let mut scratch = Dataset::new();
+        let previous = std::mem::replace(&mut *self.live_cell(), LiveCell::Lost);
+        match previous {
+            LiveCell::Cold => {
+                *self.live_cell() = LiveCell::Cold;
+                self.restore_state(&mut scratch, None)?;
+                self.capture_state(&scratch)
+            }
+            LiveCell::Live(state) => {
+                (hooks.inject)(&mut scratch, state);
+                let blob = self.capture_state(&scratch);
+                if let Some(state) = (hooks.extract)(&mut scratch) {
+                    *self.live_cell() = LiveCell::Live(state);
+                }
+                blob
+            }
+            LiveCell::Lost => Err(live_state_lost()),
         }
     }
 }
@@ -489,5 +633,130 @@ mod tests {
         assert_eq!(out.state, None);
         assert_eq!(out.routes, None);
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use arrow_schema::{DataType, Field, Schema};
+    use async_trait::async_trait;
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::component::Component;
+    use crate::sdk::State;
+    use crate::system::{System, SystemMeta, system_fn};
+
+    thread_local! {
+        /// How many rows this thread's tests have serialized.
+        static ENCODES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Default, Deserialize)]
+    struct Counter {
+        count: i64,
+    }
+
+    impl Serialize for Counter {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            ENCODES.with(|encodes| encodes.set(encodes.get() + 1));
+            #[derive(Serialize)]
+            struct Wire {
+                count: i64,
+            }
+            Wire { count: self.count }.serialize(serializer)
+        }
+    }
+
+    impl Component for Counter {
+        fn name() -> &'static str {
+            "Counter"
+        }
+        fn schema() -> Arc<Schema> {
+            Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::Int64,
+                false,
+            )]))
+        }
+    }
+
+    fn counting() -> Pipeline {
+        Pipeline::new("counting")
+            .live_state::<Counter>()
+            .system(system_fn(
+                SystemMeta::new("inc").writes_resource::<State<Counter>>(),
+                |data| {
+                    State::<Counter>::get_or_insert_default(data)?.count += 1;
+                    Ok(())
+                },
+            ))
+    }
+
+    fn count_in(pipeline: &Pipeline, blob: &[u8]) -> i64 {
+        let mut data = Dataset::new();
+        pipeline.restore_state(&mut data, Some(blob)).unwrap();
+        data.resource::<State<Counter>>().unwrap().rows[0].count
+    }
+
+    struct Hang;
+
+    #[async_trait]
+    impl System for Hang {
+        fn meta(&self) -> SystemMeta {
+            SystemMeta::new("hang").writes_resource::<State<Counter>>()
+        }
+        async fn run(&self, _data: &mut Dataset) -> SaciResult<()> {
+            std::future::pending().await
+        }
+        fn run_sync(&self, _data: &mut Dataset) -> Option<SaciResult<()>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn run_live_keeps_state_without_encoding() {
+        let first = counting();
+        assert!(first.keeps_live_state());
+        first.restore_live_state(None).unwrap();
+        for _ in 0..2 {
+            first.run_live(&mut Dataset::new()).await.unwrap();
+        }
+        assert_eq!(ENCODES.with(Cell::get), 0, "two runs encode nothing");
+
+        let blob = first.encode_live_state().unwrap().expect("a state blob");
+        assert_eq!(ENCODES.with(Cell::get), 1, "persisting encodes once");
+
+        let second = counting();
+        second.restore_live_state(Some(&blob)).unwrap();
+        second.run_live(&mut Dataset::new()).await.unwrap();
+        let blob = second.encode_live_state().unwrap().expect("a state blob");
+        assert_eq!(count_in(&second, &blob), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_live_run_leaves_lost_error() {
+        let pipeline = Pipeline::new("hang").live_state::<Counter>().system(Hang);
+        pipeline.restore_live_state(None).unwrap();
+        let blob = pipeline.encode_live_state().unwrap().expect("cold blob");
+
+        let mut data = Dataset::new();
+        let mut run = Box::pin(pipeline.run_live(&mut data));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(run.as_mut().poll(&mut cx), Poll::Pending));
+        drop(run);
+
+        let err = pipeline.run_live(&mut Dataset::new()).await.unwrap_err();
+        assert!(err.to_string().contains("live state lost"), "{err}");
+        assert!(!err.is_retryable());
+        let err = pipeline.encode_live_state().unwrap_err();
+        assert!(err.to_string().contains("live state lost"), "{err}");
+
+        pipeline.restore_live_state(Some(&blob)).unwrap();
+        assert!(pipeline.encode_live_state().unwrap().is_some());
     }
 }

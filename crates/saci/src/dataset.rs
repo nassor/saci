@@ -160,6 +160,9 @@ mod register;
 mod resources;
 mod write;
 
+#[cfg(feature = "distributed")]
+pub(crate) use ipc::panic_payload_message;
+
 #[cfg(test)]
 mod tests {
     use super::*;

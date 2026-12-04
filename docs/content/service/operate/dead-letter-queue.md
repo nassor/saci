@@ -283,7 +283,7 @@ runner, between passes:
 | `startup` | the workflow's first pass, so a store left by an earlier run is drained before new work |
 | `heal` | a self-healed sink's first successful write after a rebuild |
 | `schedule` | a widening backoff while letters wait: one second, doubling to a minute |
-| `manual` | `POST /api/workflows/{id}/dlq/replay` |
+| `manual` | `POST /api/workflows/{id}/dlq/replay`, in standalone mode only; a cluster node does not mount it |
 
 `replay "before_sources"`, the default, runs at the head of a pass, before the
 first source is drained, so a stored batch reaches its sink ahead of anything
@@ -343,6 +343,12 @@ current schema is the other, written back with the decode failure as its
 reads without decoding it, so a stored row whose envelope columns this queue
 cannot read goes the same way; a row the store's own format refuses never
 reaches the purge, because the source half fails on it first.
+
+In cluster mode each node keeps its own queue. A `redb` store lives under that
+node's `data_dir`, and `GET /api/dlq` and `GET /api/workflows/{id}/dlq` read
+only the node they are sent to. A cluster node mounts no replay `POST`, and a
+node removed with `leave` never replays its `redb` letters, so check its queue
+is empty before the `leave`, or use a `kafka` or `nats` store.
 
 ## Which stores
 
@@ -420,7 +426,7 @@ schema, and a declared `field` is replaced.
 |---|---|
 | `workflow 'orders': dlq store 'mongodb' is not one of redb, kafka, nats` | Name one of the three stores. |
 | `workflow 'orders': source 'orders_in' sets on_corrupt="dlq" without a workflow 'dlq' block` | Declare a workflow `dlq` block, or switch the source's `on_corrupt` policy to `"drop"` or `"fail"`. |
-| `` mode "cluster" does not take a `dlq` block (workflow 'w'): a cluster workflow declares no sink node, so there is nothing to dead-letter `` | Delete the block. A cluster node writes through claims and checkpoints, not sinks. |
+| `workflow 'w': a registered-batch workflow declares no sink node, so there is nothing to dead-letter` | Delete the block, or add a `source` and a `sink` to make the workflow a cluster DAG, which takes a `dlq` block. |
 | `workflow 'orders' dlq "nats": source needs a mode block` | Add `source { mode kind="jetstream" ... }`. The NATS connector needs a mode named. |
 | `workflow 'orders' dlq "nats": source mode kind must be "jetstream"; core NATS is at-most-once and drops a letter published with no subscriber` | Use JetStream on both halves, or pick another store. |
 | `` no connector named 'redb' is registered (required by source 'orders/dlq'): that is a built-in connector this binary was built without, so rebuild or reinstall with `--features connector-redb`, or register your own connector under that name `` | Build with the connector the store needs. Both halves are built when the workflow is, so the message names whichever one is missing. |

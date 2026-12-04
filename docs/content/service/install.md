@@ -104,7 +104,7 @@ aggregation.
 | ClickHouse | no: opt in with `--features connector-clickhouse` |
 | OTLP telemetry | no: opt in with `--features connector-otlp` |
 | Native plugins | no: opt in with `--features plugin-host` |
-| Cluster mode | no: opt in with `--features service-cluster` |
+| Cluster mode | no: opt in with `--features server,service-cluster` |
 
 `cargo install` writes the binary into the cargo bin directory, which the Rust
 installer already put on your PATH, so `saci-service` answers in any shell.
@@ -171,7 +171,7 @@ its flag after `server`, from the same checkout:
   explicit choice. Install with `--features plugin-host`, then follow
   [A Rust plugin](@/service/plugins/rust.md).
 - Cluster mode carries the replication stack, so a cluster node is a
-  deliberate deployment choice. Install with `--features service-cluster`, then
+  deliberate deployment choice. Install with `--features server,service-cluster`, then
   follow [Running a cluster](@/service/operate/cluster.md).
 
 `--features all` turns on every capability at once: all eight connectors above, native plugins and

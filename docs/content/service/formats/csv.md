@@ -118,8 +118,8 @@ Writing takes the columns of each batch it is handed and stores no schema of its
 | `has_headers` | bool | `#true` | on a stream, the reader expects a header row and the writer emits one |
 | `delimiter` | string | `","` | field delimiter byte or `"tab"` / `"\\t"` (emits `text/tab-separated-values`) |
 | `quote` | string | `"\""` | quoting character byte |
-| `escape` | string | none | escape character byte inside quoted fields |
-| `comment` | string | none | comment line prefix byte |
+| `escape` | string | none | escape byte inside quoted fields: one ASCII byte that differs from `quote` |
+| `comment` | string | none | comment line prefix byte: one ASCII byte |
 | `null_value` | string | none | literal string written and parsed as null |
 | `null_regex` | string | none | regex pattern matching null cells on read |
 | `truncated_rows` | bool | `#false` | permit short trailing rows on read |
@@ -142,6 +142,8 @@ look like. The reader has no parser for `binary` or `largeutf8`, so a schema nam
 the read. The one value csv cannot carry is an empty string, which it writes as nothing and reads
 back as a null.
 
+What the writer emits reads back through the same options. With `escape` set, the writer stops doubling quotes: it escapes a quote with the escape byte, doubles the escape byte in string values and in the `null_value` literal, and quotes a value that holds either byte. With `comment` set, the writer quotes every field, so a row whose first field starts with the comment byte is not read back as a comment.
+
 Encoding emits one payload per row, with no header line and no record terminator. Decoding accepts a
 payload either with or without a trailing newline, so a producer that left one on and one that did
 not both decode to one row.
@@ -153,6 +155,7 @@ not both decode to one row.
 | `csv: option 'has_headers' must be a boolean` | write `has_headers=#true` or `#false`, not a string |
 | `csv: reading needs a declared schema; add 'field' entries` | declare `field` lines on the source reading this format |
 | `csv: unknown option '{key}'` | remove the key; supported options are `has_headers`, `delimiter`, `quote`, `escape`, `comment`, `null_value`, `null_regex`, and `truncated_rows` |
+| `csv: escape and quote must differ` | give `escape` and `quote` different bytes |
 
 Some errors wait for a payload rather than the config check: `csv: empty payload` means a message
 arrived with no bytes in it.

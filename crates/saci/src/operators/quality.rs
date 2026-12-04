@@ -4,7 +4,7 @@
 //! `range`, `in_set`, `unique`, and arbitrary SQL `check` expressions) on each
 //! batch and splits rows into valid records and offending quarantine records.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray};
@@ -12,6 +12,7 @@ use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
+use fnv::FnvHashSet;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +23,9 @@ use crate::sdk::{RouteDecision, State};
 use crate::system::{System, SystemMeta};
 
 use super::expr::Expr;
-use super::hash::compute_row_keys;
+use super::hash::intern_row_keys;
 use super::route::BranchPayloads;
+use super::state::{StateRow, row_mut};
 
 /// Action taken when one or more rows violate a [`QualityRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -152,25 +154,44 @@ impl QualityRule {
     }
 }
 
-/// Checkpointable cross-batch uniqueness state for stateful [`QualityRule::Unique`] rules.
+/// Checkpointable cross-batch uniqueness state for stateful [`QualityRule::Unique`]
+/// rules, one row per operator instance.
 ///
-/// Parallel vectors `(rules, keys)` record each seen `(rule_name, row_key)`
-/// pair so the state serializes natively across WASM, native plugin, and
-/// service checkpoints.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Records each seen `(rule_name, row_key)` pair, oldest first within a rule so
+/// a bounded rule evicts in insertion order, and serializes as the parallel
+/// lists `rules` and `keys` across WASM, native plugin, and service
+/// checkpoints. Each system owns the row whose `operator` equals its
+/// [`state_id`](DataQualitySystem::state_id).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(try_from = "DataQualityWire")]
 pub struct DataQualityState {
-    /// Rule name for each tracked unique key entry.
-    pub rules: Vec<String>,
-    /// Canonical row key for each tracked unique key entry.
-    pub keys: Vec<String>,
-    /// Transient O(1) lookup index rebuilt lazily after deserialization.
-    #[serde(skip)]
-    index: HashSet<(String, String)>,
+    /// The state id of the system this row belongs to.
+    pub operator: String,
+    rules: BTreeMap<Arc<str>, RuleKeys>,
+    /// What the running batch changed, undone if the batch fails. Empty
+    /// between batches and never serialized.
+    journal: Vec<JournalEntry>,
+}
+
+/// The keys one rule has seen: in insertion order, and as a set for lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuleKeys {
+    name: Arc<str>,
+    fifo: VecDeque<Arc<str>>,
+    set: FnvHashSet<Arc<str>>,
+}
+
+/// One key a batch inserted (the newest of its rule), and the oldest key it
+/// evicted to make room.
+#[derive(Debug, Clone)]
+struct JournalEntry {
+    rule: Arc<str>,
+    evicted: Option<Arc<str>>,
 }
 
 impl PartialEq for DataQualityState {
     fn eq(&self, other: &Self) -> bool {
-        self.rules == other.rules && self.keys == other.keys
+        self.operator == other.operator && self.rules == other.rules
     }
 }
 
@@ -180,57 +201,148 @@ impl DataQualityState {
     /// Clears all tracked uniqueness keys across every rule.
     pub fn clear(&mut self) {
         self.rules.clear();
-        self.keys.clear();
-        self.index.clear();
+        self.journal.clear();
     }
 
     /// Number of unique keys tracked across all stateful rules.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.rules.values().map(|keys| keys.fifo.len()).sum()
     }
 
     /// Returns `true` if no keys are currently tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.rules.is_empty()
     }
 
-    fn ensure_index(&mut self) {
-        if self.index.len() != self.keys.len() {
-            self.index.clear();
-            for (r, k) in self.rules.iter().zip(self.keys.iter()) {
-                self.index.insert((r.clone(), k.clone()));
+    /// Record `key` for `rule_name` and return `true` when it was new. At
+    /// `max_keys` (when positive) the rule's oldest key is evicted first.
+    fn insert_bounded(&mut self, rule_name: &str, key: &str, max_keys: Option<usize>) -> bool {
+        let keys = match self.rules.get_mut(rule_name) {
+            Some(keys) => keys,
+            None => {
+                let name: Arc<str> = Arc::from(rule_name);
+                self.rules
+                    .entry(Arc::clone(&name))
+                    .or_insert_with(|| RuleKeys {
+                        name,
+                        fifo: VecDeque::new(),
+                        set: FnvHashSet::default(),
+                    })
             }
-        }
-    }
-
-    fn insert_bounded(&mut self, rule_name: &str, key: String, max_keys: Option<usize>) -> bool {
-        self.ensure_index();
-        let entry = (rule_name.to_string(), key.clone());
-        if self.index.contains(&entry) {
+        };
+        if keys.set.contains(key) {
             return false;
         }
+        let mut evicted = None;
         if let Some(limit) = max_keys
             && limit > 0
+            && keys.fifo.len() >= limit
+            && let Some(oldest) = keys.fifo.pop_front()
         {
-            let count = self
-                .rules
-                .iter()
-                .filter(|r| r.as_str() == rule_name)
-                .count();
-            if count >= limit
-                && let Some(pos) = self.rules.iter().position(|r| r.as_str() == rule_name)
-            {
-                let old_rule = self.rules.remove(pos);
-                let old_key = self.keys.remove(pos);
-                self.index.remove(&(old_rule, old_key));
+            keys.set.remove(&oldest);
+            evicted = Some(oldest);
+        }
+        let key: Arc<str> = Arc::from(key);
+        keys.set.insert(Arc::clone(&key));
+        keys.fifo.push_back(key);
+        self.journal.push(JournalEntry {
+            rule: Arc::clone(&keys.name),
+            evicted,
+        });
+        true
+    }
+
+    /// Undo every insertion of the journaled batch, newest first.
+    fn rollback(&mut self) {
+        while let Some(entry) = self.journal.pop() {
+            let Some(keys) = self.rules.get_mut(&*entry.rule) else {
+                continue;
+            };
+            if let Some(inserted) = keys.fifo.pop_back() {
+                keys.set.remove(&inserted);
+            }
+            if let Some(oldest) = entry.evicted {
+                keys.set.insert(Arc::clone(&oldest));
+                keys.fifo.push_front(oldest);
+            }
+            if keys.fifo.is_empty() {
+                self.rules.remove(&*entry.rule);
             }
         }
-        self.index.insert(entry);
-        self.rules.push(rule_name.to_string());
-        self.keys.push(key);
-        true
+    }
+}
+
+impl StateRow for DataQualityState {
+    fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    fn set_operator(&mut self, id: &str) {
+        id.clone_into(&mut self.operator);
+    }
+}
+
+/// The checkpoint form: `(rules[i], keys[i])` pairs, grouped by rule and oldest
+/// first within it.
+#[derive(Serialize)]
+struct DataQualityWireRef<'a> {
+    operator: &'a str,
+    rules: Vec<&'a str>,
+    keys: Vec<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct DataQualityWire {
+    operator: String,
+    rules: Vec<String>,
+    keys: Vec<String>,
+}
+
+impl Serialize for DataQualityState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut rules = Vec::with_capacity(self.len());
+        let mut keys = Vec::with_capacity(self.len());
+        for rule in self.rules.values() {
+            for key in &rule.fifo {
+                rules.push(&*rule.name);
+                keys.push(&**key);
+            }
+        }
+        DataQualityWireRef {
+            operator: &self.operator,
+            rules,
+            keys,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<DataQualityWire> for DataQualityState {
+    type Error = String;
+
+    fn try_from(wire: DataQualityWire) -> Result<Self, String> {
+        if wire.rules.len() != wire.keys.len() {
+            return Err(format!(
+                "DataQualityState: {} rules but {} keys",
+                wire.rules.len(),
+                wire.keys.len()
+            ));
+        }
+        let mut state = Self {
+            operator: wire.operator,
+            ..Self::default()
+        };
+        for (rule, key) in wire.rules.iter().zip(&wire.keys) {
+            if !state.insert_bounded(rule, key, None) {
+                return Err(format!(
+                    "DataQualityState: key {key:?} of rule {rule:?} appears twice"
+                ));
+            }
+        }
+        state.journal.clear();
+        Ok(state)
     }
 }
 
@@ -241,11 +353,12 @@ impl Component for DataQualityState {
 
     fn schema() -> Arc<Schema> {
         use serde_arrow::schema::{SchemaLike as _, TracingOptions};
-        let sample = DataQualityState {
-            rules: vec!["r".to_string()],
-            keys: vec!["k".to_string()],
+        let mut sample = DataQualityState {
+            operator: "x".to_string(),
             ..Self::default()
         };
+        sample.insert_bounded("r", "k", None);
+        sample.journal.clear();
         let fields =
             Vec::<arrow_schema::FieldRef>::from_samples(&[sample], TracingOptions::default())
                 .expect("DataQualityState schema traces from sample");
@@ -281,6 +394,8 @@ pub struct DataQualitySystem {
     compiled: Vec<CompiledRule>,
     on_violation: QualityFailureAction,
     include_diagnostics: bool,
+    state_id: String,
+    custom_state_id: bool,
     fallback_state: Mutex<DataQualityState>,
 }
 
@@ -298,6 +413,8 @@ impl Clone for DataQualitySystem {
             compiled: self.compiled.clone(),
             on_violation: self.on_violation,
             include_diagnostics: self.include_diagnostics,
+            state_id: self.state_id.clone(),
+            custom_state_id: self.custom_state_id,
             fallback_state: Mutex::new(guard.clone()),
         }
     }
@@ -321,7 +438,7 @@ impl DataQualitySystem {
             compiled.push(compile_rule(rule)?);
         }
         let comp = intern_component_name(component);
-        Ok(Self {
+        let mut system = Self {
             source_component: comp,
             target_component: comp,
             quarantine_component: None,
@@ -329,15 +446,41 @@ impl DataQualitySystem {
             compiled,
             on_violation: QualityFailureAction::Quarantine,
             include_diagnostics: false,
+            state_id: String::new(),
+            custom_state_id: false,
             fallback_state: Mutex::new(DataQualityState::default()),
-        })
+        };
+        system.refresh_default_state_id();
+        Ok(system)
     }
 
     /// Write valid rows into `target` instead of mutating `source_component` in place.
     #[must_use]
     pub fn into_component(mut self, target: &str) -> Self {
         self.target_component = intern_component_name(target);
+        self.refresh_default_state_id();
         self
+    }
+
+    /// Name the [`DataQualityState`] row this system owns, replacing the
+    /// default `quality:{source}>{target}:{rule names}`.
+    #[must_use]
+    pub fn state_id(mut self, id: impl Into<String>) -> Self {
+        self.state_id = id.into();
+        self.custom_state_id = true;
+        self
+    }
+
+    fn refresh_default_state_id(&mut self) {
+        if !self.custom_state_id {
+            let names: Vec<&str> = self.rules.iter().map(QualityRule::rule_name).collect();
+            self.state_id = format!(
+                "quality:{}>{}:{}",
+                self.source_component,
+                self.target_component,
+                names.join(",")
+            );
+        }
     }
 
     /// Also write quarantined rows into `component` in [`Dataset`] (useful for
@@ -384,8 +527,14 @@ impl DataQualitySystem {
     /// Compute the quarantine [`SchemaRef`] given `input_schema`.
     #[must_use]
     pub fn quarantine_schema(&self, input_schema: &Schema) -> SchemaRef {
+        self.quarantine_schema_ref(&Arc::new(input_schema.clone()))
+    }
+
+    /// The quarantine schema of `input_schema`: the schema itself, shared, when
+    /// diagnostics are off.
+    fn quarantine_schema_ref(&self, input_schema: &SchemaRef) -> SchemaRef {
         if !self.include_diagnostics {
-            return Arc::new(input_schema.clone());
+            return Arc::clone(input_schema);
         }
         let mut fields = input_schema.fields().to_vec();
         fields.push(Arc::new(Field::new("__dq_rule", DataType::Utf8, false)));
@@ -409,8 +558,30 @@ impl DataQualitySystem {
         batch: &RecordBatch,
         state: Option<&mut DataQualityState>,
     ) -> SaciResult<QualitySplit> {
+        // A failing batch must leave the state as it found it, so what a batch
+        // changes is journaled and undone on any error, `Fail` included.
+        let mut state = state;
+        if let Some(state) = state.as_deref_mut() {
+            state.journal.clear();
+        }
+        let result = self.evaluate_rules(batch, state.as_deref_mut());
+        if let Some(state) = state {
+            if result.is_ok() {
+                state.journal.clear();
+            } else {
+                state.rollback();
+            }
+        }
+        result
+    }
+
+    fn evaluate_rules(
+        &self,
+        batch: &RecordBatch,
+        state: Option<&mut DataQualityState>,
+    ) -> SaciResult<QualitySplit> {
         let n = batch.num_rows();
-        let q_schema = self.quarantine_schema(batch.schema_ref());
+        let q_schema = self.quarantine_schema_ref(batch.schema_ref());
         if n == 0 {
             return Ok(QualitySplit {
                 valid: batch.clone(),
@@ -418,37 +589,40 @@ impl DataQualitySystem {
             });
         }
 
-        let mut row_failed = vec![false; n];
-        let mut first_rule: Vec<Option<String>> = vec![None; n];
-        let mut first_col: Vec<Option<String>> = vec![None; n];
-        let mut first_reason: Vec<Option<String>> = vec![None; n];
+        // The index of the first rule each row violates, `u32::MAX` for none,
+        // and each rule's reason, built once.
+        let mut first_rule = vec![u32::MAX; n];
+        let mut reasons: Vec<String> = Vec::with_capacity(self.rules.len());
 
         let mut state_opt = state;
-        for (rule, compiled) in self.rules.iter().zip(self.compiled.iter()) {
+        for (rule_idx, (rule, compiled)) in self.rules.iter().zip(self.compiled.iter()).enumerate()
+        {
             let state_ref = state_opt.as_deref_mut();
             let (pass_mask, reason_msg) = evaluate_rule(rule, compiled, batch, state_ref)?;
-            for i in 0..n {
-                if !pass_mask[i] && !row_failed[i] {
-                    row_failed[i] = true;
-                    first_rule[i] = Some(rule.rule_name().to_string());
-                    first_col[i] = Some(rule.column_label());
-                    first_reason[i] = Some(reason_msg.clone());
+            reasons.push(reason_msg);
+            for (row, passed) in pass_mask.iter().enumerate() {
+                if !passed && first_rule[row] == u32::MAX {
+                    first_rule[row] = rule_idx as u32;
                 }
             }
         }
 
-        let failed_count = row_failed.iter().filter(|f| **f).count();
+        let failed_count = first_rule.iter().filter(|&&r| r != u32::MAX).count();
         if failed_count > 0 && self.on_violation == QualityFailureAction::Fail {
-            let first_idx = row_failed.iter().position(|f| *f).unwrap_or(0);
-            let r_name = first_rule[first_idx].as_deref().unwrap_or("unknown");
-            let r_reason = first_reason[first_idx].as_deref().unwrap_or("violation");
+            let first_idx = first_rule.iter().position(|&r| r != u32::MAX).unwrap_or(0);
+            let rule_idx = first_rule[first_idx] as usize;
+            let r_name = self
+                .rules
+                .get(rule_idx)
+                .map_or("unknown", QualityRule::rule_name);
+            let r_reason = reasons.get(rule_idx).map_or("violation", String::as_str);
             return Err(SaciError::generic(format!(
                 "data quality rule '{r_name}' failed for {failed_count} row(s): {r_reason}"
             )));
         }
 
-        let valid_bool: BooleanArray = row_failed.iter().map(|f| Some(!*f)).collect();
-        let invalid_bool: BooleanArray = row_failed.iter().map(|f| Some(*f)).collect();
+        let valid_bool: BooleanArray = first_rule.iter().map(|&r| Some(r == u32::MAX)).collect();
+        let invalid_bool: BooleanArray = first_rule.iter().map(|&r| Some(r != u32::MAX)).collect();
 
         let valid = filter_record_batch(batch, &valid_bool)
             .map_err(|e| SaciError::generic(format!("quality filter valid: {e}")))?;
@@ -463,20 +637,21 @@ impl DataQualitySystem {
         let quarantine = if !self.include_diagnostics {
             raw_quarantine
         } else {
-            let mut rules_col = Vec::with_capacity(failed_count);
-            let mut cols_col = Vec::with_capacity(failed_count);
-            let mut reasons_col = Vec::with_capacity(failed_count);
-            for i in 0..n {
-                if row_failed[i] {
-                    rules_col.push(first_rule[i].clone().unwrap_or_default());
-                    cols_col.push(first_col[i].clone().unwrap_or_default());
-                    reasons_col.push(first_reason[i].clone().unwrap_or_default());
-                }
-            }
+            let labels: Vec<String> = self.rules.iter().map(QualityRule::column_label).collect();
+            let failing = || {
+                first_rule
+                    .iter()
+                    .filter(|&&r| r != u32::MAX)
+                    .map(|&r| r as usize)
+            };
+            let rules_col: StringArray =
+                failing().map(|r| Some(self.rules[r].rule_name())).collect();
+            let cols_col: StringArray = failing().map(|r| Some(labels[r].as_str())).collect();
+            let reasons_col: StringArray = failing().map(|r| Some(reasons[r].as_str())).collect();
             let mut cols = raw_quarantine.columns().to_vec();
-            cols.push(Arc::new(StringArray::from(rules_col)));
-            cols.push(Arc::new(StringArray::from(cols_col)));
-            cols.push(Arc::new(StringArray::from(reasons_col)));
+            cols.push(Arc::new(rules_col));
+            cols.push(Arc::new(cols_col));
+            cols.push(Arc::new(reasons_col));
             RecordBatch::try_new(q_schema, cols).map_err(|e| {
                 SaciError::generic(format!("quality attach diagnostics columns: {e}"))
             })?
@@ -498,10 +673,8 @@ impl DataQualitySystem {
         };
 
         let split = if let Some(state_res) = data.get_resource_mut::<State<DataQualityState>>() {
-            if state_res.rows.is_empty() {
-                state_res.rows.push(DataQualityState::default());
-            }
-            self.evaluate_batch(&batch, Some(&mut state_res.rows[0]))?
+            let row = row_mut(&mut state_res.rows, &self.state_id);
+            self.evaluate_batch(&batch, Some(row))?
         } else {
             let mut guard = self
                 .fallback_state
@@ -775,21 +948,22 @@ fn evaluate_rule(
                     })
                 })
                 .collect::<SaciResult<Vec<_>>>()?;
-            let row_keys = compute_row_keys(&key_cols)?;
-            let mut local_seen = HashSet::new();
-            let mut mask = Vec::with_capacity(n);
-            match (*stateful, state) {
-                (true, Some(st)) => {
-                    for (_hash, key) in row_keys {
-                        mask.push(st.insert_bounded(name, key, *max_keys));
-                    }
-                }
+            let row_keys = intern_row_keys(&key_cols, None)?;
+            let mask: Vec<bool> = match (*stateful, state) {
+                (true, Some(st)) => row_keys
+                    .ids
+                    .iter()
+                    .map(|&id| st.insert_bounded(name, &row_keys.keys[id as usize], *max_keys))
+                    .collect(),
                 _ => {
-                    for (_hash, key) in row_keys {
-                        mask.push(local_seen.insert(key));
-                    }
+                    let mut seen = vec![false; row_keys.keys.len()];
+                    row_keys
+                        .ids
+                        .iter()
+                        .map(|&id| !std::mem::replace(&mut seen[id as usize], true))
+                        .collect()
                 }
-            }
+            };
             Ok((mask, format!("duplicate key on ({})", columns.join(", "))))
         }
         QualityRule::Check { name, expr } => {
@@ -1064,5 +1238,100 @@ mod tests {
             "id=2 is still present so duplicate fails"
         );
         assert_eq!(state.len(), 2);
+    }
+
+    #[test]
+    fn fail_action_rolls_back_unique_keys() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        )
+        .unwrap();
+        let sys = DataQualitySystem::new(
+            "Order",
+            vec![
+                QualityRule::Unique {
+                    name: "u".to_string(),
+                    columns: vec!["id".to_string()],
+                    stateful: true,
+                    max_keys: Some(2),
+                },
+                QualityRule::Check {
+                    name: "small".to_string(),
+                    expr: "id < 3".to_string(),
+                },
+            ],
+        )
+        .unwrap()
+        .on_violation(QualityFailureAction::Fail);
+
+        let mut state = DataQualityState::default();
+        sys.evaluate_batch(&batch.slice(0, 2), Some(&mut state))
+            .unwrap();
+        let before = state.clone();
+        assert_eq!(state.len(), 2);
+
+        // Row 3 fails the check, so the batch fails: the keys the unique rule
+        // saw (and the one it evicted for them) must not stay recorded.
+        sys.evaluate_batch(&batch, Some(&mut state)).unwrap_err();
+        assert_eq!(state, before);
+        // The same keys are still duplicates, not forgotten and not doubled.
+        let err = sys
+            .evaluate_batch(&batch.slice(0, 2), Some(&mut state))
+            .unwrap_err();
+        assert!(err.message().contains("failed for 2 row(s)"), "got: {err}");
+    }
+
+    #[test]
+    fn diagnostics_off_quarantine_schema_is_shared() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let empty = RecordBatch::new_empty(schema);
+        let sys = DataQualitySystem::new(
+            "Order",
+            vec![QualityRule::NotNull {
+                name: "id".to_string(),
+                column: "id".to_string(),
+            }],
+        )
+        .unwrap();
+        let split = sys.evaluate_batch(&empty, None).unwrap();
+        assert!(Arc::ptr_eq(&split.quarantine.schema(), &empty.schema()));
+    }
+
+    #[test]
+    fn quality_state_roundtrips_keys_in_order_and_drops_the_journal() {
+        let mut state = DataQualityState {
+            operator: "data_quality:x".to_string(),
+            ..DataQualityState::default()
+        };
+        for (rule, key) in [
+            ("unique_id", "a"),
+            ("unique_id", "b"),
+            ("unique_id", "c"),
+            ("unique_sku", "z"),
+        ] {
+            assert!(state.insert_bounded(rule, key, None));
+        }
+        assert!(
+            !state.journal.is_empty(),
+            "inserts are journalled until the batch ends"
+        );
+
+        let batch = DataQualityState::to_record_batch(std::slice::from_ref(&state)).unwrap();
+        let restored = DataQualityState::from_record_batch(&batch).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].operator, "data_quality:x");
+        assert_eq!(restored[0].rules, state.rules);
+        assert_eq!(
+            restored[0].rules["unique_id"]
+                .fifo
+                .iter()
+                .map(|k| &**k)
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"],
+            "keys keep their insertion order, which decides eviction"
+        );
+        assert!(restored[0].journal.is_empty());
     }
 }

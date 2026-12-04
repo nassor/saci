@@ -72,6 +72,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::SaciError;
+use crate::io::{SeekOutcome, SeekTarget};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use mysql_async::prelude::Queryable;
@@ -636,6 +637,55 @@ impl CursorReader {
             );
         }
         Ok(())
+    }
+
+    /// The committed position as a token for [`seek`](Self::seek): the
+    /// cursor and tiebreak, which a cycle that failed replays from.
+    pub(crate) fn position(&self) -> Option<Vec<u8>> {
+        encode_offset(self.committed.as_ref()?)
+    }
+
+    /// Move the durable cursor to `target`, so the next cycle re-reads from
+    /// there.
+    ///
+    /// A token is written back as the offset row, and is durable before this
+    /// returns. The origin deletes the row and resolves `initial` again, as a
+    /// source that never ran would; that initial offset is stored with the
+    /// first cycle, as a fresh start stores it.
+    pub(crate) async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        self.ensure_session().await?;
+        let position = if let Some(token) = &target.position {
+            let offset = decode_offset(token)?;
+            self.validate_stored(&offset)?;
+            let session = self.session.as_mut().expect("session");
+            let flavor = session.flavor;
+            if let Err(e) = self.offsets.store(&mut session.conn, flavor, &offset).await {
+                self.instruments.error("offset");
+                self.session = None;
+                return Err(e);
+            }
+            self.store_pending = false;
+            let position = describe_offset(&offset);
+            self.offset = Some(offset);
+            position
+        } else if target.is_origin() {
+            let session = self.session.as_mut().expect("session");
+            if let Err(e) = self.offsets.delete(&mut session.conn).await {
+                self.instruments.error("offset");
+                self.session = None;
+                return Err(e);
+            }
+            let resolved = self.resolve_initial().await?;
+            self.store_pending = resolved.is_some();
+            self.offset = resolved;
+            self.offset
+                .as_ref()
+                .map_or_else(|| "the start of the table".to_string(), describe_offset)
+        } else {
+            return Ok(SeekOutcome::Unsupported(NO_STORED_POSITION));
+        };
+        self.committed = self.offset.clone();
+        Ok(SeekOutcome::Rewound { position })
     }
 
     /// Refuse a stored offset the cursor's type cannot bind: bound as NULL it
@@ -1503,6 +1553,33 @@ impl CursorReader {
             self.session = None;
         }
         SaciError::generic(format!("{WHAT}: {context}: {}", mysql_detail(e)))
+    }
+}
+
+/// Why a database source cannot seek to a time it holds no position for.
+pub(crate) const NO_STORED_POSITION: &str =
+    "no stored position at or before the target; only a reset to origin can seek this source";
+
+/// A committed position as the token [`Source::position`](crate::io::Source::position)
+/// reports: the cursor and the tiebreak, as JSON.
+fn encode_offset(offset: &Offset) -> Option<Vec<u8>> {
+    serde_json::to_vec(&(&offset.cursor, &offset.tiebreak)).ok()
+}
+
+fn decode_offset(token: &[u8]) -> Result<Offset, SaciError> {
+    let (cursor, tiebreak): (String, Option<String>) =
+        serde_json::from_slice(token).map_err(|e| {
+            SaciError::generic(format!(
+                "{WHAT}: the stored position is not a cursor position: {e}"
+            ))
+        })?;
+    Ok(Offset { cursor, tiebreak })
+}
+
+fn describe_offset(offset: &Offset) -> String {
+    match &offset.tiebreak {
+        Some(tiebreak) => format!("cursor {} (tiebreak {tiebreak})", offset.cursor),
+        None => format!("cursor {}", offset.cursor),
     }
 }
 

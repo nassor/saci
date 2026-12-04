@@ -60,12 +60,14 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Decode callback for one OTLP signal (metrics, logs, or traces).
 ///
-/// Returns `(batch, encoded_response_bytes, optional_rejected_summary)`.
+/// Takes the schema every batch of the source carries, so a request converts
+/// straight onto it. Returns `(batch, encoded_response_bytes,
+/// optional_rejected_summary)`.
 pub(crate) type DecodeSignalFn = dyn Fn(
         &'static str,
         Encoding,
         &[u8],
-        Option<&Schema>,
+        &Arc<Schema>,
     ) -> Result<(RecordBatch, Vec<u8>, Option<RejectedPoints>), SaciError>
     + Send
     + Sync;
@@ -94,8 +96,6 @@ pub(crate) struct OtlpHttpSource {
     what: &'static str,
     /// The schema every batch carries: the declared one, or the canonical one.
     schema: Arc<Schema>,
-    /// The declared schema, which the rows are projected onto.
-    target: Option<Arc<Schema>>,
     decode: Arc<DecodeSignalFn>,
     state: State,
 }
@@ -139,7 +139,7 @@ struct PushHandler {
     path: String,
     max_body_bytes: usize,
     bearer: Option<Vec<u8>>,
-    target: Option<Arc<Schema>>,
+    schema: Arc<Schema>,
     decode: Arc<DecodeSignalFn>,
     tx: mpsc::Sender<Result<RecordBatch, SaciError>>,
 }
@@ -174,10 +174,66 @@ enum BodyRead {
     Failed(String),
 }
 
+/// The `content-encoding` of a request body this connector reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentEncoding {
+    /// No `content-encoding` header, or `identity`.
+    Identity,
+    Gzip,
+}
+
+impl ContentEncoding {
+    /// The encoding the request declares, or the header's value when it names
+    /// one this connector does not read. OTLP/HTTP lets an exporter compress
+    /// with gzip, and the OpenTelemetry Collector's does by default.
+    fn from_headers(headers: &HeaderMap) -> Result<Self, String> {
+        let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
+        let Some(first) = values.next() else {
+            return Ok(Self::Identity);
+        };
+        let name = first.to_str().ok().map(str::trim);
+        // A second header line would stack another encoding on the first.
+        match (name, values.next().is_some()) {
+            (Some(name), false) if name.is_empty() || name.eq_ignore_ascii_case("identity") => {
+                Ok(Self::Identity)
+            }
+            (Some(name), false) if name.eq_ignore_ascii_case("gzip") => Ok(Self::Gzip),
+            _ => Err(String::from_utf8_lossy(first.as_bytes()).into_owned()),
+        }
+    }
+}
+
+/// Why a request body gave no batch.
+#[derive(Debug)]
+enum Refused {
+    /// The body inflates past `max_body_bytes`.
+    TooLarge,
+    Unreadable(SaciError),
+}
+
+/// Inflate one gzip body, reading at most `max_bytes` of output so a small
+/// body cannot expand without limit.
+fn gunzip(what: &str, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Refused> {
+    use std::io::Read as _;
+    let mut inflated = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut inflated)
+        .map_err(|e| {
+            Refused::Unreadable(SaciError::generic(format!(
+                "{what}: the gzip body could not be inflated: {e}"
+            )))
+        })?;
+    if inflated.len() > max_bytes {
+        return Err(Refused::TooLarge);
+    }
+    Ok(inflated)
+}
+
 fn metrics_decoder() -> Arc<DecodeSignalFn> {
-    Arc::new(|what, encoding, body, target| {
+    Arc::new(|what, encoding, body, schema| {
         let request = schema::decode(encoding, what, body)?;
-        let (batch, conversion) = schema::export_request_to_record_batches(&request, target)?;
+        let (batch, conversion) = schema::export_request_onto(&request, schema)?;
         let response = schema::response_for(&conversion);
         let encoded = schema::encode_response(encoding, &response)?;
         Ok((batch, encoded, conversion.rejected))
@@ -240,10 +296,10 @@ impl OtlpHttpSource {
         target: Option<Arc<Schema>>,
         decode: Arc<DecodeSignalFn>,
     ) -> Result<Self, SaciError> {
-        let schema = target.as_ref().map_or(default_schema, Arc::clone);
+        let schema = target.unwrap_or(default_schema);
         let state = match mode {
             SourceMode::Push(push) => {
-                let bound = bind_listener(what, &push, target.clone(), Arc::clone(&decode))?;
+                let bound = bind_listener(what, &push, Arc::clone(&schema), Arc::clone(&decode))?;
                 State::Push {
                     listener: Some(bound.listener),
                     local_addr: bound.local_addr,
@@ -259,7 +315,6 @@ impl OtlpHttpSource {
         Ok(Self {
             what,
             schema,
-            target,
             decode,
             state,
         })
@@ -311,7 +366,7 @@ impl OtlpHttpSource {
 async fn fetch(
     pull: &mut PullState,
     decode: &DecodeSignalFn,
-    target: Option<&Schema>,
+    schema: &Arc<Schema>,
 ) -> Result<(), SaciError> {
     let what = pull.what;
     let response = pull
@@ -343,7 +398,7 @@ async fn fetch(
         )));
     };
     let body = read_capped(what, response, pull.max_body_bytes).await?;
-    let (batch, _resp, rejected) = decode(what, encoding, &body, target)?;
+    let (batch, _resp, rejected) = decode(what, encoding, &body, schema)?;
     report_rejected(what, rejected.as_ref());
     if batch.num_rows() > 0 {
         pull.queued.push_back(batch);
@@ -355,7 +410,7 @@ async fn fetch(
 fn bind_listener(
     what: &'static str,
     push: &PushMode,
-    target: Option<Arc<Schema>>,
+    schema: Arc<Schema>,
     decode: Arc<DecodeSignalFn>,
 ) -> Result<PushListener, SaciError> {
     crate::connector::otlp::install_ring();
@@ -385,7 +440,7 @@ fn bind_listener(
             .auth
             .as_ref()
             .map(|auth: &AuthConfig| auth.bearer.clone().into_bytes()),
-        target,
+        schema,
         decode,
         tx,
     });
@@ -495,7 +550,7 @@ impl Source for OtlpHttpSource {
                 None => Ok(None),
             },
             State::Pull(pull) => {
-                let target = self.target.as_deref();
+                let schema = &self.schema;
                 loop {
                     if let Some(batch) = pull.queued.pop_front() {
                         return Ok(Some(batch));
@@ -507,7 +562,7 @@ impl Source for OtlpHttpSource {
                         let interval = pull.interval;
                         tokio::time::sleep(interval).await;
                     }
-                    fetch(pull, decode.as_ref(), target).await?;
+                    fetch(pull, decode.as_ref(), schema).await?;
                     pull.read_before = true;
                     if pull.stop_at_end {
                         pull.done = true;
@@ -535,6 +590,8 @@ async fn accept(
     handler: Arc<PushHandler>,
 ) {
     let what = handler.what;
+    #[cfg(not(feature = "tracing"))]
+    let _ = what;
     loop {
         let (stream, _peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -664,9 +721,16 @@ async fn serve_hyper(
         let answer = handler.unsupported_media_type(&content_type);
         return handler.respond(answer);
     };
+    let content_encoding = match ContentEncoding::from_headers(request.headers()) {
+        Ok(content_encoding) => content_encoding,
+        Err(value) => {
+            let answer = handler.unsupported_content_encoding(&value);
+            return handler.respond(answer);
+        }
+    };
     match read_body(request.into_body(), handler.max_body_bytes).await {
         BodyRead::Whole(body) => {
-            let answer = handler.accept(encoding, &body).await;
+            let answer = handler.accept(encoding, content_encoding, body).await;
             handler.respond(answer)
         }
         BodyRead::Over => {
@@ -782,19 +846,64 @@ impl PushHandler {
         )
     }
 
+    /// The `415` a body under a `content-encoding` this connector does not
+    /// read is answered with.
+    fn unsupported_content_encoding(&self, value: &str) -> Answer {
+        let what = self.what;
+        Answer::refusal(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!(
+                "{what}: content-encoding '{value}' is not supported, and this connector reads gzip and identity"
+            ),
+            false,
+        )
+    }
+
     /// Decode one whole body, queue every row it held, and answer it.
     ///
     /// The rows go down the channel in one send, so a body is taken whole or
     /// not at all: a retry of a request this source refused duplicates no row.
-    async fn accept(&self, encoding: Encoding, body: &Bytes) -> Answer {
-        let (batch, encoded_response, rejected) =
-            match (self.decode)(self.what, encoding, body, self.target.as_deref()) {
-                Ok(decoded) => decoded,
-                Err(e) => {
-                    let _ = self.tx.send(Err(e.clone())).await;
-                    return Answer::refusal(StatusCode::BAD_REQUEST, e.message(), false);
+    async fn accept(
+        &self,
+        encoding: Encoding,
+        content_encoding: ContentEncoding,
+        body: Bytes,
+    ) -> Answer {
+        let decode = Arc::clone(&self.decode);
+        let schema = Arc::clone(&self.schema);
+        let what = self.what;
+        let max_bytes = self.max_body_bytes;
+        // Inflating and decoding cost CPU in proportion to the body, up to
+        // `max_body_bytes` each. They run off the async workers, so one large
+        // export does not stall the other connections, the runner and the
+        // timers that share them.
+        let decoded = tokio::task::spawn_blocking(move || {
+            let inflated;
+            let wire: &[u8] = match content_encoding {
+                ContentEncoding::Identity => &body,
+                ContentEncoding::Gzip => {
+                    inflated = gunzip(what, &body, max_bytes)?;
+                    &inflated
                 }
             };
+            decode(what, encoding, wire, &schema).map_err(Refused::Unreadable)
+        })
+        .await;
+        let (batch, encoded_response, rejected) = match decoded {
+            Ok(Ok(decoded)) => decoded,
+            Ok(Err(Refused::TooLarge)) => return self.too_large(),
+            Ok(Err(Refused::Unreadable(e))) => {
+                let _ = self.tx.send(Err(e.clone())).await;
+                return Answer::refusal(StatusCode::BAD_REQUEST, e.message(), false);
+            }
+            Err(e) => {
+                return Answer::refusal(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{what}: the decode task did not finish: {e}"),
+                    false,
+                );
+            }
+        };
         report_rejected(self.what, rejected.as_ref());
         if batch.num_rows() > 0 && self.tx.send(Ok(batch)).await.is_err() {
             return Answer::refusal(
@@ -855,8 +964,8 @@ mod tests {
     use super::*;
 
     fn handler(push: PushMode) -> Arc<PushHandler> {
-        let listener =
-            bind_listener(WHAT, &push, None, metrics_decoder()).expect("the listener binds");
+        let listener = bind_listener(WHAT, &push, schema::metrics_schema(), metrics_decoder())
+            .expect("the listener binds");
         listener.handler
     }
 
@@ -984,5 +1093,64 @@ mod tests {
         assert!(handler.announced_too_large(&headers));
         headers.insert(header::CONTENT_LENGTH, "10".parse().expect("a value"));
         assert!(!handler.announced_too_large(&headers));
+    }
+
+    fn encoded(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::CONTENT_ENCODING, value.parse().expect("a value"));
+        }
+        headers
+    }
+
+    #[test]
+    fn a_body_is_read_as_gzip_or_identity_and_any_other_encoding_is_named() {
+        assert_eq!(
+            ContentEncoding::from_headers(&HeaderMap::new()),
+            Ok(ContentEncoding::Identity)
+        );
+        for value in ["identity", "Identity", ""] {
+            assert_eq!(
+                ContentEncoding::from_headers(&encoded(&[value])),
+                Ok(ContentEncoding::Identity),
+                "{value:?}"
+            );
+        }
+        for value in ["gzip", "GZIP", " gzip "] {
+            assert_eq!(
+                ContentEncoding::from_headers(&encoded(&[value])),
+                Ok(ContentEncoding::Gzip),
+                "{value:?}"
+            );
+        }
+        for values in [&["br"][..], &["zstd"], &["gzip, br"], &["gzip", "gzip"]] {
+            assert!(
+                ContentEncoding::from_headers(&encoded(values)).is_err(),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gunzip_stops_at_the_cap_rather_than_inflating_the_whole_body() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&[7_u8; 1000])
+            .expect("the bytes compress");
+        let gzipped = encoder.finish().expect("the stream finishes");
+
+        assert_eq!(
+            gunzip(WHAT, &gzipped, 1000).expect("the exact size passes"),
+            vec![7_u8; 1000]
+        );
+        assert!(matches!(
+            gunzip(WHAT, &gzipped, 999),
+            Err(Refused::TooLarge)
+        ));
+        assert!(matches!(
+            gunzip(WHAT, b"not gzip at all", 1000),
+            Err(Refused::Unreadable(_))
+        ));
     }
 }

@@ -71,6 +71,37 @@ fn scalar_at(config: &ConfigValue, dotted: &str) -> Option<String> {
     }
 }
 
+fn append_operator_detail(spec: &super::config::OperatorSpec, detail: &mut Vec<(String, String)>) {
+    if !matches!(spec.kind.as_str(), "exchange" | "repartition" | "shuffle") {
+        return;
+    }
+    let keys = match spec.config.get("keys") {
+        Some(ConfigValue::Array(items)) => {
+            let joined: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+            (!joined.is_empty()).then(|| joined.join(", "))
+        }
+        _ => scalar_at(&spec.config, "keys"),
+    };
+    // Same default as the operator builder: `hash` when `keys` is set,
+    // `round_robin` otherwise.
+    let mode = scalar_at(&spec.config, "mode").unwrap_or_else(|| {
+        if keys.is_some() {
+            "hash".to_string()
+        } else {
+            "round_robin".to_string()
+        }
+    });
+    detail.push(("exchange.mode".to_string(), mode));
+    if let Some(keys) = keys {
+        detail.push(("exchange.keys".to_string(), keys));
+    }
+    for key in ["partitions", "target_ordinal"] {
+        if let Some(value) = scalar_at(&spec.config, key) {
+            detail.push((format!("exchange.{key}"), value));
+        }
+    }
+}
+
 /// Every allowlisted `(key, value)` pair for one connector instance: the keys
 /// the registered connector `connector` lists for `role`. A connector the
 /// registry does not hold gets no detail at all.
@@ -149,6 +180,15 @@ fn node_view(config: &ServiceConfig, registry: &Registry, node: &BuiltNode) -> T
                     "window.allowed_lateness_ms".to_string(),
                     window.allowed_lateness_ms.to_string(),
                 ));
+            }
+
+            if let Some(op) = config
+                .workflows
+                .iter()
+                .flat_map(|w| w.operator.iter())
+                .find(|o| o.id == node.id)
+            {
+                append_operator_detail(op, &mut detail);
             }
 
             // The processor's or plugin's own name identifies which artifact is
@@ -495,6 +535,7 @@ fn processor_topo_node_from_spec(
 ) -> TopoNode {
     #[cfg(feature = "windows")]
     let mut win_cfg: Option<&crate::service::config::WindowConfig> = None;
+    let mut op_cfg: Option<&super::config::OperatorSpec> = None;
 
     let (name, type_name, component, artifact): (
         Option<String>,
@@ -523,6 +564,7 @@ fn processor_topo_node_from_spec(
         {
             win_cfg = o.window.as_ref();
         }
+        op_cfg = Some(o);
         (o.name.clone(), format!("operator:{}", o.kind), None, None)
     } else {
         (None, "processor".to_string(), None, None)
@@ -535,6 +577,9 @@ fn processor_topo_node_from_spec(
             detail.push(("version".to_string(), info.version.clone()));
         }
         detail.push(("stateful".to_string(), info.stateful.to_string()));
+    }
+    if let Some(op) = op_cfg {
+        append_operator_detail(op, &mut detail);
     }
     if let Some(path) = artifact {
         let file_name = std::path::Path::new(path)
@@ -750,6 +795,7 @@ connection url="nats://localhost:4222" password="hunter2"
                 to: "settlements".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -855,6 +901,7 @@ connection url="nats://localhost:4222" password="hunter2"
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, sink];
@@ -887,10 +934,12 @@ connection url="nats://localhost:4222" password="hunter2"
             BuiltEdge {
                 node: 1,
                 branch: Some("high".to_string()),
+                partition_by: None,
             },
             BuiltEdge {
                 node: 2,
                 branch: Some("low".to_string()),
+                partition_by: None,
             },
         ];
         let nodes = [
@@ -929,6 +978,7 @@ connection dsn="postgres://postgres:s3cret@127.0.0.1:5432/saci"
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, sink];
@@ -969,6 +1019,7 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "udp");
         let nodes = [source, sink];
@@ -1015,11 +1066,13 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let mut processor = built_processor("validate", Some("build/validate.wasm"));
         processor.downstream.push(BuiltEdge {
             node: 2,
             branch: None,
+            partition_by: None,
         });
         let sink = built_sink("settlements", "postgresql");
         let nodes = [source, processor, sink];
@@ -1127,6 +1180,7 @@ field "v" type="int64" nullable=#false
                 to: "bridge_out".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -1171,6 +1225,7 @@ field "v" type="int64" nullable=#false
                 to: "orders_out".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             }],
             dlq: None,
             run: None,
@@ -1182,6 +1237,7 @@ field "v" type="int64" nullable=#false
         source.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let bridge_out = built_sink("bridge_out", "channel");
         let producer_nodes = [source, bridge_out];
@@ -1190,6 +1246,7 @@ field "v" type="int64" nullable=#false
         bridge_in.downstream.push(BuiltEdge {
             node: 1,
             branch: None,
+            partition_by: None,
         });
         let orders_out = built_sink("orders_out", "file");
         let consumer_nodes = [bridge_in, orders_out];
@@ -1232,6 +1289,52 @@ field "v" type="int64" nullable=#false
                 from: "bridge_out".to_string(),
                 to: "bridge_in".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn topology_populates_exchange_operator_detail() {
+        let workflow = WorkflowSpec {
+            id: "shuffle_wf".to_string(),
+            name: None,
+            codecs: Vec::new(),
+            schemas: Vec::new(),
+            sources: Vec::new(),
+            wasm: Vec::new(),
+            plugin: Vec::new(),
+            operator: vec![super::super::config::OperatorSpec {
+                id: "ex".to_string(),
+                name: None,
+                kind: "exchange".to_string(),
+                component: Some("Order".to_string()),
+                left: None,
+                into: None,
+                right: None,
+                config: cfg("mode \"hash\"\nkeys \"customer_id\"\n"),
+                window: None,
+            }],
+            sinks: Vec::new(),
+            links: Vec::new(),
+            dlq: None,
+            run: None,
+            schema_evolution: None,
+        };
+        let config = service_config_many(vec![workflow]);
+        let proc = BuiltWorkflow::builder("shuffle_wf")
+            .processor("ex", Pipeline::new("ex"))
+            .build()
+            .unwrap()
+            .nodes
+            .remove(0);
+        let topology = build_topology(&config, &detail_registry(), &[&[proc]], 1);
+        let detail = &topology.workflows[0].nodes[0].detail;
+        assert!(
+            detail.contains(&("exchange.mode".to_string(), "hash".to_string())),
+            "detail={detail:?}"
+        );
+        assert!(
+            detail.contains(&("exchange.keys".to_string(), "customer_id".to_string())),
+            "detail={detail:?}"
         );
     }
 }

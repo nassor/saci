@@ -34,10 +34,10 @@ Each module sits under `crates/saci/src/`. A module exists only when its feature
 | `saci::config` | `config` | The configuration language: parses KDL into `ConfigValue` (an alias for `serde_json::Value`) plus `ConfigMap`, and exports `from_kdl_str`, `from_kdl_str_with_vars`, `one_or_many`, `substitute_env_vars` and `substitute_vars`. `from_kdl_str_with_vars` substitutes and parses in one call, and a parse failure over substituted text names the variables whose values were inserted, plus any holding a backslash or double quote. Values stay out of the message. |
 | `saci::codec` | `codec-api` | The byte-format contract: `Codec`, `BatchReader`, `BatchWriter`, `MessageDecoder`, `MessageShape`, `CodecFactory`, `CodecRegistry` and `ReadInput`. The traits live in `codec::contract`. |
 | `saci::codec::arrow_ipc` | `codec-arrow-ipc` | `ArrowIpcCodec`: stream read and write plus `PerBatch` messages, both over the same Arrow IPC stream encapsulation. Takes no config keys. |
-| `saci::codec::avro` | `codec-avro` | `AvroCodec`: object container files plus `PerRow` messages, framed single-object or Confluent. Config keys `compression` (`AvroCompression`), `schema_id`, plus external Schema Registry integration (`registry_url`, `registry_kind`, `subject`, `auto_register`, `compatibility`, `apicurio_group_id`, `apicurio_artifact_id`, `glue_registry_name`, `glue_schema_name`, `aws_region`, `auth_user`, `auth_password`, `auth_token`). |
+| `saci::codec::avro` | `codec-avro` | `AvroCodec`: object container files plus `PerRow` messages, framed single-object, Confluent, Apicurio or AWS Glue. Config keys `compression` (`AvroCompression`), `schema_id`, plus external Schema Registry integration (`registry_url`, `registry_kind`, `subject`, `auto_register`, `compatibility`, `apicurio_group`, `apicurio_eight_byte_id`, `apicurio_id_kind`, `glue_registry_name`, `glue_schema_name`, `aws_region`, `auth_basic_user`, `auth_basic_password`, `auth_bearer_token`). |
 | `saci::codec::csv` | `codec-csv` | `CsvCodec`: stream read and write plus `PerRow` messages, one record per payload. Config keys `has_headers`, `delimiter`, `quote`, `escape`, `comment`, `null_value`, `null_regex`, `truncated_rows`. |
 | `saci::codec::ndjson` | `codec-ndjson` | `NdjsonCodec`: stream plus `PerRow` messages. Config key `infer_max`. |
-| `saci::codec::parquet` | `codec-parquet` | `ParquetCodec`: stream read and write plus `PerBatch` messages, one whole file per payload. Config keys `compression`, `compression_level`, `max_row_group_size`, `data_page_size_limit`, `dictionary_enabled`, `dictionary_page_size_limit`, `statistics_enabled`, `bloom_filter_enabled`, `bloom_filter_fpp`, `writer_version`; the reader reports `estimated_rows` from row-group metadata. |
+| `saci::codec::parquet` | `codec-parquet` | `ParquetCodec`: stream read and write plus `PerBatch` messages, one whole file per payload. Config keys `compression`, `compression_level`, `max_row_group_size`, `data_page_size_limit`, `dictionary_enabled`, `bloom_filter_enabled`, `bloom_filter_fpp`, `bloom_filter_ndv`, `bloom_filter_columns`, `statistics_enabled`; the reader reports `estimated_rows` from row-group metadata. |
 | `saci::connector` | `connector-api` | The connector contract: `Connector`, `Role`, `ConnectorContext`, `parse_fields` and `parse_optional_fields`. `connector::bridge` holds the `ChannelBridge` trait; `connector::compression`, `connector::partition`, and `connector::table_format` provide stream/object compression, Hive partitioning, and Delta Lake / Iceberg table formats. A connector needs no dependency on the host. |
 | `saci::connector::channel` | `connector-channel` | `ChannelSource`, `ChannelSink`: in-memory mpsc transport. `ChannelRegistry` is the name-keyed bridge pairing a sink in one workflow with a source in another and swapping halves across workflow restarts. |
 | `saci::connector::clickhouse` | `connector-clickhouse` | `ClickhouseSource`, `ClickhouseSink`: ClickHouse HTTP client with native `ArrowStream` format. Source modes `polling`, `dump` and `query`; sink write mode `append` with optional `truncate_before_first_write`. No codec: ClickHouse sends and accepts Arrow IPC streams directly. |
@@ -54,14 +54,15 @@ Each module sits under `crates/saci/src/`. A module exists only when its feature
 | `saci::connector::tcp` | `connector-tcp` | `TcpSource`, `TcpSink`: live length-prefixed frames, decoded and encoded by a codec. |
 | `saci::connector::udp` | `connector-udp` | `UdpSource`, `UdpSink`: fire-and-forget datagrams, one message each, decoded and encoded by a codec. The sink's optional `probe` block is what tells it whether a peer is still there. |
 | `saci::connector::peer` | `connector-peer` | `PeerSource`, `PeerSink`: one SACI service pushing `RecordBatch`es to another over Arrow IPC. A session opens with a hello naming the sending service, workflow and sink node, which the receiving side puts in its own series labels and span fields. |
-| `saci::operators` | always | Tokio-free Arrow operators (`FilterSystem`, `ProjectSystem`, `GroupBySystem`, `WindowAggregateSystem`, `RouteSystem`, `DataQualitySystem`, `SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem`, `IntervalJoinSystem`, `LookupJoinSystem`, `DeduplicateSystem`, `Expr`, `SqlSystem`). Re-exported in `saci::prelude`. |
-| `saci::schema` | always | Schema compatibility checking and batch evolution (`EvolutionPolicy`, `SchemaDiff`, `check_schema_compatibility`, `evolve_batch`). |
+| `saci::operators` | always | Tokio-free Arrow operators (`FilterSystem`, `ProjectSystem`, `GroupBySystem`, `WindowAggregateSystem`, `RouteSystem`, `DataQualitySystem`, `SortSystem`, `TopNSystem`, `UnnestSystem`, `JoinSystem`, `IntervalJoinSystem`, `LookupJoinSystem`, `DeduplicateSystem`, `ExchangeSystem`, `Expr`, `SqlSystem`). Re-exported in `saci::prelude`. |
+| `saci::schema` | always | Schema compatibility checking and batch evolution (`EvolutionPolicy`, `check_schema_compatibility`, `evolve_batch`, `can_widen_type`). |
 | `saci::sdk` | always | The authoring module shared by wasm processors and native plugins: `sdk::State`, `sdk::RouteDecision`, `sdk::Config`, `sdk::Error`, `sdk::Result` and `sdk::host` (`config`, `config_parse`, `trace` to `error`, `metric`, `with_config`). `#[transform]` and `#[fold]` need `derive`, `#[processor]` needs `processor` and `#[plugin]` needs `plugin`; all four are in `saci::prelude`. The canonical WIT package is `crates/saci/wit/pipeline.wit`. |
 | `saci::plugin_abi` | `plugin` or `plugin-host` | The C ABI itself: the two symbols a plugin exports, `saci_abi_version` and `saci_plugin_v1`, the `SaciPluginV1` and `SaciHostV1` vtables they fill, and their layout. The C header is `crates/saci/include/saci_plugin.h`. |
 | `saci::inspector_wire` | `metrics` | The inspector's JSON contract: `Topology`, `Snapshot`, `SpanRecord` and friends. serde only, so both the host and the browser compile it. |
 | `saci::wasm_host` | `wasm-host` | The wasmtime host: `WasmEngine`, `WasmPipelineRuntime` and the `bindgen!` host bindings. |
 | `saci::plugin_host` | `plugin-host` | The native plugin host: `NativePluginRuntime`. |
-| `saci::distributed` | `distributed` | `PartitionSource`, `CheckpointStore`, `DistributedRunner`, `CheckpointStrategy` and `RedbSharedStore`. |
+| `saci::distributed` | `distributed` | `PartitionSource`, `CheckpointStore`, `DistributedRunner`, `CheckpointStrategy`, `RedbSharedStore`, and the peer exchange: `ExchangeRouter`, which moves `RecordBatch`es between cluster nodes outside Raft. |
+| `saci::partition` (re-exported at the crate root) | always | `PartitionMode`, `partition_batch` and `KeyPartition`: split a batch by hash key, round-robin, broadcast or gather. |
 | `saci::inspector` | `inspector` | The in-process telemetry behind the `/ui` dashboard. |
 | `saci::metrics` | `metrics` | The OpenTelemetry instruments. |
 | `saci::tls` | `tls` | Shared `rustls` (`ring` provider) client and server TLS / mutual-TLS configuration loaders (`ClientTlsConfig`, `ServerTlsConfig`). |
@@ -118,7 +119,8 @@ authoring SDK.
   pulls `redb`.
 - `distributed-raft`: the openraft node that replicates the application state:
   `ArrowRedbLogStore`, `ArrowRedbStateMachine`, the driver and the TCP peer transport.
-  `RedbSharedStore::multi_node` proposes every mutation through it (implies `distributed`).
+  `RedbSharedStore::multi_node` proposes every mutation through it (implies `distributed` and
+  `windows`).
 - `parquet-checkpoint`: `ParquetCheckpointStore`, the archival checkpoint store (implies
   `distributed`).
 - `wasm-host`: the wasmtime host, `saci::wasm_host`.
@@ -130,8 +132,9 @@ authoring SDK.
   `parquet-checkpoint`, `tracing`, `metrics`, `trace-context` and `inspector`). It does **not**
   imply `distributed-raft`.
 - `service-cluster`: cluster and raft mode on top of `service` (implies `service` and
-  `distributed-raft`). A cluster node keeps its state under `node.data_dir`, so a cluster binary
-  needs no other feature.
+  `distributed-raft`). A cluster node keeps its state under `node.data_dir`, so it needs no storage
+  feature, but a cluster DAG still needs its source and sink connector features and the
+  registered-batch workflow needs `wasm-host`; `server,service-cluster` brings all of them.
 - `mimalloc`: the mimalloc global allocator for the binary.
 - `server`: what `cargo install saci --features server` builds, a runnable `saci-service` with no
   further flags: `mimalloc`, `service`, `wasm-host`, `windows`, `parquet-checkpoint`, `crypto`,

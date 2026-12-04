@@ -5,11 +5,16 @@
 //! batches down a bounded channel; [`Source::next_batch`] awaits that channel.
 //! The executor never blocks on the disk and large files are never materialised
 //! in full.
+//!
+//! A watch source with a `state_path` records the files it has read in memory
+//! while it runs, to read each once, and writes the record in
+//! [`Source::finish`]: a source dropped without it consumed nothing, and a
+//! restart reads those files again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use arrow_array::RecordBatch;
@@ -23,12 +28,15 @@ use crate::connector::file::FileSourceConfig;
 use crate::connector::file::config::FileWatchConfig;
 use crate::connector::partition::{
     PartitionFilter, augment_batch_with_partitions, extract_hive_partitions,
+    is_ignorable_storage_artifact,
 };
+use crate::connector::schema::at_least_one;
 use crate::connector::table_format::{
-    DataFileEntry, LocalTableStorage, TableFormatSourceConfig, load_snapshot,
+    DataFileEntry, FileReadPlan, LoadScope, LocalTableStorage, TableFormatSourceConfig,
+    TableSnapshot, file_read_plan, load_snapshot,
 };
 use crate::error::SaciError;
-use crate::io::{CorruptRecord, Source};
+use crate::io::{CorruptRecord, SeekOutcome, SeekTarget, Source};
 use crate::schema::{EvolutionPolicy, evolve_batch};
 
 /// Batches the reader thread may queue before it blocks. Four lets it stay
@@ -42,6 +50,9 @@ struct FileStreamEnv<'a> {
     declared: Option<&'a Arc<Schema>>,
     codec: &'a Arc<dyn Codec>,
     schema_evolution: bool,
+    /// A lakehouse data file: self-describing Parquet, read without a declared
+    /// projection so the table's own plan decides the columns.
+    table: bool,
     tx: &'a mpsc::Sender<Result<RecordBatch, SaciError>>,
     skip_flag: &'a AtomicBool,
     corrupt: &'a Mutex<Vec<CorruptRecord>>,
@@ -57,6 +68,25 @@ enum SourceWorker {
     },
 }
 
+/// What a watch source has read: file path to `(length, mtime in nanoseconds)`.
+type WatchStateMap = BTreeMap<String, (u64, u128)>;
+
+/// The watch record shared by the reader thread and [`FileSource::finish`].
+#[derive(Default)]
+struct WatchShared {
+    /// Files read, loaded from the state file when the thread starts.
+    seen: WatchStateMap,
+    /// The paths the last scan listed; `None` until a scan ran.
+    listed: Option<HashSet<String>>,
+}
+
+type SharedWatch = Arc<Mutex<WatchShared>>;
+
+struct WatchHandle {
+    shared: SharedWatch,
+    state_path: Option<PathBuf>,
+}
+
 /// Local-file [`Source`]. The codec decodes; this type owns the file
 /// handle(s), the reader thread and the channel.
 pub struct FileSource {
@@ -67,6 +97,7 @@ pub struct FileSource {
     estimated_rows: Option<usize>,
     skip_corrupt: Arc<AtomicBool>,
     corrupt: Arc<Mutex<Vec<CorruptRecord>>>,
+    watch: Option<WatchHandle>,
 }
 
 fn has_glob_meta(path: &Path) -> bool {
@@ -182,6 +213,10 @@ fn match_chars(p: &[char], t: &[char]) -> bool {
     }
 }
 
+/// Every file under `dir`, as `(absolute path, /-joined path relative to
+/// root)`. A file or directory hidden by the Hadoop convention (a leading `.`,
+/// or a leading `_` without `=`: `_delta_log`, `_SUCCESS`, a `.tmp` leftover)
+/// is skipped.
 fn collect_dir_files(
     root: &Path,
     dir: &Path,
@@ -194,26 +229,20 @@ fn collect_dir_files(
         .map_err(|e| SaciError::generic(format!("FileSource: read_dir {dir:?}: {e}")))?;
     for entry in entries {
         let entry = entry.map_err(|e| SaciError::generic(format!("FileSource: dir entry: {e}")))?;
+        if is_ignorable_storage_artifact(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
-            // Skip lakehouse metadata directories during raw glob scans
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "_delta_log" || n == "metadata")
-            {
-                continue;
-            }
             collect_dir_files(root, &path, out)?;
         } else if path.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if crate::connector::partition::is_ignorable_storage_artifact(&rel) {
-                continue;
-            }
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             out.push((path, rel));
         }
     }
@@ -295,41 +324,44 @@ fn discover_with_root(
     Ok(matched)
 }
 
+/// Load a table snapshot from a thread of its own, which owns the runtime the
+/// storage calls run on: a caller already inside a runtime cannot start one.
 fn load_table_snapshot_sync(
     root: &Path,
     tf: &TableFormatSourceConfig,
-) -> Result<crate::connector::table_format::TableSnapshot, SaciError> {
+    scope: LoadScope<'static>,
+) -> Result<TableSnapshot, SaciError> {
     let storage = LocalTableStorage::new(root);
-    let kind = tf.kind;
-    let version = tf.version;
-    let timestamp_as_of = tf.timestamp_as_of;
+    let (kind, version, timestamp_as_of) = (tf.kind, tf.version, tf.timestamp_as_of);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| SaciError::generic(format!("FileSource: runtime init: {e}")))?;
-        rt.block_on(load_snapshot(&storage, kind, version, timestamp_as_of))
+        rt.block_on(load_snapshot(
+            &storage,
+            kind,
+            version,
+            timestamp_as_of,
+            scope,
+            None,
+        ))
     })
     .join()
     .map_err(|_| SaciError::generic("FileSource: table snapshot thread panicked"))?
 }
 
-fn filter_table_files(
-    files: Vec<DataFileEntry>,
+fn filter_table_files<'a>(
+    files: &'a [DataFileEntry],
     filter: Option<&PartitionFilter>,
     schema_hint: Option<&Schema>,
-) -> Result<Vec<DataFileEntry>, SaciError> {
+) -> Result<Vec<&'a DataFileEntry>, SaciError> {
     let Some(f) = filter else {
-        return Ok(files);
+        return Ok(files.iter().collect());
     };
     let mut out = Vec::with_capacity(files.len());
     for entry in files {
-        let parts: Vec<(String, Option<String>)> = entry
-            .partition_values
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if f.matches_stats(&parts, &entry.min_values, &entry.max_values, schema_hint)? {
+        if f.matches_columns(&entry.partition_pairs(), &entry.columns, schema_hint)? {
             out.push(entry);
         }
     }
@@ -361,8 +393,13 @@ impl FileSource {
         codec: Arc<dyn Codec>,
         skip_corrupt: bool,
     ) -> Result<Self, SaciError> {
+        at_least_one(
+            "FileSource",
+            "max_decompressed_bytes",
+            config.max_decompressed_bytes,
+        )?;
         if let Some(tf) = &config.table_format {
-            tf.validate("FileSource")?;
+            tf.validate_for_source("FileSource", codec.format(), config.compression)?;
         }
         let filter = config
             .partition_filter
@@ -388,7 +425,12 @@ impl FileSource {
                 SaciError::generic(format!("FileSource: cannot open {path:?}: {e}"))
             })?;
             let path_hint = path.to_string_lossy();
-            let decompressed = decompress_file(file, config.compression, Some(&path_hint))?;
+            let decompressed = decompress_file(
+                file,
+                config.compression,
+                Some(&path_hint),
+                config.max_decompressed_bytes,
+            )?;
             let mut reader = codec.open_reader(decompressed.into(), schema)?;
             reader.set_skip_corrupt(skip_corrupt);
             let resolved_schema = reader.schema();
@@ -401,6 +443,7 @@ impl FileSource {
                 estimated_rows,
                 skip_corrupt: skip_flag,
                 corrupt,
+                watch: None,
             });
         }
 
@@ -408,6 +451,10 @@ impl FileSource {
             Some(s) => Arc::clone(s),
             None => infer_multi_file_schema(&config, &codec, filter.as_ref())?,
         };
+        let watch = config.watch.as_ref().map(|w| WatchHandle {
+            shared: Arc::new(Mutex::new(WatchShared::default())),
+            state_path: w.state_path.clone(),
+        });
 
         Ok(Self {
             tx: Some(tx),
@@ -422,6 +469,7 @@ impl FileSource {
             estimated_rows: None,
             skip_corrupt: skip_flag,
             corrupt,
+            watch,
         })
     }
 
@@ -431,7 +479,7 @@ impl FileSource {
         let Some(worker) = self
             .worker
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         else {
             return;
@@ -441,6 +489,7 @@ impl FileSource {
         };
         let skip_flag_bg = Arc::clone(&self.skip_corrupt);
         let corrupt_bg = Arc::clone(&self.corrupt);
+        let watch_bg = self.watch.as_ref().map(|w| Arc::clone(&w.shared));
 
         std::thread::spawn(move || match worker {
             SourceWorker::SingleReader(mut reader) => {
@@ -457,6 +506,7 @@ impl FileSource {
                     declared.as_ref(),
                     &codec,
                     filter.as_ref(),
+                    watch_bg.as_ref(),
                     &tx,
                     &skip_flag_bg,
                     &corrupt_bg,
@@ -493,7 +543,7 @@ fn infer_multi_file_schema(
     filter: Option<&PartitionFilter>,
 ) -> Result<Arc<Schema>, SaciError> {
     if let Some(tf) = &config.table_format {
-        let snap = load_table_snapshot_sync(&config.path, tf)?;
+        let snap = load_table_snapshot_sync(&config.path, tf, LoadScope::Header)?;
         if let Some(s) = snap.schema {
             return Ok(s);
         }
@@ -510,7 +560,12 @@ fn infer_multi_file_schema(
     let file = std::fs::File::open(first_path)
         .map_err(|e| SaciError::generic(format!("FileSource: cannot open {first_path:?}: {e}")))?;
     let hint = first_path.to_string_lossy();
-    let decompressed = decompress_file(file, config.compression, Some(&hint))?;
+    let decompressed = decompress_file(
+        file,
+        config.compression,
+        Some(&hint),
+        config.max_decompressed_bytes,
+    )?;
     let reader = codec.open_reader(decompressed.into(), None)?;
     let raw_schema = reader.schema();
     if parts.is_empty() || !config.hive_partitioning {
@@ -551,9 +606,11 @@ fn drive_single_reader(
     }
 }
 
+/// Read one file and push its batches. `Ok(false)` when the consumer is gone.
 fn stream_one_file(
     path: &Path,
     partitions: &[(String, Option<String>)],
+    mut plan: FileReadPlan,
     env: &FileStreamEnv<'_>,
 ) -> Result<bool, SaciError> {
     let FileStreamEnv {
@@ -561,6 +618,7 @@ fn stream_one_file(
         declared,
         codec,
         schema_evolution,
+        table,
         tx,
         skip_flag,
         corrupt,
@@ -568,13 +626,20 @@ fn stream_one_file(
     let file = std::fs::File::open(path)
         .map_err(|e| SaciError::generic(format!("FileSource: cannot open {path:?}: {e}")))?;
     let hint = path.to_string_lossy();
-    let mut decompressed = decompress_file(file, config.compression, Some(&hint))?;
+    let mut decompressed = decompress_file(
+        file,
+        config.compression,
+        Some(&hint),
+        config.max_decompressed_bytes,
+    )?;
 
     // If partition columns are missing from the underlying file (e.g.
     // `include_partition_columns=#false`), self-describing formats can infer
     // the file's columns directly, while non-self-describing CSV probes whether
     // the file carries the stripped or full declared schema.
-    let reader_declared = if codec.format() == "csv" {
+    let reader_declared = if table {
+        None
+    } else if codec.format() == "csv" {
         if !partitions.is_empty() {
             declared.map(|s| {
                 crate::connector::partition::resolve_partitioned_csv_schema(
@@ -605,6 +670,9 @@ fn stream_one_file(
         match res {
             Ok(None) => return Ok(true),
             Ok(Some(batch)) => {
+                let Some(batch) = plan.apply(batch)? else {
+                    continue;
+                };
                 let augmented = if !partitions.is_empty() {
                     augment_batch_with_partitions(batch, declared, partitions)?
                 } else {
@@ -628,36 +696,51 @@ fn stream_one_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_multi_file_worker(
     config: &FileSourceConfig,
     declared: Option<&Arc<Schema>>,
     codec: &Arc<dyn Codec>,
     filter: Option<&PartitionFilter>,
+    watch_state: Option<&SharedWatch>,
     tx: &mpsc::Sender<Result<RecordBatch, SaciError>>,
     skip_flag: &AtomicBool,
     corrupt: &Mutex<Vec<CorruptRecord>>,
 ) -> Result<(), SaciError> {
     if let Some(tf) = &config.table_format {
-        let snap = load_table_snapshot_sync(&config.path, tf)?;
-        let schema_hint = declared.map(Arc::as_ref).or(snap.schema.as_deref());
-        let files = filter_table_files(snap.files, filter, schema_hint)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| SaciError::generic(format!("FileSource: runtime init: {e}")))?;
+        let storage = LocalTableStorage::new(&config.path);
+        let snap = rt.block_on(load_snapshot(
+            &storage,
+            tf.kind,
+            tf.version,
+            tf.timestamp_as_of,
+            LoadScope::Rows(filter),
+            None,
+        ))?;
+        let target = declared.or(snap.schema.as_ref());
+        let files = filter_table_files(&snap.files, filter, target.map(Arc::as_ref))?;
         for entry in files {
+            let plan = rt.block_on(file_read_plan(&storage, &snap, entry))?;
             let mut full_path = config.path.clone();
             for seg in entry.path.split('/').filter(|s| !s.is_empty()) {
                 full_path.push(seg);
             }
-            let parts: Vec<(String, Option<String>)> = entry.partition_values.into_iter().collect();
             let env = FileStreamEnv {
                 config,
-                declared,
+                declared: target,
                 codec,
-                schema_evolution: tf.schema_evolution,
+                // A column-mapped file lacks the columns it never held.
+                schema_evolution: tf.schema_evolution || matches!(plan, FileReadPlan::Delta(_)),
+                table: true,
                 tx,
                 skip_flag,
                 corrupt,
             };
-            let ok = stream_one_file(&full_path, &parts, &env)?;
-            if !ok {
+            if !stream_one_file(&full_path, &entry.partition_pairs(), plan, &env)? {
                 return Ok(());
             }
         }
@@ -665,8 +748,11 @@ fn run_multi_file_worker(
     }
 
     if let Some(watch) = &config.watch {
+        let shared = watch_state.ok_or_else(|| {
+            SaciError::generic("FileSource: a watch source was built without its record")
+        })?;
         return run_watch_worker(
-            config, watch, declared, codec, filter, tx, skip_flag, corrupt,
+            config, watch, declared, codec, filter, shared, tx, skip_flag, corrupt,
         );
     }
 
@@ -682,19 +768,18 @@ fn run_multi_file_worker(
             declared,
             codec,
             schema_evolution: false,
+            table: false,
             tx,
             skip_flag,
             corrupt,
         };
-        let ok = stream_one_file(&path, part_arg, &env)?;
+        let ok = stream_one_file(&path, part_arg, FileReadPlan::Plain, &env)?;
         if !ok {
             break;
         }
     }
     Ok(())
 }
-
-type WatchStateMap = BTreeMap<String, (u64, u128)>;
 
 fn file_signature(path: &Path) -> Result<(u64, u128), SaciError> {
     let meta = std::fs::metadata(path)
@@ -745,11 +830,13 @@ fn run_watch_worker(
     declared: Option<&Arc<Schema>>,
     codec: &Arc<dyn Codec>,
     filter: Option<&PartitionFilter>,
+    shared: &SharedWatch,
     tx: &mpsc::Sender<Result<RecordBatch, SaciError>>,
     skip_flag: &AtomicBool,
     corrupt: &Mutex<Vec<CorruptRecord>>,
 ) -> Result<(), SaciError> {
-    let mut seen = load_watch_state(watch.state_path.as_ref());
+    let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+    lock().seen = load_watch_state(watch.state_path.as_ref());
     let mut pending: HashMap<PathBuf, (u64, u128, Instant)> = HashMap::new();
     let settle = Duration::from_millis(watch.settle_ms);
     let poll = Duration::from_millis(watch.poll_interval_ms.max(10));
@@ -759,16 +846,21 @@ fn run_watch_worker(
             return Ok(());
         }
         let candidates = discover_matching_files(config, filter, declared.map(Arc::as_ref))?;
-        let live_paths: std::collections::HashSet<PathBuf> =
-            candidates.iter().map(|(p, _)| p.clone()).collect();
+        let live_paths: HashSet<PathBuf> = candidates.iter().map(|(p, _)| p.clone()).collect();
         pending.retain(|k, _| live_paths.contains(k));
+        lock().listed = Some(
+            candidates
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().to_string())
+                .collect(),
+        );
         let now = Instant::now();
         for (path, parts) in candidates {
             let key = path.to_string_lossy().to_string();
             let Ok(sig) = file_signature(&path) else {
                 continue;
             };
-            if seen.get(&key) == Some(&sig) {
+            if lock().seen.get(&key) == Some(&sig) {
                 continue;
             }
             let ready = if settle.is_zero() {
@@ -800,19 +892,22 @@ fn run_watch_worker(
                 declared,
                 codec,
                 schema_evolution: false,
+                table: false,
                 tx,
                 skip_flag,
                 corrupt,
             };
-            let ok = stream_one_file(&path, part_arg, &env)?;
+            let ok = stream_one_file(&path, part_arg, FileReadPlan::Plain, &env)?;
             if !ok {
                 return Ok(());
             }
-            seen.insert(key, sig);
-            save_watch_state(watch.state_path.as_ref(), &seen)?;
+            // In memory only: the record reaches the state file in `finish`,
+            // once the rows this file produced have been written downstream.
+            lock().seen.insert(key, sig);
         }
 
-        if watch.stop_at_end {
+        // A file still settling is not read yet, so the pass is not the end.
+        if watch.stop_at_end && pending.is_empty() {
             return Ok(());
         }
         std::thread::sleep(poll);
@@ -847,5 +942,291 @@ impl Source for FileSource {
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
+    }
+
+    /// Write the watch record: the files read, minus those no longer listed.
+    async fn finish(&mut self) -> Result<(), SaciError> {
+        let Some(WatchHandle {
+            shared,
+            state_path: Some(state_path),
+        }) = &self.watch
+        else {
+            return Ok(());
+        };
+        let snapshot = {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            // No scan ran: nothing was read, so the record on disk stands.
+            let Some(listed) = guard.listed.clone() else {
+                return Ok(());
+            };
+            guard.seen.retain(|path, _| listed.contains(path));
+            guard.seen.clone()
+        };
+        let path = state_path.clone();
+        tokio::task::spawn_blocking(move || save_watch_state(Some(&path), &snapshot))
+            .await
+            .map_err(|e| SaciError::generic(format!("FileSource: state write panic: {e}")))?
+    }
+
+    /// Forget the files read at or after the target, so they are read again.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        let state_path = match self
+            .worker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            Some(SourceWorker::MultiFile { config, .. }) => {
+                config.watch.as_ref().and_then(|w| w.state_path.clone())
+            }
+            Some(SourceWorker::SingleReader(_)) => None,
+            None => {
+                return Err(SaciError::generic(
+                    "FileSource: seek must run before the first read",
+                ));
+            }
+        };
+        let Some(state_path) = state_path else {
+            return Ok(SeekOutcome::Unsupported(
+                "a file source keeps no record of what it read unless it watches a directory with a state_path",
+            ));
+        };
+        let origin = target.is_origin();
+        let cutoff_ns = u128::from(target.unix_ms) * 1_000_000;
+        let dropped = tokio::task::spawn_blocking(move || {
+            let mut seen = load_watch_state(Some(&state_path));
+            let before = seen.len();
+            if origin {
+                seen.clear();
+            } else {
+                seen.retain(|_, sig| sig.1 < cutoff_ns);
+            }
+            save_watch_state(Some(&state_path), &seen)?;
+            Ok::<_, SaciError>(before - seen.len())
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("FileSource: seek panic: {e}")))??;
+        Ok(SeekOutcome::Rewound {
+            position: format!("{dropped} file(s) will be read again"),
+        })
+    }
+}
+
+#[cfg(all(test, feature = "codec-ndjson"))]
+mod tests {
+    use arrow_schema::{DataType, Field};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::codec::ndjson::NdjsonCodec;
+
+    fn schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+    }
+
+    fn codec() -> Arc<dyn Codec> {
+        Arc::new(NdjsonCodec::new().infer_max(100))
+    }
+
+    fn watch_config(dir: &Path, watch: FileWatchConfig) -> FileSourceConfig {
+        FileSourceConfig {
+            path: dir.to_path_buf(),
+            glob: Some("*.ndjson".to_string()),
+            watch: Some(watch),
+            ..FileSourceConfig::new(dir)
+        }
+    }
+
+    async fn drain_rows(source: &mut FileSource) -> usize {
+        let mut rows = 0;
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(20), source.next_batch())
+            .await
+            .expect("the source reaches EOF")
+            .expect("read")
+        {
+            rows += batch.num_rows();
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn watch_stop_at_end_reads_settled_files_with_the_default_settle() {
+        let dir = TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join("a.ndjson"), "{\"id\":1}\n{\"id\":2}\n").expect("seed");
+        let watch = FileWatchConfig {
+            poll_interval_ms: 20,
+            stop_at_end: true,
+            ..FileWatchConfig::default()
+        };
+        assert!(watch.settle_ms > 0, "the default settle is what this pins");
+        let mut source =
+            FileSource::new_async(watch_config(dir.path(), watch), Some(schema()), codec())
+                .await
+                .expect("source");
+        assert_eq!(drain_rows(&mut source).await, 2);
+    }
+
+    #[tokio::test]
+    async fn watch_state_is_written_by_finish_not_when_batches_are_queued() {
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        std::fs::write(data.join("a.ndjson"), "{\"id\":10}\n").expect("seed");
+        let state_path = dir.path().join("state/watch.json");
+        let watch = FileWatchConfig {
+            poll_interval_ms: 20,
+            settle_ms: 0,
+            state_path: Some(state_path.clone()),
+            stop_at_end: true,
+        };
+        let cfg = watch_config(&data, watch);
+
+        // A source dropped without `finish` consumes nothing.
+        let mut dropped = FileSource::new_async(cfg.clone(), Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(drain_rows(&mut dropped).await, 1);
+        drop(dropped);
+        assert!(!state_path.exists(), "no state before finish");
+
+        let mut redo = FileSource::new_async(cfg.clone(), Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(drain_rows(&mut redo).await, 1, "the file is re-delivered");
+        redo.finish().await.expect("finish");
+        assert!(state_path.exists());
+
+        let mut settled = FileSource::new_async(cfg, Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(
+            drain_rows(&mut settled).await,
+            0,
+            "finish recorded the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_prunes_the_record_to_the_files_still_listed() {
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        let (a, b) = (data.join("a.ndjson"), data.join("b.ndjson"));
+        std::fs::write(&a, "{\"id\":1}\n").expect("seed a");
+        std::fs::write(&b, "{\"id\":2}\n").expect("seed b");
+        let state_path = dir.path().join("watch.json");
+        let watch = FileWatchConfig {
+            poll_interval_ms: 20,
+            settle_ms: 0,
+            state_path: Some(state_path.clone()),
+            stop_at_end: true,
+        };
+        let cfg = watch_config(&data, watch);
+        let mut first = FileSource::new_async(cfg.clone(), Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(drain_rows(&mut first).await, 2);
+        first.finish().await.expect("finish");
+        assert_eq!(load_watch_state(Some(&state_path)).len(), 2);
+
+        std::fs::remove_file(&b).expect("remove b");
+        let mut second = FileSource::new_async(cfg, Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(drain_rows(&mut second).await, 0);
+        second.finish().await.expect("finish");
+        let kept = load_watch_state(Some(&state_path));
+        assert_eq!(kept.len(), 1, "the removed file left the record: {kept:?}");
+        assert!(kept.keys().next().is_some_and(|k| k.ends_with("a.ndjson")));
+    }
+
+    #[tokio::test]
+    async fn seek_drops_state_entries_at_or_after_the_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let state_path = dir.path().join("watch.json");
+        let state: WatchStateMap = BTreeMap::from([
+            ("a".to_string(), (1, 10_000_000_000)),
+            ("b".to_string(), (1, 20_000_000_000)),
+        ]);
+        save_watch_state(Some(&state_path), &state).expect("seed state");
+        let watch = FileWatchConfig {
+            state_path: Some(state_path.clone()),
+            ..FileWatchConfig::default()
+        };
+        let mut source =
+            FileSource::new_async(watch_config(dir.path(), watch), Some(schema()), codec())
+                .await
+                .expect("source");
+
+        let outcome = source
+            .seek(&SeekTarget {
+                unix_ms: 15_000,
+                position: None,
+            })
+            .await
+            .expect("seek");
+        assert!(
+            matches!(outcome, SeekOutcome::Rewound { .. }),
+            "{outcome:?}"
+        );
+        let kept = load_watch_state(Some(&state_path));
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["a"]);
+
+        source
+            .seek(&SeekTarget {
+                unix_ms: 0,
+                position: None,
+            })
+            .await
+            .expect("origin seek");
+        assert!(load_watch_state(Some(&state_path)).is_empty());
+
+        let mut plain = FileSource::new_async(
+            watch_config(dir.path(), FileWatchConfig::default()),
+            Some(schema()),
+            codec(),
+        )
+        .await
+        .expect("source");
+        let outcome = plain
+            .seek(&SeekTarget {
+                unix_ms: 0,
+                position: None,
+            })
+            .await
+            .expect("seek");
+        assert!(
+            matches!(outcome, SeekOutcome::Unsupported(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scan_skips_hidden_files_and_directories() {
+        let dir = TempDir::new().expect("temp dir");
+        for name in ["a.ndjson", ".b.ndjson.tmp", "_c.ndjson"] {
+            std::fs::write(dir.path().join(name), "{\"id\":1}\n").expect("seed");
+        }
+        std::fs::create_dir(dir.path().join("_delta_log")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("_delta_log").join("x.ndjson"),
+            "{\"id\":1}\n",
+        )
+        .expect("seed");
+        std::fs::create_dir(dir.path().join("metadata")).expect("mkdir");
+        std::fs::write(dir.path().join("metadata").join("m.ndjson"), "{\"id\":1}\n").expect("seed");
+        let mut config = FileSourceConfig::new(dir.path());
+        config.glob = Some("**/*.ndjson*".to_string());
+        let found = discover_matching_files(&config, None, None).expect("scan");
+        let mut names: Vec<String> = found
+            .iter()
+            .map(|(p, _)| {
+                p.strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.ndjson", "metadata/m.ndjson"]);
     }
 }

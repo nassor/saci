@@ -9,7 +9,7 @@ use arrow_schema::Schema;
 use crate::codec::{
     BatchReader, BatchWriter, Codec, CorruptRecord, MessageDecoder, MessageShape, ReadInput,
 };
-use crate::crypto::envelope::Cipher;
+use crate::crypto::envelope::{Cipher, Opener};
 use crate::crypto::stream::{EncryptingWriter, decrypt_read_input};
 use crate::error::SaciError;
 
@@ -125,7 +125,9 @@ impl BatchWriter for EncryptedBatchWriter {
 
 struct DecryptingMessageDecoder {
     inner: Box<dyn MessageDecoder>,
-    cipher: Arc<Cipher>,
+    opener: Opener,
+    /// The plaintext of the message being decoded, reused across messages.
+    plain: Vec<u8>,
     format: &'static str,
     skip_corrupt: bool,
     corrupt: Vec<CorruptRecord>,
@@ -144,9 +146,11 @@ impl MessageDecoder for DecryptingMessageDecoder {
     }
 
     fn push(&mut self, payload: &[u8]) -> Result<(), SaciError> {
-        let plain = match self.cipher.decrypt(payload, MESSAGE_AAD) {
-            Ok(plain) => plain,
-            Err(err) if self.skip_corrupt => {
+        match self.opener.open_into(payload, MESSAGE_AAD, &mut self.plain) {
+            Ok(()) => {}
+            // A key service outage is not a corrupt message: dropping it here
+            // would commit its offset for a record that was never delivered.
+            Err(err) if self.skip_corrupt && !err.is_retryable() => {
                 self.corrupt.push(CorruptRecord {
                     format: self.format,
                     payload: payload.to_vec(),
@@ -155,8 +159,8 @@ impl MessageDecoder for DecryptingMessageDecoder {
                 return Ok(());
             }
             Err(err) => return Err(err),
-        };
-        self.inner.push(&plain)
+        }
+        self.inner.push(&self.plain)
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
@@ -199,7 +203,8 @@ impl Codec for EncryptedCodec {
         let inner = self.inner.open_message_decoder(schema)?;
         Ok(Box::new(DecryptingMessageDecoder {
             inner,
-            cipher: Arc::clone(&self.cipher),
+            opener: self.cipher.opener(),
+            plain: Vec::new(),
             format: self.inner.format(),
             skip_corrupt: false,
             corrupt: Vec::new(),
@@ -208,9 +213,12 @@ impl Codec for EncryptedCodec {
 
     fn encode_messages(&self, batch: &RecordBatch) -> Result<Vec<Vec<u8>>, SaciError> {
         let plain_msgs = self.inner.encode_messages(batch)?;
+        let mut sealer = self.cipher.sealer()?;
         let mut encrypted = Vec::with_capacity(plain_msgs.len());
         for msg in plain_msgs {
-            encrypted.push(self.cipher.encrypt(&msg, MESSAGE_AAD)?);
+            let mut sealed = Vec::with_capacity(msg.len() + sealer.overhead());
+            sealer.seal_into(&msg, MESSAGE_AAD, &mut sealed)?;
+            encrypted.push(sealed);
         }
         Ok(encrypted)
     }
@@ -350,5 +358,94 @@ mod tests {
         assert_eq!(corrupt[0].payload, b"not-valid-ciphertext");
         assert_eq!(corrupt[1].format, "ndjson");
         assert_eq!(corrupt[1].payload, b"{not-valid-json");
+    }
+
+    #[cfg(feature = "codec-ndjson")]
+    fn id_batch(schema: &Arc<Schema>, ids: &[i64]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![Arc::new(Int64Array::from(ids.to_vec()))],
+        )
+        .unwrap()
+    }
+
+    /// A file every `open_writer` call appends to, the way a single-file sink
+    /// with `truncate=#false` does.
+    #[cfg(feature = "codec-ndjson")]
+    struct AppendFile(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "codec-ndjson")]
+    impl Write for AppendFile {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "codec-ndjson")]
+    #[test]
+    fn two_runs_appended_to_one_file_read_back_as_the_rows_of_both() {
+        let provider =
+            Arc::new(StaticKeyProvider::single("k1", KeyMaterial::generate().unwrap()).unwrap());
+        let cipher = Arc::new(Cipher::aes_256_gcm(provider));
+        let codec = EncryptedCodec::new(Arc::new(crate::codec::ndjson::NdjsonCodec::new()), cipher);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        let file = Arc::new(Mutex::new(Vec::new()));
+        for ids in [[10, 20], [30, 40]] {
+            let mut writer = codec
+                .open_writer(Box::new(AppendFile(Arc::clone(&file))), Arc::clone(&schema))
+                .unwrap();
+            writer.write_batch(&id_batch(&schema, &ids)).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let bytes = file.lock().unwrap().clone();
+        let mut reader = codec
+            .open_reader(ReadInput::from(bytes), Some(Arc::clone(&schema)))
+            .unwrap();
+        let mut ids = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            ids.extend_from_slice(column.values());
+        }
+        assert_eq!(ids, [10, 20, 30, 40]);
+    }
+
+    #[cfg(feature = "codec-ndjson")]
+    #[test]
+    fn a_key_provider_outage_is_not_recorded_as_a_corrupt_message() {
+        use crate::crypto::keys::probe::ProbeProvider;
+
+        let provider = Arc::new(ProbeProvider::new("k1", KeyMaterial::generate().unwrap()));
+        let cipher = Arc::new(Cipher::aes_256_gcm(provider.clone()));
+        let codec = EncryptedCodec::new(Arc::new(crate::codec::ndjson::NdjsonCodec::new()), cipher);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let message = codec
+            .encode_messages(&id_batch(&schema, &[7]))
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let mut decoder = codec.open_message_decoder(schema).unwrap();
+        decoder.set_skip_corrupt(true);
+        provider.set_down(true);
+        let err = decoder
+            .push(&message)
+            .expect_err("an outage must reach the caller, not the corrupt list");
+        assert!(err.is_retryable(), "got: {err}");
+        assert!(decoder.drain_corrupt().is_empty());
+
+        provider.set_down(false);
+        decoder.push(&message).unwrap();
+        assert_eq!(decoder.flush().unwrap().unwrap().num_rows(), 1);
     }
 }

@@ -3,19 +3,18 @@
 //! Every file the config names is read and parsed once, while the connector is
 //! built, so a missing or malformed PEM is a configuration error before the
 //! first request rather than a transport failure on the first batch. The
-//! parsing is `rustls_pki_types`'s `PemObject`, the same crate and pattern
-//! the `postgresql` connector's `build_client_config` uses.
+//! parsing is `rustls_pki_types`'s `PemObject`, through the helpers of
+//! [`crate::tls`] every connector shares.
 //!
-//! rustls configurations here are built with `builder_with_provider` and the
-//! `ring` provider rather than `ClientConfig::builder`, so a process where
+//! The HTTP/3 client's rustls configuration is built by [`crate::tls`] too, with
+//! the `ring` provider rather than `ClientConfig::builder`, so a process where
 //! another dependency installed a different default provider cannot make this
-//! connector panic or silently link the wrong backend.
-//!
-//! The verifier is `rustls_platform_verifier`, which is what reqwest's own
-//! rustls path uses: the OS trust store, augmented by `tls.ca_file` when one is
-//! named. That augmentation is unavailable on Android, where the platform
-//! verifier has no extra-roots entry point, so a `ca_file` there is refused
-//! instead of quietly ignored.
+//! connector panic or silently link the wrong backend. Its verifier is
+//! `rustls_platform_verifier`, which is what reqwest's own rustls path uses:
+//! the OS trust store, augmented by `tls.ca_file` when one is named. That
+//! augmentation is unavailable on Android, where the platform verifier has no
+//! extra-roots entry point, so a `ca_file` there is refused instead of quietly
+//! ignored.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,8 +64,8 @@ pub(crate) struct LoadedTls {
 pub(crate) fn load_client(what: &str, files: &TlsFiles) -> Result<LoadedTls, SaciError> {
     let (ca_pem, roots) = match &files.ca_file {
         Some(path) => {
-            let pem = crate::tls::read_pem(what, "ca_file", path)?;
-            let roots = crate::tls::parse_certs(what, "ca_file", path, &pem)?;
+            let pem = crate::tls::read_pem(what, "tls.ca_file", path)?;
+            let roots = crate::tls::parse_certs(what, "tls.ca_file", path, &pem)?;
             (Some(pem), roots)
         }
         None => (None, Vec::new()),
@@ -74,10 +73,10 @@ pub(crate) fn load_client(what: &str, files: &TlsFiles) -> Result<LoadedTls, Sac
 
     let (cert_pem, key_pem, identity) = match (&files.cert_file, &files.key_file) {
         (Some(cert_path), Some(key_path)) => {
-            let cert_pem = crate::tls::read_pem(what, "cert_file", cert_path)?;
-            let chain = crate::tls::parse_certs(what, "cert_file", cert_path, &cert_pem)?;
-            let key_pem = crate::tls::read_pem(what, "key_file", key_path)?;
-            let key = crate::tls::parse_private_key(what, "key_file", key_path, &key_pem)?;
+            let cert_pem = crate::tls::read_pem(what, "tls.cert_file", cert_path)?;
+            let chain = crate::tls::parse_certs(what, "tls.cert_file", cert_path, &cert_pem)?;
+            let key_pem = crate::tls::read_pem(what, "tls.key_file", key_path)?;
+            let key = crate::tls::parse_private_key(what, "tls.key_file", key_path, &key_pem)?;
             (Some(cert_pem), Some(key_pem), Some((chain, key)))
         }
         (None, None) => (None, None, None),
@@ -100,6 +99,9 @@ pub(crate) fn load_client(what: &str, files: &TlsFiles) -> Result<LoadedTls, Sac
 /// Build the rustls client configuration the HTTP/3 client and the TLS tests
 /// hand to QUIC, with `alpn` as the offered protocol list.
 ///
+/// This is [`crate::tls::build_client_config`] over the files
+/// [`load_client`] already parsed, trusting the platform store plus `ca_file`.
+///
 /// # Errors
 ///
 /// Returns [`SaciError::Configuration`] when the platform verifier cannot be
@@ -110,62 +112,12 @@ pub(crate) fn client_config(
     loaded: &LoadedTls,
     alpn: &[&[u8]],
 ) -> Result<rustls::ClientConfig, SaciError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = if loaded.roots.is_empty() {
-        rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
-    } else {
-        extra_roots_verifier(what, &loaded.roots, Arc::clone(&provider))?
-    }
-    .map_err(|e| {
-        SaciError::configuration(format!("{what}: cannot build a certificate verifier: {e}"))
-    })?;
-
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            SaciError::configuration(format!("{what}: cannot build a rustls configuration: {e}"))
-        })?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier));
-
-    let mut config = match &loaded.identity {
-        Some((chain, key)) => builder
-            .with_client_auth_cert(chain.clone(), key.clone_key())
-            .map_err(|e| {
-                SaciError::configuration(format!(
-                    "{what}: config.tls cert_file and key_file are not a usable pair: {e}"
-                ))
-            })?,
-        None => builder.with_no_client_auth(),
-    };
-    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Ok(config)
-}
-
-/// `new_with_extra_roots` is where a private CA is added to the platform store.
-/// Android's platform verifier has no such entry point, so a `ca_file` there is
-/// refused rather than silently dropped, the way reqwest refuses it.
-#[cfg(not(target_os = "android"))]
-fn extra_roots_verifier(
-    _what: &str,
-    roots: &[CertificateDer<'static>],
-    provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<Result<rustls_platform_verifier::Verifier, rustls::Error>, SaciError> {
-    Ok(rustls_platform_verifier::Verifier::new_with_extra_roots(
-        roots.to_vec(),
-        provider,
-    ))
-}
-
-#[cfg(target_os = "android")]
-fn extra_roots_verifier(
-    what: &str,
-    _roots: &[CertificateDer<'static>],
-    _provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<Result<rustls_platform_verifier::Verifier, rustls::Error>, SaciError> {
-    Err(SaciError::configuration(format!(
-        "{what}: tls.ca_file is not supported on this platform"
-    )))
+    let identity = loaded
+        .identity
+        .as_ref()
+        .map(|(chain, key)| (chain.clone(), key.clone_key()));
+    crate::tls::build_client_config(what, loaded.roots.clone(), true, identity, alpn)
+        .map(Arc::unwrap_or_clone)
 }
 
 /// Build the server configuration the listening source terminates TLS with.

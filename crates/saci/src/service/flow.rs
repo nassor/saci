@@ -1132,10 +1132,8 @@ impl FlowPlan {
     ///
     /// The run mode picks which hard defaults the layering ends at: stream
     /// mode carries a latency objective, the batch modes do not. Cluster mode
-    /// builds no plan at all: it declares no source node, and
-    /// [`ServiceConfig::validate`](super::config::ServiceConfig::validate)
-    /// refuses a `flow_control` block there rather than resolving one that
-    /// nothing would read.
+    /// runs its DAG workflows continuously and resolves the batch defaults, so
+    /// a cluster DAG source is paced like a `continuous` one.
     pub fn from_config(config: &ServiceConfig) -> Self {
         let standalone_run = match &config.mode {
             ServiceMode::Standalone { config: standalone } => Some(&standalone.run),

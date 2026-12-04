@@ -50,7 +50,7 @@ use saci::codec::parquet::ParquetCodec;
 use saci::codec::{Codec, ReadInput};
 use saci::connector::NodeIdentity;
 use saci::connector::http::{
-    HttpListenConfig, HttpListenSource, HttpSink, HttpSinkConfig, ServerTls, TlsFiles,
+    HttpListenConfig, HttpListenSource, HttpSink, HttpSinkConfig, TlsFiles,
 };
 use saci::connector::otlp::{
     Encoding, OtlpMetricsSink, OtlpMetricsSinkConfig, OtlpMetricsSource, OtlpMetricsSourceConfig,
@@ -382,7 +382,7 @@ async fn http_listen_mtls_accepts_client_cert_and_refuses_anonymous() {
 
     let mut source = HttpListenSource::new(
         HttpListenConfig {
-            tls: Some(ServerTls {
+            tls: Some(ServerTlsConfig {
                 cert_file: tls.srv_cert_file.clone(),
                 key_file: tls.srv_key_file.clone(),
                 client_ca_file: Some(tls.ca_file.clone()),
@@ -532,8 +532,8 @@ fn encrypted_codec_covers_all_five_formats_and_detects_tamper() {
 
         let mut bytes = std::fs::read(&file_path).expect("read");
         assert!(
-            bytes.starts_with(b"SACS\x01"),
-            "{format_name}: expected SACS v1 stream magic"
+            bytes.starts_with(b"SACS\x02"),
+            "{format_name}: expected SACS v2 stream magic"
         );
 
         for read_in in [
@@ -569,10 +569,10 @@ fn encrypted_codec_covers_all_five_formats_and_detects_tamper() {
             "{format_name}: tampered ciphertext must fail"
         );
 
-        // 2. Message round-trip (`SACI` v1 envelope framing).
+        // 2. Message round-trip (`SACI` v2 envelope framing).
         let encoded = enc.encode_messages(&input).expect("encode_messages");
         assert!(!encoded.is_empty());
-        assert!(encoded[0].starts_with(b"SACI\x01"));
+        assert!(encoded[0].starts_with(b"SACI\x02"));
 
         let mut decoder = enc
             .open_message_decoder(Arc::clone(&schema))
@@ -803,7 +803,7 @@ workflow "consumer" {{
     }
 
     let raw_enc = std::fs::read(&encrypted_parquet).expect("read encrypted parquet");
-    assert!(raw_enc.starts_with(b"SACS\x01"));
+    assert!(raw_enc.starts_with(b"SACS\x02"));
 
     let restored = std::fs::read_to_string(&output_csv).expect("read restored csv");
     assert!(restored.contains("1,alice-ssn,99.5"), "got:\n{restored}");
@@ -1473,6 +1473,48 @@ async fn file_sink_and_crypto_wrappers_enforce_schema_and_detect_tamper() {
         DecryptingSource::new(wrong_src_inner, schema, cipher, mode).is_err(),
         "DecryptingSource must reject inner source whose schema != wire schema"
     );
+}
+
+/// A single-file sink with the default `truncate=#false` appends a second
+/// encrypted stream to the file on every run; the source must read them all.
+#[tokio::test]
+async fn encrypted_runs_appended_to_one_file_read_back_in_full() {
+    use saci::connector::file::{FileSink, FileSinkConfig, FileSource, FileSourceConfig};
+    use saci::io::{Sink, Source};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cipher = test_cipher("k1", 0x66, Algorithm::Aes256Gcm);
+    let schema = simple_schema();
+    let batch = simple_batch();
+    let path = dir.path().join("appended.ndjson.enc");
+    let codec: Arc<dyn Codec> = Arc::new(EncryptedCodec::new(
+        Arc::new(NdjsonCodec::new()),
+        Arc::clone(&cipher),
+    ));
+
+    for _run in 0..2 {
+        let mut sink = FileSink::new(
+            FileSinkConfig::new(&path),
+            Arc::clone(&schema),
+            Arc::clone(&codec),
+        )
+        .expect("file sink");
+        sink.write_batch(&batch).await.expect("write 1");
+        sink.write_batch(&batch).await.expect("write 2");
+        sink.finish().await.expect("finish");
+    }
+
+    let mut source = FileSource::new(
+        FileSourceConfig::new(&path),
+        Some(Arc::clone(&schema)),
+        Arc::clone(&codec),
+    )
+    .expect("file source");
+    let mut rows = 0usize;
+    while let Some(b) = source.next_batch().await.expect("both runs must decrypt") {
+        rows += b.num_rows();
+    }
+    assert_eq!(rows, 12, "two runs of two 3-row batches");
 }
 
 #[test]

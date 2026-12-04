@@ -2,7 +2,7 @@
 //! `ChannelSink` in one workflow with a `ChannelSource` in another over one
 //! shared `tokio::sync::mpsc` pair.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,26 +16,43 @@ use crate::io::{Sink, Source};
 
 use crate::connector::channel::{ChannelSink, ChannelSource};
 
-/// Current channel halves and monotonic generation for one named slot.
+/// The channels of one named slot that no half owns yet.
+///
+/// The slot never keeps a sender a live sink could hold: a sink that ends
+/// while its receiver is still queued here must leave the channel closed, so
+/// the source that later claims the receiver reads what the sink wrote and
+/// then sees EOF rather than waiting on a sender nobody will drop.
 pub(crate) struct SlotEndpoints {
-    /// Active sender half routing batches to the current (or pending) receiver.
-    pub(crate) tx: mpsc::Sender<RecordBatch>,
-    /// Receiver waiting for the next `ChannelSource` when the sink was created first or rebuilt.
-    pub(crate) unclaimed_rx: Option<mpsc::Receiver<RecordBatch>>,
-    /// Monotonic generation incremented whenever a fresh `(tx, rx)` pair is installed.
-    pub(crate) generation: u64,
+    /// A sender a `ChannelSource` made together with its own receiver, held
+    /// only until the sink claims it.
+    pub(crate) parked_tx: Option<mpsc::Sender<RecordBatch>>,
+    /// Receivers a sink installed that no source has claimed, oldest first.
+    ///
+    /// One per sink run: a source drains each to its end before moving to the
+    /// next, so runs reach it in the order they were written.
+    pub(crate) unclaimed: VecDeque<mpsc::Receiver<RecordBatch>>,
 }
 
-fn closed_sender() -> mpsc::Sender<RecordBatch> {
-    let (tx, _rx) = mpsc::channel(1);
-    tx
+impl SlotEndpoints {
+    /// Install a fresh channel for a sink, queue its receiver behind the
+    /// unclaimed ones, and return its sender.
+    fn install_pair(&mut self, buffer: usize) -> mpsc::Sender<RecordBatch> {
+        // A run that wrote nothing and ended has nothing left to deliver, and
+        // a producer that runs on a schedule would otherwise queue one of
+        // these per run for as long as no source starts.
+        self.unclaimed
+            .retain(|rx| !(rx.is_closed() && rx.is_empty()));
+        let (tx, rx) = mpsc::channel(buffer);
+        self.unclaimed.push_back(rx);
+        tx
+    }
 }
 
 /// Shared pairing slot for one named channel across workflow restarts.
 ///
 /// Tracks whether each half is currently alive via `sink_active` and
-/// `source_active`, and synchronizes replacement `(tx, rx)` pairs via a
-/// monotonic generation under `endpoints`.
+/// `source_active`, and holds what a half that starts later needs to find its
+/// peer under `endpoints`.
 pub(crate) struct ChannelSlot {
     schema: Arc<Schema>,
     buffer: usize,
@@ -46,92 +63,71 @@ pub(crate) struct ChannelSlot {
 
 impl ChannelSlot {
     fn new(schema: Arc<Schema>, buffer: usize) -> Self {
-        let (tx, rx) = mpsc::channel(buffer);
         Self {
             schema,
             buffer,
             sink_active: AtomicBool::new(false),
             source_active: AtomicBool::new(false),
             endpoints: Mutex::new(SlotEndpoints {
-                tx,
-                unclaimed_rx: Some(rx),
-                generation: 1,
+                parked_tx: None,
+                unclaimed: VecDeque::new(),
             }),
         }
     }
 
-    /// Take a pending replacement receiver installed for a generation newer than `current_gen`.
-    pub(crate) fn take_newer_rx(
-        &self,
-        current_gen: &mut u64,
-    ) -> Option<mpsc::Receiver<RecordBatch>> {
+    /// The receiver a sink installed after the one a source just finished
+    /// reading, so the source carries on with the sink's next run.
+    pub(crate) fn take_next_rx(&self) -> Option<mpsc::Receiver<RecordBatch>> {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unclaimed
+            .pop_front()
+    }
+
+    /// Replace a sink's sender when its receiver is gone: with the one a
+    /// source that started since parked, else with a fresh channel for the
+    /// next source to claim. Returns whether `tx` was replaced.
+    pub(crate) fn refresh_tx(&self, tx: &mut mpsc::Sender<RecordBatch>) -> bool {
+        if !tx.is_closed() {
+            return false;
+        }
         let mut ep = self
             .endpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ep.generation > *current_gen
-            && let Some(rx) = ep.unclaimed_rx.take()
-        {
-            *current_gen = ep.generation;
-            return Some(rx);
-        }
-        None
+        *tx = match ep.parked_tx.take() {
+            Some(parked) => parked,
+            None => ep.install_pair(self.buffer),
+        };
+        true
     }
 
-    /// Refresh a sink's sender if a newer source installed a fresh channel generation
-    /// or the previous receiver closed and needs a fresh channel pair.
-    pub(crate) fn refresh_tx(
-        &self,
-        tx: &mut mpsc::Sender<RecordBatch>,
-        current_gen: &mut u64,
-    ) -> bool {
-        let mut ep = self
-            .endpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ep.generation > *current_gen && !ep.tx.is_closed() {
-            *tx = ep.tx.clone();
-            *current_gen = ep.generation;
-            return true;
-        }
-        if ep.tx.is_closed() && ep.unclaimed_rx.is_none() {
-            let (new_tx, new_rx) = mpsc::channel(self.buffer);
-            ep.tx = new_tx.clone();
-            ep.unclaimed_rx = Some(new_rx);
-            ep.generation += 1;
-            *tx = new_tx;
-            *current_gen = ep.generation;
-            return true;
-        }
-        false
-    }
-
-    /// Called on `ChannelSink::drop`: release the slot's sender reference if no newer
-    /// generation has already replaced it so the active receiver observes clean EOF.
-    pub(crate) fn release_sink(&self, generation: u64) {
-        {
-            let mut ep = self
-                .endpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ep.generation == generation && ep.unclaimed_rx.is_none() {
-                ep.tx = closed_sender();
-            }
-        }
+    /// Called on `ChannelSink::drop`. The sink's own sender drops with it, so
+    /// the slot has nothing to release but the active flag.
+    pub(crate) fn release_sink(&self) {
         self.sink_active.store(false, Ordering::SeqCst);
     }
 
-    /// Called on `ChannelSource::drop`: release the active flag cleanly.
-    pub(crate) fn release_source(&self, generation: u64) {
+    /// Called on `ChannelSource::drop` with the receiver it still holds.
+    ///
+    /// A sender parked for the dropped source has no reader, so it goes. The
+    /// receiver goes back to the front of the queue unless it is closed and
+    /// empty: a sink may still write to it and a batch may be queued in it, and
+    /// the next source, started by a restart, must find both rather than a
+    /// dead channel.
+    pub(crate) fn release_source(&self, rx: Option<mpsc::Receiver<RecordBatch>>) {
+        let mut ep = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ep.parked_tx = None;
+        if let Some(rx) = rx
+            && !(rx.is_closed() && rx.is_empty())
         {
-            let mut ep = self
-                .endpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ep.generation == generation {
-                ep.unclaimed_rx = None;
-            }
+            ep.unclaimed.push_front(rx);
         }
+        drop(ep);
         self.source_active.store(false, Ordering::SeqCst);
     }
 }
@@ -195,24 +191,18 @@ impl ChannelBridge for ChannelRegistry {
             )));
         }
 
-        let (tx, generation) = {
+        let tx = {
             let mut ep = slot
                 .endpoints
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ep.tx.is_closed() && ep.unclaimed_rx.is_none() {
-                let (new_tx, new_rx) = mpsc::channel(buffer);
-                ep.tx = new_tx.clone();
-                ep.unclaimed_rx = Some(new_rx);
-                ep.generation += 1;
-                (new_tx, ep.generation)
-            } else {
-                (ep.tx.clone(), ep.generation)
+            match ep.parked_tx.take() {
+                // A source started first and made the pair this sink completes.
+                Some(tx) => tx,
+                None => ep.install_pair(buffer),
             }
         };
-        Ok(Box::new(ChannelSink::with_slot(
-            schema, buffer, tx, slot, generation,
-        )))
+        Ok(Box::new(ChannelSink::with_slot(schema, buffer, tx, slot)))
     }
 
     fn source(
@@ -247,32 +237,23 @@ impl ChannelBridge for ChannelRegistry {
             )));
         }
 
-        let (rx, generation) = {
+        let rx = {
             let mut ep = slot
                 .endpoints
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rx) = ep.unclaimed_rx.take() {
-                if !ep.tx.is_closed() {
-                    (rx, ep.generation)
-                } else {
-                    let (new_tx, new_rx) = mpsc::channel(buffer);
-                    ep.tx = new_tx;
-                    ep.unclaimed_rx = None;
-                    ep.generation += 1;
-                    (new_rx, ep.generation)
+            match ep.unclaimed.pop_front() {
+                Some(rx) => rx,
+                None => {
+                    // No sink has installed a channel, so this source makes
+                    // one and parks its sender for the sink that follows.
+                    let (tx, rx) = mpsc::channel(buffer);
+                    ep.parked_tx = Some(tx);
+                    rx
                 }
-            } else {
-                let (new_tx, new_rx) = mpsc::channel(buffer);
-                ep.tx = new_tx;
-                ep.unclaimed_rx = None;
-                ep.generation += 1;
-                (new_rx, ep.generation)
             }
         };
-        Ok(Box::new(ChannelSource::with_slot(
-            schema, rx, slot, generation,
-        )))
+        Ok(Box::new(ChannelSource::with_slot(schema, rx, slot)))
     }
 }
 
@@ -280,6 +261,7 @@ impl ChannelBridge for ChannelRegistry {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field};
+    use std::time::Duration;
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -429,5 +411,118 @@ mod tests {
         let mut sink3 = registry.sink("bridge", schema(), 4).expect("sink3");
         sink3.write_batch(&batch(schema())).await.unwrap();
         assert_eq!(source3.next_batch().await.unwrap().unwrap().num_rows(), 3);
+    }
+
+    /// A sink that wrote and finished before any source existed leaves its
+    /// batches queued behind a receiver the registry still owns. The slot
+    /// must not keep a sender alive for it, or the source that claims the
+    /// receiver reads the batches and then waits for a sender nobody will
+    /// ever drop.
+    #[tokio::test]
+    async fn a_sink_that_finished_before_any_source_gives_the_source_its_batch_then_eof() {
+        let registry = ChannelRegistry::default();
+        let mut sink = registry.sink("bridge", schema(), 4).expect("sink half");
+        sink.write_batch(&batch(schema())).await.expect("write");
+        drop(sink);
+
+        let mut source = registry.source("bridge", schema(), 4).expect("source half");
+        let first = tokio::time::timeout(Duration::from_secs(2), source.next_batch())
+            .await
+            .expect("the queued batch must arrive")
+            .expect("recv");
+        assert_eq!(first.expect("a batch").num_rows(), 3);
+        let end = tokio::time::timeout(Duration::from_secs(2), source.next_batch())
+            .await
+            .expect("the source must see EOF once the finished sink's batches are drained")
+            .expect("recv");
+        assert!(end.is_none(), "EOF after the only sink run ended");
+    }
+
+    /// Two producer runs that both finish before the consumer starts queue in
+    /// order, and the consumer drains the first run, then the second, then ends.
+    #[tokio::test]
+    async fn successive_sink_runs_before_any_source_are_delivered_in_order() {
+        let registry = ChannelRegistry::default();
+        let schema = schema();
+        let first = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![2, 3]))],
+        )
+        .unwrap();
+
+        let mut run1 = registry.sink("bridge", schema.clone(), 4).expect("run 1");
+        run1.write_batch(&first).await.unwrap();
+        drop(run1);
+        let mut run2 = registry.sink("bridge", schema.clone(), 4).expect("run 2");
+        run2.write_batch(&second).await.unwrap();
+        drop(run2);
+
+        let mut source = registry.source("bridge", schema, 4).expect("source half");
+        let mut rows = Vec::new();
+        while let Some(b) = tokio::time::timeout(Duration::from_secs(2), source.next_batch())
+            .await
+            .expect("the source must reach EOF")
+            .expect("recv")
+        {
+            rows.push(b.num_rows());
+        }
+        assert_eq!(rows, vec![1, 2], "both runs delivered, oldest first");
+    }
+
+    #[tokio::test]
+    async fn a_batch_queued_for_a_released_source_reaches_the_next_one() {
+        let registry = ChannelRegistry::default();
+        let mut sink = registry.sink("bridge", schema(), 4).expect("sink half");
+        let source = registry.source("bridge", schema(), 4).expect("source half");
+
+        // The consumer restarts while the producer keeps writing: the batch is
+        // queued for a source that never read it.
+        sink.write_batch(&batch(schema())).await.expect("write");
+        drop(source);
+
+        let mut next = registry.source("bridge", schema(), 4).expect("next source");
+        let received = tokio::time::timeout(Duration::from_secs(2), next.next_batch())
+            .await
+            .expect("the queued batch must not be lost")
+            .expect("recv")
+            .expect("a batch");
+        assert_eq!(received.num_rows(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_source_released_while_holding_the_next_runs_receiver_gives_it_back() {
+        let registry = ChannelRegistry::default();
+        let mut run1 = registry.sink("bridge", schema(), 4).expect("run 1");
+        let mut old = registry.source("bridge", schema(), 4).expect("source half");
+        run1.write_batch(&batch(schema())).await.expect("write");
+        drop(run1);
+        assert_eq!(old.next_batch().await.unwrap().unwrap().num_rows(), 3);
+
+        // The next run installs its channel, and the old source, at EOF on the
+        // first, claims it while it waits for data.
+        let mut run2 = registry.sink("bridge", schema(), 4).expect("run 2");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), old.next_batch())
+                .await
+                .is_err(),
+            "the old source waits on the new run's channel"
+        );
+
+        // The run writes, then the old source is released before it reads.
+        run2.write_batch(&batch(schema())).await.expect("write");
+        drop(old);
+
+        let mut new = registry.source("bridge", schema(), 4).expect("new source");
+        let received = tokio::time::timeout(Duration::from_secs(2), new.next_batch())
+            .await
+            .expect("the batch written to the released source must not be lost")
+            .expect("recv")
+            .expect("a batch");
+        assert_eq!(received.num_rows(), 3);
     }
 }

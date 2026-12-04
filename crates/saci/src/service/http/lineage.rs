@@ -108,6 +108,8 @@ workflow "wf1" {
             lifecycle: None,
             dlq: None,
             lineage: Some(dispatcher),
+            cluster: crate::service::ClusterSlot::default(),
+            cluster_control: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

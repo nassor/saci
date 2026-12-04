@@ -6,7 +6,7 @@
 //!    sensitive columns before serialization and restores their exact Arrow
 //!    types on receipt.
 //! 2. **Whole-payload codec encryption at rest (`EncryptedCodec<ParquetCodec>`)**:
-//!    chunked AEAD encryption around any SACI byte codec (`SACS` v1 framing).
+//!    chunked AEAD encryption around any SACI byte codec (`SACS` v2 framing).
 //!
 //! Run with:
 //! ```bash
@@ -222,7 +222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     file_sink.finish().await?;
 
     let raw_bytes = std::fs::read(&encrypted_path)?;
-    assert!(raw_bytes.starts_with(b"SACS\x01"));
+    assert!(raw_bytes.starts_with(b"SACS\x02"));
     assert!(!raw_bytes.starts_with(b"PAR1"));
 
     let mut file_source = FileSource::new(

@@ -71,6 +71,7 @@ use tracing::Instrument as _;
 use crate::error::SaciError;
 
 use super::builder::{BuiltNodeKind, BuiltWorkflow, RunOptions};
+use super::checkpoint::{Checkpointer, apply_seeks};
 use super::dlq::ReplayCtx;
 use super::flow::{Carry, FlowAdjustment, FlowController, FlowOutcome, FlowSample};
 use super::lifecycle::RunControl;
@@ -78,7 +79,7 @@ use super::redb_state::SourceCursorMeta;
 #[cfg(feature = "windows")]
 use super::runner::advance_watermark;
 use super::runner::{
-    self, FlowEpisode, NodeRunKind, Nodes, PassLog, deliver_outbound, fan_out_source,
+    self, FlowEpisode, NodeRunKind, NodeState, Nodes, PassLog, deliver_outbound, fan_out_source,
     finish_all_sinks, finish_all_sources, log_flow_finish, log_flow_start, record_flow_decision,
     report_sink_backlog, write_staged,
 };
@@ -153,6 +154,7 @@ pub(crate) async fn run(
         control: RunControl { cancel, pause },
         live_stats,
         state,
+        wall_clock: _,
     } = options;
     let source_count = built
         .nodes
@@ -174,7 +176,7 @@ pub(crate) async fn run(
         lineage,
         ..
     } = built;
-    let lineage_run_id = format!("{workflow_id}-{:016x}", rand::random::<u64>());
+    let lineage_run_id = uuid::Uuid::now_v7().to_string();
     if let Some(l) = &lineage {
         l.emit_start(&workflow_id, &lineage_run_id);
     }
@@ -222,9 +224,9 @@ pub(crate) async fn run(
             src.set_skip_corrupt(true);
         }
     }
-    // One WIT checkpoint blob per processor node, fed back as `prior` on the
-    // next item for that same node: every processor keeps its own.
-    let mut prior: Vec<Option<Vec<u8>>> = vec![None; n];
+    // One state per processor node, carried to the next item for that same
+    // node: every processor keeps its own.
+    let mut states: Vec<NodeState> = (0..n).map(|_| NodeState::default()).collect();
 
     let mut stats = WorkflowStats::default();
     let start = Instant::now();
@@ -278,7 +280,7 @@ pub(crate) async fn run(
     if let Some(client) = &state {
         for i in 0..n {
             if matches!(kinds[i], NodeRunKind::Processor) {
-                prior[i] = match client.load_prior(&workflow_id, &ids[i]).await {
+                let loaded = match client.load_prior(&workflow_id, &ids[i]).await {
                     Ok(p) => p,
                     Err(e) => {
                         if let Some(l) = &lineage {
@@ -288,6 +290,15 @@ pub(crate) async fn run(
                         return Err(e);
                     }
                 };
+                if let Some(runtime) = runtimes[i].as_deref()
+                    && let Err(e) = states[i].seed(runtime, loaded)
+                {
+                    if let Some(l) = &lineage {
+                        l.emit_fail(&workflow_id, &lineage_run_id, &e.message());
+                        l.flush().await;
+                    }
+                    return Err(e);
+                }
             }
         }
         for &si in &source_indices {
@@ -313,7 +324,27 @@ pub(crate) async fn run(
                 let _ = meta;
             }
         }
+        // A cursor reset queued a seek for each source it touched: apply it before the
+        // first poll, so the restored position and the restored state start together.
+        if let Err(e) = apply_seeks(client, &workflow_id, &ids, &source_indices, &mut sources).await
+        {
+            if let Some(l) = &lineage {
+                l.emit_fail(&workflow_id, &lineage_run_id, &e.message());
+                l.flush().await;
+            }
+            return Err(e);
+        }
     }
+    // Checkpoints, between arrivals and at most one per interval, so a later cursor reset
+    // can restore every processor's state and every source's position together.
+    let processor_indices: Vec<usize> = (0..n)
+        .filter(|&i| matches!(kinds[i], NodeRunKind::Processor))
+        .collect();
+    // Every processor's state is carried from item to item.
+    let carry_all: Vec<bool> = vec![true; n];
+    let mut checkpointer = state
+        .as_ref()
+        .map(|client| Checkpointer::new(Arc::clone(client), &workflow_id, Instant::now()));
 
     #[cfg(feature = "tracing")]
     tracing::info!(
@@ -438,6 +469,36 @@ pub(crate) async fn run(
                 cancel: &cancel,
             })
             .await;
+        }
+        if let Some(cp) = checkpointer.as_mut()
+            && cp.due(Instant::now())
+            && pending.iter().all(Option::is_none)
+            && prefetched.iter().all(Option::is_none)
+        {
+            match runner::carried_blobs(&states, &runtimes, &processor_indices, &carry_all) {
+                Ok(blobs) => {
+                    cp.take(
+                        Instant::now(),
+                        &ids,
+                        &source_indices,
+                        &sources,
+                        |si| items_per_source[si],
+                        &processor_indices,
+                        &blobs,
+                    )
+                    .await;
+                }
+                Err(_e) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        workflow = %workflow_id,
+                        error = %_e,
+                        "checkpoint skipped: processor state did not encode"
+                    );
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = _e;
+                }
+            }
         }
         // A source holding a tail is served before any source is polled: its
         // rows are already admitted, and blocking on another source's
@@ -746,12 +807,12 @@ pub(crate) async fn run(
                         )
                     });
                     let runtime = runtimes[i]
-                        .as_ref()
+                        .as_deref()
                         .expect("processor node keeps its runtime");
                     let dataset = datasets[i]
                         .as_mut()
                         .expect("processor node keeps its dataset");
-                    let run = runtime.run_batch(dataset, prior[i].as_deref());
+                    let run = states[i].run(runtime, dataset, true);
                     #[cfg(feature = "tracing")]
                     let run = run.instrument(run_span.clone());
                     let run_result = tokio::select! {
@@ -768,18 +829,17 @@ pub(crate) async fn run(
 
                     match run_result {
                         Ok(out) => {
-                            // The checkpoint is persisted verbatim: `None`
-                            // means the processor carries no state, so it
-                            // must clear `prior` too.
-                            prior[i] = out.state;
+                            // A live state is encoded here, for the save, and
+                            // nowhere else; with no store it is never encoded.
                             if let Some(client) = &state {
-                                let result = match &prior[i] {
-                                    Some(blob) => {
-                                        client.save_prior(&workflow_id, &ids[i], blob).await
+                                let saved = match states[i].persistable(runtime) {
+                                    Ok(Some(blob)) => {
+                                        client.save_prior(&workflow_id, &ids[i], &blob).await
                                     }
-                                    None => client.delete_prior(&workflow_id, &ids[i]).await,
+                                    Ok(None) => client.delete_prior(&workflow_id, &ids[i]).await,
+                                    Err(e) => Err(e),
                                 };
-                                if let Err(_e) = result {
+                                if let Err(_e) = saved {
                                     #[cfg(feature = "tracing")]
                                     tracing::warn!(
                                         workflow = %workflow_id,
@@ -936,7 +996,7 @@ pub(crate) async fn run(
         stats.iterations += 1;
         workflow_metrics.pass();
         stats.total_busy_micros += item_micros;
-        if let Some(l) = &lineage {
+        if let Some(l) = lineage.as_ref().filter(|l| l.wants_pass_events()) {
             let sink_rows_out: u64 = kinds
                 .iter()
                 .zip(node_stats.iter())

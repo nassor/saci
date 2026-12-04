@@ -217,19 +217,24 @@ impl Source for TimeWindowSource {
     }
 
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
-        loop {
-            let Some(batch) = self.inner.next_batch().await? else {
-                return Ok(None);
-            };
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let filtered =
-                filter_batch_by_window(&batch, &self.time_field, self.start_ms, self.end_ms)?;
-            if filtered.num_rows() > 0 {
-                return Ok(Some(filtered));
-            }
+        let Some(batch) = self.inner.next_batch().await? else {
+            return Ok(None);
+        };
+        // A batch wholly outside the window comes back empty rather than being skipped in a
+        // loop here: the runner drains the inner source's corrupt records after every call,
+        // which a spin inside this method would starve, and treats an empty batch as a wake.
+        if batch.num_rows() == 0 {
+            return Ok(Some(batch));
         }
+        filter_batch_by_window(&batch, &self.time_field, self.start_ms, self.end_ms).map(Some)
+    }
+
+    fn set_skip_corrupt(&mut self, skip: bool) {
+        self.inner.set_skip_corrupt(skip);
+    }
+
+    fn drain_corrupt(&mut self) -> Vec<crate::io::CorruptRecord> {
+        self.inner.drain_corrupt()
     }
 
     fn estimated_rows(&self) -> Option<usize> {
@@ -242,6 +247,17 @@ impl Source for TimeWindowSource {
 
     async fn finish(&mut self) -> Result<(), SaciError> {
         self.inner.finish().await
+    }
+
+    async fn seek(
+        &mut self,
+        target: &crate::io::SeekTarget,
+    ) -> Result<crate::io::SeekOutcome, SaciError> {
+        self.inner.seek(target).await
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        self.inner.position()
     }
 }
 
@@ -565,5 +581,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d32_f.num_rows(), 1);
+    }
+
+    /// An inner source that serves scripted batches and holds corrupt records.
+    struct Scripted {
+        batches: std::collections::VecDeque<RecordBatch>,
+        corrupt: Vec<crate::io::CorruptRecord>,
+        skip: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Source for Scripted {
+        fn schema(&self) -> Arc<Schema> {
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]))
+        }
+
+        async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            Ok(self.batches.pop_front())
+        }
+
+        fn set_skip_corrupt(&mut self, skip: bool) {
+            self.skip.store(skip, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn drain_corrupt(&mut self) -> Vec<crate::io::CorruptRecord> {
+            std::mem::take(&mut self.corrupt)
+        }
+    }
+
+    #[tokio::test]
+    async fn time_window_source_forwards_corrupt_and_returns_empty_batches() {
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        let outside = |v: Vec<i64>| {
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(v))]).unwrap()
+        };
+        let record = crate::io::CorruptRecord {
+            format: "ndjson",
+            payload: b"{broken".to_vec(),
+            error: "expected value".to_string(),
+        };
+        let skip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut source = TimeWindowSource {
+            inner: Box::new(Scripted {
+                batches: [outside(vec![1, 2]), outside(vec![3])].into(),
+                corrupt: vec![record.clone()],
+                skip: Arc::clone(&skip),
+            }),
+            time_field: "ts".to_string(),
+            start_ms: Some(100),
+            end_ms: Some(200),
+        };
+
+        source.set_skip_corrupt(true);
+        assert!(skip.load(std::sync::atomic::Ordering::SeqCst));
+        // Each wholly out-of-window batch comes back empty, so the caller gets to drain.
+        for _ in 0..2 {
+            let batch = source.next_batch().await.unwrap().expect("an empty batch");
+            assert_eq!(batch.num_rows(), 0);
+        }
+        assert_eq!(source.drain_corrupt(), vec![record]);
+        assert!(source.next_batch().await.unwrap().is_none());
     }
 }

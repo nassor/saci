@@ -538,6 +538,19 @@ impl WorkflowRunState {
     }
 }
 
+/// A backfill running beside its workflow, as `WorkflowStatus::backfill` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillStatus {
+    /// When the backfill started, Unix milliseconds.
+    pub started_at_unix_ms: u64,
+    /// The requested inclusive lower bound, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    /// The requested inclusive upper bound, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+}
+
 /// One workflow's lifecycle, as `/api/workflows` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStatus {
@@ -560,6 +573,9 @@ pub struct WorkflowStatus {
     /// Why `restartable` is false, for the tooltip on a disabled button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_blocked_reason: Option<String>,
+    /// The backfill running beside this workflow, present only while one runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<BackfillStatus>,
 }
 
 /// One workflow a service-wide verb could not be applied to.
@@ -730,7 +746,8 @@ pub struct BackfillRequest {
     /// Custom parameters substituted into `${KEY}` placeholders and processor configs.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub params: std::collections::BTreeMap<String, String>,
-    /// Run with fresh processor state rather than loading or overwriting persisted priors.
+    /// Clear the backfill's own processor state before running; otherwise it continues from the
+    /// previous backfill's. The live cursors and priors are never read or written.
     #[serde(default)]
     pub reset_state: bool,
 }
@@ -782,8 +799,38 @@ pub struct WorkflowCursorsReport {
     pub cursors: Vec<CursorSnapshot>,
     /// Processor node IDs that currently hold persisted state blobs.
     pub processors_with_state: Vec<String>,
-    /// Available historical checkpoint timestamps in Unix milliseconds (ascending).
+    /// Available checkpoint timestamps in Unix milliseconds (ascending).
     pub checkpoints_unix_ms: Vec<u64>,
+    /// What each source's last cursor reset asked of its connector, and what came of it.
+    #[serde(default)]
+    pub seeks: Vec<SourceSeek>,
+}
+
+/// Where a source's seek request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeekState {
+    /// Queued; the restarted workflow applies it when it starts.
+    Pending,
+    /// The connector moved its position back.
+    Rewound,
+    /// The connector keeps no replayable position, or none at the requested point.
+    Unsupported,
+}
+
+/// One source's seek request after a cursor reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSeek {
+    /// Declared source node ID.
+    pub source: String,
+    /// Where the request stands.
+    pub state: SeekState,
+    /// The position the connector rewound to, when it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    /// Why the connector could not seek, when `state` is `unsupported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Request body for `POST /api/workflows/{id}/cursors/reset`.
@@ -815,9 +862,13 @@ pub struct CursorResetReport {
     pub cursors: Vec<CursorSnapshot>,
     /// Processor IDs whose persisted state was restored or cleared.
     pub priors_reset: Vec<String>,
-    /// Timestamp of the historical checkpoint restored, if time-travel rollback matched one.
+    /// Timestamp of the checkpoint restored, if the reset matched one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_checkpoint_unix_ms: Option<u64>,
+    /// One entry per reset source: `pending` in the reply, because the restarted workflow
+    /// applies the seek. `GET .../cursors` shows the final state.
+    #[serde(default)]
+    pub seeks: Vec<SourceSeek>,
 }
 
 /// Result returned by `POST /api/reload`.
@@ -835,9 +886,135 @@ pub struct ReloadReport {
     pub topology_version: u64,
 }
 
+// ── Cluster membership & rebalancing wire types ──────────────────────────────
+
+/// One member in a live Raft cluster snapshot (`GET /api/cluster/members`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMemberWire {
+    /// Raft node ID.
+    pub node_id: u64,
+    /// Configured or advertised Raft/exchange address (`"host:port"`).
+    pub addr: String,
+    /// `"voter"` or `"learner"`.
+    pub role: String,
+}
+
+/// Live Raft membership and partition assignment snapshot (`GET /api/cluster/members`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMembersResponse {
+    /// Responding node's Raft ID.
+    pub node_id: u64,
+    /// Responding node's advertised Raft/exchange address.
+    pub listen_addr: String,
+    /// Current Raft leader node ID, if known.
+    pub leader_id: Option<u64>,
+    /// Current Raft term.
+    pub term: u64,
+    /// This node's zero-based partition ordinal among sorted voters, or `None`
+    /// when it is not a voter (a learner, or a node being removed).
+    #[serde(default)]
+    pub partition_ordinal: Option<u32>,
+    /// Total active voter count used as partition width.
+    pub partition_count: u32,
+    /// This node's registered-batch runner instance id, the value
+    /// `POST /api/cluster/rebalance` takes in `removed_instances`. Derived from
+    /// `node.id` (`53414349-4e4f-4445-` then the id as 16 hex digits), so it is
+    /// the same across restarts.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    /// Voting members.
+    pub voters: Vec<ClusterMemberWire>,
+    /// Non-voting learner members.
+    pub learners: Vec<ClusterMemberWire>,
+    /// Registered batches no node claims again, read from the responding
+    /// node's replica, in ascending order.
+    #[serde(default)]
+    pub poisoned_batches: Vec<u64>,
+}
+
+/// Body for `POST /api/cluster/join`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterJoinRequest {
+    /// Raft node ID of the joining node.
+    pub node_id: u64,
+    /// Reachable `"host:port"` Raft/exchange address of the joining node.
+    pub addr: String,
+    /// Whether to promote the node immediately from learner to voter (defaults to `true`).
+    #[serde(default = "default_cluster_join_voter")]
+    pub voter: bool,
+}
+
+const fn default_cluster_join_voter() -> bool {
+    true
+}
+
+/// Body for `POST /api/cluster/leave`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterLeaveRequest {
+    /// Raft node ID of the departing node.
+    pub node_id: u64,
+}
+
+/// Optional body for `POST /api/cluster/rebalance`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterRebalanceRequest {
+    /// Optional runner instance UUIDs whose active batch claims should be
+    /// returned to `Pending` immediately.
+    #[serde(default)]
+    pub removed_instances: Vec<String>,
+}
+
+/// Response body returned by `POST /api/cluster/{join,leave,rebalance}`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMutationResponse {
+    /// Operation outcome summary (`"ok"`).
+    pub status: String,
+    /// Human-readable description of the cluster state change.
+    pub message: String,
+    /// Updated live cluster membership and partition layout.
+    pub members: ClusterMembersResponse,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_requests_refuse_unknown_fields() {
+        assert!(
+            serde_json::from_str::<ClusterJoinRequest>(
+                r#"{"node_id": 4, "addr": "10.0.0.4:9000", "learner": true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClusterRebalanceRequest>(r#"{"removed_instance": ["x"]}"#)
+                .is_err()
+        );
+    }
+
+    /// A body from a build that predates `partition_ordinal`, `instance_id`
+    /// and `poisoned_batches` still reads, with those fields defaulted.
+    #[test]
+    fn cluster_members_response_reads_a_body_without_the_later_fields() {
+        let body = r#"{
+            "node_id": 1,
+            "listen_addr": "10.0.0.1:9000",
+            "leader_id": 1,
+            "term": 3,
+            "partition_count": 1,
+            "voters": [{"node_id": 1, "addr": "10.0.0.1:9000", "role": "voter"}],
+            "learners": []
+        }"#;
+        let resp: ClusterMembersResponse = serde_json::from_str(body).expect("reads");
+        assert_eq!(resp.partition_ordinal, None);
+        assert_eq!(resp.instance_id, None);
+        assert!(resp.poisoned_batches.is_empty());
+        assert_eq!(resp.voters.len(), 1);
+    }
 
     #[test]
     fn pairs_serialize_as_two_element_arrays() {

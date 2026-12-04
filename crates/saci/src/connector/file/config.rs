@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::connector::compression::FileCompression;
+use crate::connector::compression::{DEFAULT_MAX_DECOMPRESSED_BYTES, FileCompression};
 use crate::connector::table_format::{TableFormatSinkConfig, TableFormatSourceConfig};
 
 fn default_true() -> bool {
@@ -29,6 +29,10 @@ fn default_rotate_max_bytes() -> usize {
 
 fn default_rotate_max_age_ms() -> u64 {
     60_000
+}
+
+fn default_max_decompressed_bytes() -> u64 {
+    DEFAULT_MAX_DECOMPRESSED_BYTES
 }
 
 fn default_rotate_prefix() -> String {
@@ -122,6 +126,10 @@ pub struct FileSourceConfig {
     /// Optional open lakehouse table format (`delta` or `iceberg`).
     #[serde(default)]
     pub table_format: Option<TableFormatSourceConfig>,
+    /// The most bytes one decompressed file may expand to, so a compression
+    /// bomb fails instead of filling the disk (default 16 GiB, at least `1`).
+    #[serde(default = "default_max_decompressed_bytes")]
+    pub max_decompressed_bytes: u64,
 }
 
 impl FileSourceConfig {
@@ -135,6 +143,7 @@ impl FileSourceConfig {
             partition_filter: None,
             watch: None,
             table_format: None,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
         }
     }
 }

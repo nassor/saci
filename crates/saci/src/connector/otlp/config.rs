@@ -62,8 +62,9 @@ pub struct PushMode {
     /// The address to listen on.
     #[serde(default = "default_bind")]
     pub bind: String,
-    /// The path a body is posted to.
-    #[serde(default = "default_path")]
+    /// The path a body is posted to. Empty means the signal's own path:
+    /// `/v1/metrics`, `/v1/logs` or `/v1/traces`.
+    #[serde(default)]
     pub path: String,
     /// How many requests may wait for the runner.
     #[serde(default = "default_buffer")]
@@ -195,7 +196,17 @@ impl OtlpMetricsSourceConfig {
         // deadlock the listener, so it is clamped rather than refused, the way
         // `tcp`, `udp` and `http-push` clamp it.
         let mode = match &self.mode {
-            Some(mode) => mode.clone(),
+            Some(mode) => {
+                let mut mode = mode.clone();
+                // `PushMode::path` has no default of its own, because the path
+                // that fits depends on the signal this source carries.
+                if let SourceMode::Push(push) = &mut mode
+                    && push.path.is_empty()
+                {
+                    push.path = default_path.to_string();
+                }
+                mode
+            }
             None => SourceMode::Push(PushMode {
                 bind: self.bind.clone().unwrap_or_else(default_bind),
                 path: self
@@ -532,10 +543,6 @@ fn default_bind() -> String {
     DEFAULT_BIND.to_string()
 }
 
-fn default_path() -> String {
-    DEFAULT_PATH.to_string()
-}
-
 fn default_buffer() -> usize {
     DEFAULT_BUFFER
 }
@@ -571,7 +578,7 @@ pub(crate) fn apply_reqwest_tls(
         )));
     }
     if let Some(ca_path) = &tls.ca_file {
-        let pem = crate::tls::read_pem(what, "ca_file", ca_path)?;
+        let pem = crate::tls::read_pem(what, "tls.ca_file", ca_path)?;
         let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
             SaciError::configuration(format!(
                 "{what}: invalid tls.ca_file '{}': {e}",
@@ -586,9 +593,9 @@ pub(crate) fn apply_reqwest_tls(
     }
     match (&tls.cert_file, &tls.key_file) {
         (Some(cert_path), Some(key_path)) => {
-            let mut pem = crate::tls::read_pem(what, "cert_file", cert_path)?;
+            let mut pem = crate::tls::read_pem(what, "tls.cert_file", cert_path)?;
             pem.push(b'\n');
-            pem.extend_from_slice(&crate::tls::read_pem(what, "key_file", key_path)?);
+            pem.extend_from_slice(&crate::tls::read_pem(what, "tls.key_file", key_path)?);
             let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
                 SaciError::configuration(format!(
                     "{what}: config.tls cert_file and key_file are not a usable pair: {e}"
@@ -750,6 +757,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The shorthand takes the signal's own path as its default, and a `mode`
+    /// block that leaves `path` out must too, or a logs or traces listener
+    /// answers 404 to every exporter on its own path.
+    #[test]
+    fn a_push_mode_block_without_a_path_takes_the_signals_own_path() {
+        let kdl = || from_kdl_str("mode kind=\"push\" bind=\"127.0.0.1:0\"").expect("valid KDL");
+        let path = |mode: SourceMode| match mode {
+            SourceMode::Push(push) => push.path,
+            SourceMode::Pull(_) => panic!("the block names a push mode"),
+        };
+        let logs = OtlpLogsSourceConfig::deserialize(kdl())
+            .expect("the logs config parses")
+            .resolve_mode("src")
+            .expect("the logs mode resolves");
+        assert_eq!(path(logs), DEFAULT_LOGS_PATH);
+        let traces = OtlpTracesSourceConfig::deserialize(kdl())
+            .expect("the traces config parses")
+            .resolve_mode("src")
+            .expect("the traces mode resolves");
+        assert_eq!(path(traces), DEFAULT_TRACES_PATH);
+        let metrics = OtlpMetricsSourceConfig::deserialize(kdl())
+            .expect("the metrics config parses")
+            .resolve_mode("src")
+            .expect("the metrics mode resolves");
+        assert_eq!(path(metrics), DEFAULT_PATH);
+    }
+
+    #[test]
+    fn a_push_mode_block_keeps_the_path_it_names() {
+        let mode = OtlpLogsSourceConfig::deserialize(
+            from_kdl_str("mode kind=\"push\" path=\"/ingest\"").expect("valid KDL"),
+        )
+        .expect("the logs config parses")
+        .resolve_mode("src")
+        .expect("the logs mode resolves");
+        let SourceMode::Push(push) = mode else {
+            panic!("the block names a push mode");
+        };
+        assert_eq!(push.path, "/ingest");
     }
 
     #[test]

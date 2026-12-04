@@ -192,6 +192,152 @@ fn resolve_heal(
     }
 }
 
+/// What a sink's connector answers for a second build, narrowed by its bound codec.
+///
+/// An encrypted codec seals a stream at `finish`, so a rebuilt sink would leave a second,
+/// unfinished stream in an appending file: the connector cannot see that, this can.
+fn sink_rebuild(rebuild: Rebuild, codec: Option<&CodecSpec>) -> Rebuild {
+    if codec
+        .and_then(|c| c.encryption.as_ref())
+        .is_some_and(|e| e.enabled)
+    {
+        Rebuild::No(
+            "an encrypted stream is sealed once at finish, so a second build would leave \
+             an unfinished stream in the file",
+        )
+    } else {
+        rebuild
+    }
+}
+
+/// The reason of an answer for a connector this crate does not ship: an embedder's connector
+/// may hold anything.
+const EMBEDDER_EXCLUSIVE: &str = "an embedder connector is assumed to hold an exclusive resource";
+
+/// What a built-in connector answers in `role`: `Some(None)` when a second instance can be
+/// built beside a live one, `Some(Some(reason))` when it cannot, `None` for a connector this
+/// crate does not ship.
+fn builtin_exclusivity(
+    connector: &str,
+    role: Role,
+    config: &ConfigValue,
+) -> Option<Option<&'static str>> {
+    Some(match (connector, role) {
+        ("channel", _) => Some("a channel half has one live holder"),
+        ("tcp" | "udp" | "peer", Role::Source) | ("http-listen", _) => {
+            Some("it binds a listening address when built")
+        }
+        ("otlp-metrics" | "otlp-logs" | "otlp-traces", Role::Source) => {
+            let pull = config
+                .get("mode")
+                .and_then(|m| m.get("kind"))
+                .and_then(ConfigValue::as_str)
+                == Some("pull");
+            (!pull).then_some("a push receiver binds a listening address when built")
+        }
+        ("redb", _) => Some("its store file stays locked while it is open"),
+        ("file", Role::Sink) => Some("it opens, and may truncate, its file when built"),
+        ("file", Role::Source)
+        | (
+            "kafka" | "nats" | "postgresql" | "mariadb" | "turso" | "s3" | "http" | "clickhouse",
+            _,
+        )
+        | ("tcp" | "udp" | "peer", Role::Sink)
+        | ("otlp-metrics" | "otlp-logs" | "otlp-traces", Role::Sink) => None,
+        _ => return None,
+    })
+}
+
+/// Why a second instance of this node cannot be built beside a live one, or `None` when it can.
+///
+/// A built-in connector answers from its constructor's side effects; any other name is an
+/// embedder's connector and is assumed exclusive.
+pub(crate) fn exclusive_reason(
+    connector: &str,
+    role: Role,
+    config: &ConfigValue,
+) -> Option<&'static str> {
+    builtin_exclusivity(connector, role, config).unwrap_or(Some(EMBEDDER_EXCLUSIVE))
+}
+
+/// The nodes of `new` that cannot be built while `old`, a live definition of the same workflow,
+/// still holds what they need: an exclusive connector resource, a plugin library, a `dlq`
+/// store. Empty when `new` can be built beside `old`.
+pub(crate) fn reload_blockers(old: &WorkflowSpec, new: &WorkflowSpec) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for node in &new.sources {
+        if let Some(reason) = exclusive_reason(&node.connector, Role::Source, &node.config)
+            && old.sources.iter().any(|o| o.connector == node.connector)
+        {
+            blockers.push(format!("source '{}': {reason}", node.id));
+        }
+    }
+    for node in &new.sinks {
+        if let Some(reason) = exclusive_reason(&node.connector, Role::Sink, &node.config)
+            && old.sinks.iter().any(|o| o.connector == node.connector)
+        {
+            blockers.push(format!("sink '{}': {reason}", node.id));
+        }
+    }
+    for node in &new.plugin {
+        if let Some(path) = node.path.as_deref()
+            && old.plugin.iter().any(|o| o.path.as_deref() == Some(path))
+        {
+            blockers.push(format!(
+                "plugin '{}': library '{path}' is already mapped by the running instance",
+                node.id
+            ));
+        }
+    }
+    if let (Some(dlq), Some(_)) = (&new.dlq, &old.dlq)
+        && let Some(reason) = exclusive_reason(&dlq.0.store, Role::Sink, &ConfigValue::Null)
+    {
+        blockers.push(format!("dlq '{}': {reason}", dlq.0.store));
+    }
+    blockers
+}
+
+/// The nodes of `candidate`, a backfill's copy of a workflow, that would take the very resource
+/// a node of the live workflow `live` holds: same role, id and connector, equal config, and a
+/// connector whose instances exclude each other.
+pub(crate) fn backfill_conflicts(live: &WorkflowSpec, candidate: &WorkflowSpec) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    for node in &candidate.sources {
+        if let Some(reason) = exclusive_reason(&node.connector, Role::Source, &node.config)
+            && live.sources.iter().any(|l| {
+                l.id == node.id && l.connector == node.connector && l.config == node.config
+            })
+        {
+            conflicts.push(format!("source '{}': {reason}", node.id));
+        }
+    }
+    for node in &candidate.sinks {
+        if let Some(reason) = exclusive_reason(&node.connector, Role::Sink, &node.config)
+            && live.sinks.iter().any(|l| {
+                l.id == node.id && l.connector == node.connector && l.config == node.config
+            })
+        {
+            conflicts.push(format!("sink '{}': {reason}", node.id));
+        }
+    }
+    conflicts
+}
+
+/// The factory settings a hot reload changes, kept so a failed reload can put them back.
+#[derive(Clone)]
+pub(crate) struct FactorySettings {
+    heal: HealConfig,
+    data_dir: std::path::PathBuf,
+    service: String,
+    run: RunMode,
+    flow: FlowPlan,
+    batch_resume: bool,
+    encryption: Option<ServiceEncryptionConfig>,
+    /// The configuration in force when the snapshot was taken; the dead letter queue registry
+    /// is re-synced from it.
+    config: Arc<ServiceConfig>,
+}
+
 /// Refuse a workflow that declares a live source outside `run "stream"`.
 ///
 /// [`WorkflowSpec::validate`] already refuses one built from a connector this
@@ -277,10 +423,16 @@ pub struct WorkflowFactory {
     /// (`store "redb" { batch_resume #true }`).
     batch_resume: bool,
     encryption: Option<ServiceEncryptionConfig>,
+    /// The configuration in force, for the topology of a workflow built after a reload.
+    config: Arc<ServiceConfig>,
 }
 
 impl WorkflowFactory {
     /// Update factory settings from a newly reloaded [`ServiceConfig`].
+    ///
+    /// Also re-syncs the dead letter queue registry, so a queue a reload adds attaches to the
+    /// shared HTTP view rather than a private one. Alert targets are not touched: the caller
+    /// applies them once the reload has succeeded.
     pub(crate) fn update_config(&mut self, config: &ServiceConfig) {
         self.heal = config.heal.clone();
         self.data_dir = config.node.data_dir.clone();
@@ -298,7 +450,19 @@ impl WorkflowFactory {
             })
         );
         self.encryption = config.encryption.clone();
-        self.builder.alerts.update_config(&config.alerts);
+        self.config = Arc::new(config.clone());
+        self.sync_dlq_registry(config);
+    }
+
+    fn sync_dlq_registry(&self, config: &ServiceConfig) {
+        if let Some(registry) = &self.builder.dlq_registry {
+            registry.sync_with_config(config);
+        }
+    }
+
+    /// The alert dispatcher the workflows this factory builds report to.
+    pub(crate) fn alerts(&self) -> AlertDispatcher {
+        self.builder.alerts.clone()
     }
 
     /// Refresh lineage graphs on `self.builder.lineage`, when present.
@@ -316,50 +480,44 @@ impl WorkflowFactory {
     }
 
     /// Snapshot current factory settings so a failed hot-reload can roll back.
-    pub(crate) fn snapshot_settings(
-        &self,
-    ) -> (
-        HealConfig,
-        std::path::PathBuf,
-        String,
-        RunMode,
-        FlowPlan,
-        bool,
-        Option<ServiceEncryptionConfig>,
-    ) {
-        (
-            self.heal.clone(),
-            self.data_dir.clone(),
-            self.service.clone(),
-            self.run.clone(),
-            self.flow.clone(),
-            self.batch_resume,
-            self.encryption.clone(),
-        )
+    ///
+    /// `current` is the configuration in force; the snapshot keeps one copy of it.
+    pub(crate) fn snapshot_settings(&self, current: &ServiceConfig) -> FactorySettings {
+        FactorySettings {
+            heal: self.heal.clone(),
+            data_dir: self.data_dir.clone(),
+            service: self.service.clone(),
+            run: self.run.clone(),
+            flow: self.flow.clone(),
+            batch_resume: self.batch_resume,
+            encryption: self.encryption.clone(),
+            config: Arc::new(current.clone()),
+        }
     }
 
-    /// Restore factory settings from a snapshot after a failed hot-reload.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn restore_settings(
-        &mut self,
-        snap: (
-            HealConfig,
-            std::path::PathBuf,
-            String,
-            RunMode,
-            FlowPlan,
-            bool,
-            Option<ServiceEncryptionConfig>,
-        ),
-    ) {
-        self.heal = snap.0;
-        self.data_dir = snap.1;
-        self.service = snap.2;
-        self.run = snap.3;
-        self.flow = snap.4;
-        self.batch_resume = snap.5;
-        self.encryption = snap.6;
+    /// Restore factory settings from a snapshot after a failed hot-reload, and the dead letter
+    /// queue registry with them.
+    pub(crate) fn restore_settings(&mut self, snap: FactorySettings) {
+        self.sync_dlq_registry(&snap.config);
+        self.heal = snap.heal;
+        self.data_dir = snap.data_dir;
+        self.service = snap.service;
+        self.run = snap.run;
+        self.flow = snap.flow;
+        self.batch_resume = snap.batch_resume;
+        self.encryption = snap.encryption;
+        self.config = snap.config;
     }
+
+    /// What `/topology` reports for `spec`, built as `built`, under the configuration in force.
+    pub(crate) fn topology_of(
+        &self,
+        spec: &WorkflowSpec,
+        built: &BuiltWorkflow,
+    ) -> crate::inspector_wire::WorkflowTopology {
+        super::topology::workflow_topology(&self.config, &self.registry, spec, &built.nodes)
+    }
+
     /// Build one declared workflow.
     ///
     /// Calling this twice for the same workflow is only sound once the
@@ -460,6 +618,20 @@ pub struct BuiltEdge {
     pub node: usize,
     /// Branch name this edge carries; `None` for an unlabelled link.
     pub branch: Option<String>,
+    /// Optional distributed partitioning strategy (`partition_by`) on this edge.
+    pub partition_by: Option<crate::partition::PartitionMode>,
+}
+
+impl BuiltEdge {
+    /// Construct an edge without distributed partitioning.
+    #[must_use]
+    pub fn new(node: usize, branch: Option<String>) -> Self {
+        Self {
+            node,
+            branch,
+            partition_by: None,
+        }
+    }
 }
 
 /// Whether a routing decision selects an edge. `None` routes (legacy) select
@@ -649,6 +821,9 @@ impl BuiltWorkflow {
     }
 }
 
+/// A source of wall-clock time as Unix milliseconds, injected by tests that drive cron.
+pub(super) type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// What a [`BuiltWorkflow::run`] call reads besides the workflow itself: the
 /// runner's cancellation and pause control, where it publishes live counters,
 /// and the store it persists processor state to.
@@ -661,6 +836,8 @@ pub struct RunOptions {
     pub(super) control: RunControl,
     pub(super) live_stats: Option<Arc<RwLock<WorkflowStats>>>,
     pub(super) state: Option<Arc<RedbStateClient>>,
+    /// `None` reads the system clock.
+    pub(super) wall_clock: Option<WallClock>,
 }
 
 impl RunOptions {
@@ -670,6 +847,7 @@ impl RunOptions {
             control: control.into(),
             live_stats: None,
             state: None,
+            wall_clock: None,
         }
     }
 
@@ -683,6 +861,13 @@ impl RunOptions {
     /// Persist processor state and source cursors through `state`.
     pub fn state(mut self, state: Arc<RedbStateClient>) -> Self {
         self.state = Some(state);
+        self
+    }
+
+    /// Read wall-clock time (Unix milliseconds) from `clock` instead of the system clock.
+    #[cfg(all(test, feature = "connector-channel"))]
+    pub(super) fn wall_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.wall_clock = Some(Arc::new(clock));
         self
     }
 }
@@ -926,7 +1111,7 @@ impl BuiltWorkflowBuilder {
                 )));
             }
             let effective = edge_policy.unwrap_or(evolution);
-            nodes[f].downstream.push(BuiltEdge { node: t, branch });
+            nodes[f].downstream.push(BuiltEdge::new(t, branch));
             nodes[f].edge_evolutions.push(effective);
         }
 
@@ -1178,6 +1363,7 @@ impl ServiceBuilder {
             flow: FlowPlan::from_config(config),
             batch_resume,
             encryption: config.encryption.clone(),
+            config: Arc::new(config.clone()),
         }
     }
 
@@ -1338,23 +1524,26 @@ impl ServiceBuilder {
                 })
                 .or_else(|| workflow.schema_evolution.map(|c| c.policy()))
                 .unwrap_or_else(EvolutionPolicy::strict);
+            let partition_by = link.partition_mode()?;
             nodes[from].downstream.push(BuiltEdge {
                 node: to,
                 branch: link.branch.clone(),
+                partition_by,
             });
             nodes[from].edge_evolutions.push(edge_evolution);
         }
 
         super::validation::validate_workflow_graph(&workflow.id, &nodes)?;
 
-        // When `operator kind="quality"` (or alias `"assert"`) emits `diagnostics=#true` onto `branch="quarantine"`
-        // without `quarantine_into` and the downstream target declares only the input schema
+        // When `operator kind="quality"` (or alias `"assert"`) emits `diagnostics=#true` onto
+        // `branch="quarantine"` and the downstream target declares only the input schema
         // (without `__dq_*`), adapt that branch edge to `Compatible` so `evolve_batch` drops
-        // extra diagnostic columns cleanly at runtime.
+        // extra diagnostic columns cleanly at runtime. The branch payload sits under the
+        // operator's target component, `quarantine_into` or not.
         for op in &workflow.operator {
             if matches!(op.kind.as_str(), "quality" | "assert")
                 && op.config.get("diagnostics").and_then(ConfigValue::as_bool) == Some(true)
-                && op.config.get("quarantine_into").is_none()
+                && let Some(branch_component) = op.into.as_deref().or(op.component.as_deref())
                 && let Some(&from_idx) = id_to_topo_index.get(op.id.as_str())
             {
                 let mut adapt_edges = Vec::new();
@@ -1366,15 +1555,11 @@ impl ServiceBuilder {
                             BuiltNodeKind::Sink(sink) => {
                                 sink.schema().field_with_name("__dq_rule").is_err()
                             }
-                            BuiltNodeKind::Processor { runtime, .. } => nodes[edge.node]
-                                .component
-                                .and_then(|c| {
-                                    runtime
-                                        .template_dataset()
-                                        .schemas()
-                                        .get(c)
-                                        .map(|s| s.field_with_name("__dq_rule").is_err())
-                                })
+                            BuiltNodeKind::Processor { runtime, .. } => runtime
+                                .template_dataset()
+                                .schemas()
+                                .get(branch_component)
+                                .map(|s| s.field_with_name("__dq_rule").is_err())
                                 .unwrap_or(false),
                             BuiltNodeKind::Source(_) => false,
                         };
@@ -1561,7 +1746,12 @@ impl ServiceBuilder {
         let settings = resolve_heal(
             spec.heal.as_ref(),
             build.heal,
-            connector.rebuild(Role::Sink, &spec.config),
+            sink_rebuild(
+                connector.rebuild(Role::Sink, &spec.config),
+                spec.codec
+                    .as_deref()
+                    .and_then(|tid| workflow.codecs.iter().find(|c| c.id == tid)),
+            ),
             &workflow.id,
             "sink",
             &spec.id,
@@ -2231,6 +2421,7 @@ mod tests {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         let config = base_config(workflow);
 
@@ -2251,7 +2442,8 @@ mod tests {
             service.nodes[0].downstream,
             vec![BuiltEdge {
                 node: 1,
-                branch: None
+                branch: None,
+                partition_by: None,
             }]
         );
     }
@@ -2560,12 +2752,14 @@ mod tests {
                 to: "p".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             });
             workflow.links.push(super::super::config::LinkSpec {
                 from: "p".to_string(),
                 to: "sink1".to_string(),
                 branch: None,
                 schema_evolution: None,
+                partition_by: None,
             });
             workflow
         }
@@ -2843,6 +3037,7 @@ workflow "w" {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         workflow
     }
@@ -3117,6 +3312,7 @@ workflow "w" {
             to: "sink1".to_string(),
             branch: None,
             schema_evolution: None,
+            partition_by: None,
         });
         workflow
     }
@@ -3213,6 +3409,196 @@ workflow "w" {
             ..Default::default()
         };
         build_heal_service(&inherited, &builds).expect("an inherited policy skips the node");
+    }
+
+    fn node_workflow(
+        id: &str,
+        source: Option<(&str, ConfigValue)>,
+        sink: Option<(&str, ConfigValue)>,
+    ) -> WorkflowSpec {
+        let mut workflow = empty_workflow(id);
+        if let Some((connector, config)) = source {
+            workflow.sources.push(SourceSpec {
+                heal: None,
+                flow_control: None,
+                id: "in".to_string(),
+                name: None,
+                connector: connector.to_string(),
+                codec: None,
+                component: "c".to_string(),
+                retry: RetryConfig::default(),
+                decrypt: None,
+                schema_evolution: None,
+                on_corrupt: None,
+                config,
+            });
+        }
+        if let Some((connector, config)) = sink {
+            workflow.sinks.push(SinkSpec {
+                heal: None,
+                id: "out".to_string(),
+                name: None,
+                connector: connector.to_string(),
+                codec: None,
+                component: "c".to_string(),
+                retry: RetryConfig::default(),
+                encrypt: None,
+                schema_evolution: None,
+                config,
+            });
+        }
+        workflow
+    }
+
+    fn path_config(path: &str) -> ConfigValue {
+        let mut map = ConfigMap::new();
+        map.insert("path".to_string(), ConfigValue::String(path.to_string()));
+        ConfigValue::Object(map)
+    }
+
+    #[test]
+    fn exclusive_reason_follows_the_table() {
+        let null = ConfigValue::Null;
+        assert!(exclusive_reason("file", Role::Sink, &null).is_some());
+        assert!(exclusive_reason("file", Role::Source, &null).is_none());
+        assert!(exclusive_reason("channel", Role::Source, &null).is_some());
+        assert!(exclusive_reason("kafka", Role::Sink, &null).is_none());
+        assert!(exclusive_reason("tcp", Role::Source, &null).is_some());
+        assert!(exclusive_reason("tcp", Role::Sink, &null).is_none());
+        assert!(exclusive_reason("my-embedder", Role::Source, &null).is_some());
+        // An OTLP receiver binds an address only in push mode.
+        assert!(exclusive_reason("otlp-metrics", Role::Source, &null).is_some());
+        let mut mode = ConfigMap::new();
+        mode.insert("kind".to_string(), ConfigValue::String("pull".to_string()));
+        let mut map = ConfigMap::new();
+        map.insert("mode".to_string(), ConfigValue::Object(mode));
+        assert!(
+            exclusive_reason("otlp-metrics", Role::Source, &ConfigValue::Object(map)).is_none()
+        );
+    }
+
+    /// A connector this crate ships must have an answer in both roles, or the table would
+    /// treat it as an embedder's and refuse every reload of a workflow using it.
+    #[test]
+    fn every_registered_builtin_connector_is_classified() {
+        let config = base_config(empty_workflow("w"));
+        let factory = ServiceBuilder::new().into_factory(&config);
+        for name in factory.registry().names() {
+            for role in [Role::Source, Role::Sink] {
+                assert!(
+                    builtin_exclusivity(name, role, &ConfigValue::Null).is_some(),
+                    "built-in connector '{name}' has no exclusivity answer in {}",
+                    role.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reload_blockers_name_exclusive_nodes_plugin_paths_and_dlq_stores() {
+        let old = node_workflow(
+            "w",
+            Some(("file", path_config("in.csv"))),
+            Some(("file", path_config("out.csv"))),
+        );
+        let blockers = reload_blockers(&old, &old);
+        assert_eq!(
+            blockers.len(),
+            1,
+            "only the file sink is exclusive: {blockers:?}"
+        );
+        assert!(blockers[0].starts_with("sink 'out'"), "{blockers:?}");
+
+        let kafka = node_workflow("w", None, Some(("kafka", ConfigValue::Null)));
+        assert!(reload_blockers(&kafka, &kafka).is_empty());
+
+        let mut with_dlq = kafka.clone();
+        with_dlq.dlq = Some(crate::service::dlq::DlqConfig(
+            crate::service::dlq::DlqBlock::default(),
+        ));
+        let blockers = reload_blockers(&with_dlq, &with_dlq);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(blockers[0].starts_with("dlq 'redb'"), "{blockers:?}");
+        assert!(
+            reload_blockers(&kafka, &with_dlq).is_empty(),
+            "a queue the old definition lacks holds no store"
+        );
+    }
+
+    #[test]
+    fn backfill_conflicts_need_an_equal_config() {
+        let live = node_workflow("w", None, Some(("file", path_config("out.csv"))));
+        assert_eq!(backfill_conflicts(&live, &live).len(), 1);
+        let other = node_workflow("w", None, Some(("file", path_config("out_backfill.csv"))));
+        assert!(backfill_conflicts(&live, &other).is_empty());
+        let kafka = node_workflow("w", None, Some(("kafka", ConfigValue::Null)));
+        assert!(backfill_conflicts(&kafka, &kafka).is_empty());
+    }
+
+    #[test]
+    fn restore_settings_resyncs_the_dlq_registry() {
+        let mut workflow = empty_workflow("w");
+        workflow.dlq = Some(crate::service::dlq::DlqConfig(
+            crate::service::dlq::DlqBlock::default(),
+        ));
+        let config = base_config(workflow);
+        let registry = Arc::new(DlqRegistry::from_config(&config));
+        let mut factory = ServiceBuilder::new()
+            .dlq_registry(Arc::clone(&registry))
+            .into_factory(&config);
+        let snap = factory.snapshot_settings(&config);
+        let without = base_config(empty_workflow("w"));
+        factory.update_config(&without);
+        assert!(registry.get("w").is_none(), "the reload dropped the queue");
+        factory.restore_settings(snap);
+        assert!(registry.get("w").is_some(), "the rollback put it back");
+    }
+
+    /// An encrypted sink is sealed once at finish: a heal rebuild would append a second,
+    /// unfinished stream, so the codec narrows the connector's answer.
+    #[test]
+    fn an_encrypted_codec_forbids_a_sink_rebuild() {
+        use super::super::config::{CodecEncryptionConfig, CodecSpec};
+        let mut codec = CodecSpec::new("c", "csv");
+        assert!(matches!(
+            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            Rebuild::Yes
+        ));
+        codec.encryption = Some(CodecEncryptionConfig {
+            enabled: true,
+            algorithm: None,
+            active_key: None,
+        });
+        let narrowed = sink_rebuild(Rebuild::Yes, Some(&codec));
+        let Rebuild::No(reason) = narrowed else {
+            panic!("an encrypted sink must not rebuild");
+        };
+        assert!(reason.contains("sealed once at finish"), "{reason}");
+        // A local heal block is refused; an inherited policy skips the node.
+        let local = HealConfig {
+            after_failures: Some(2),
+            ..Default::default()
+        };
+        let refused = resolve_heal(
+            Some(&local),
+            &HealConfig::default(),
+            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            "w",
+            "sink",
+            "out",
+            "file",
+        );
+        assert!(refused.is_err());
+        let inherited = resolve_heal(
+            None,
+            &local,
+            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            "w",
+            "sink",
+            "out",
+            "file",
+        );
+        assert!(matches!(inherited, Ok(None)));
     }
 
     // ── BuiltWorkflow::builder ────────────────────────────────────────────────

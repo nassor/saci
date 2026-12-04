@@ -48,7 +48,13 @@ the host checks. State is declared on the pipeline: `.state::<C>()` makes `run_b
 serialize it back into `run-result.checkpoint` afterwards (`Pipeline::capture_state`). State is a
 resource rather than a registered component because resources do not round-trip through Arrow IPC,
 so processor state never leaks into the output; registering the same type with `.component::<C>()`
-is a configuration error. A `sdk::RouteDecision` resource (`RouteDecision::to([..])`, or `none()`) is
+is a configuration error. `.live_state::<C>()` declares the same state component, but a host that
+calls `run_live` (the service's runners, after `keeps_live_state` answers `true`) holds the
+`State<C>` in memory between batches and encodes it only to persist it; a wasm guest, a plugin and
+the registered-batch `DistributedRunner` go through `run_batch` and treat it as `.state::<C>()`. Under the
+live contract a system that returns `Err` must leave its `State<C>` as it found it, because the host
+does not roll it back, and a run future dropped part way, or a system that replaces the dataset,
+loses the in-memory state until `restore_live_state` reloads it. A `sdk::RouteDecision` resource (`RouteDecision::to([..])`, or `none()`) is
 the routing channel: `run_batch` takes it after the systems run and reports its branch names in
 `run-result.routes`, which the host uses to deliver the output only to the links whose `branch`
 names one of them (absent = legacy multicast).
@@ -204,10 +210,28 @@ The xtask commands that build and check a processor:
   build and the one the crate docs hand a processor author. It installs the target first.
 - `cargo xtask processor-ipc-roundtrip`: drive one Arrow IPC round trip through a component.
 
+The `PipelineRuntime` trait (`crates/saci/src/runtime.rs`) has four provided methods for a runtime
+that keeps its state in memory: `keeps_live_state` (default `false`), `restore_live_state(blob)`
+(load a checkpoint blob, or start cold with `None`, which is also the way back from a lost state),
+`run_live(data)` (run a batch against the in-memory state and return a `RuntimeOutput` whose
+`state` is `None`; the default is `run_batch` with no prior) and `encode_live_state()` (the
+checkpoint blob, `None` by default). `Pipeline` overrides all four when it was built with
+`live_state`; every other runtime, `WasmPipelineRuntime` and `NativePluginRuntime` included,
+keeps the defaults and keeps handing `prior` and `RuntimeOutput::state` through `run_batch`.
+
 Built-in relational, analytical, and stream-processing operators (`saci::operators`, re-exported in
 `saci::prelude`: `FilterSystem`, `ProjectSystem`, `GroupBySystem`, `SortSystem`, `TopNSystem`,
 `UnnestSystem`, `JoinSystem`, `IntervalJoinSystem`, `LookupJoinSystem`, `DeduplicateSystem`,
-`Expr`, `SqlSystem`) are Tokio-free and compile on `wasm32-wasip3` with `--features processor`.
+`RouteSystem`, `DataQualitySystem`, `ExchangeSystem`, `Expr`, `SqlSystem`, and with feature
+`windows` `WindowAggregateSystem`) are Tokio-free and compile on `wasm32-wasip3` with
+`--features processor`. `SqlQuery` and `Expr` share one tokenizer and expression parser, so a
+predicate, a projection and a SQL clause mean the same thing, and a comparison between a typed
+column and a literal follows one coercion table (`MAX_EXPR_DEPTH`, 256, bounds an expression's
+height). The stateful ones (`DeduplicateSystem`, `IntervalJoinSystem`, `LookupJoinSystem`,
+`DataQualitySystem` with a stateful `unique` rule, `WindowAggregateSystem`) each own one row of
+their state type, the row whose `operator` field equals the system's `state_id` (derived from its
+components and keys, or set with `.state_id(..)`), so two operators of one kind in a pipeline
+share one `State<C>` resource and never one row (`operators/state.rs`).
 
 ## Examples
 
@@ -246,7 +270,8 @@ in-memory store fixture and needs no daemon.
 
 Update this file in the same change that: changes the WIT package or its exports; changes
 `#[processor]`, `#[plugin]`, `#[derive(Component)]`, `#[transform]`, `#[fold]` or `saci::sdk`; changes
-`WasmEngine`, `WasmPipelineRuntime`, `PipelineRuntimeLoader`, `PipelineRuntime::run_batch`, `HostState`, the pooling constants or the `host-io` imports;
+`WasmEngine`, `WasmPipelineRuntime`, `PipelineRuntimeLoader`, `PipelineRuntime::run_batch` or its
+provided live-state methods, `Pipeline::state` or `Pipeline::live_state`, `HostState`, the pooling constants or the `host-io` imports; adds or removes a built-in operator or changes how an operator names its state row;
 changes the smoketest fixture or its build; changes the conformance corpus generator or
 `packages/arrow-ipc-conformance/`; adds or removes a processor example; changes
 `rebuild_blocker`'s `restartable` rule for a `wasm` node with no `path` (also check skill

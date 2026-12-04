@@ -29,19 +29,24 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use crate::inspector_wire::{ReloadReport, WorkflowTopology};
+use crate::inspector_wire::{ReloadReport, WorkflowRunState, WorkflowTopology};
 use crate::service::RedbStateClient;
 use crate::service::alert::AlertDispatcher;
-use crate::service::builder::{BuiltWorkflow, WorkflowFactory, rebuild_blocker};
+use crate::service::builder::{
+    BuiltWorkflow, FactorySettings, WorkflowFactory, rebuild_blocker, reload_blockers,
+};
 use crate::service::config::{ServiceConfig, ServiceMode, WorkflowSpec};
 use crate::service::dlq::DlqRegistry;
 use crate::service::http::{ServiceModeLabel, ServiceState};
 use crate::service::lifecycle::{
-    LifecycleRegistry, LifecycleRegistryBuilder, ReloadEnvelope, SupervisorChannels, run_supervised,
+    LifecycleRegistry, LifecycleRegistryBuilder, ReloadEnvelope, ReloadPlan, SupervisorChannels,
+    Swap, TopologySlot, run_supervised,
 };
 use crate::service::standalone::WorkflowStats;
 use crate::service::topology::{update_topology_from_config, workflow_topology};
-use crate::service::{ServiceBuilder, ShutdownCoordinator, serve_http, spawn_watchdog};
+use crate::service::{
+    ServiceBuilder, ShutdownCoordinator, serve_http, serve_http_on, spawn_watchdog,
+};
 use crate::{SaciError, SaciResult};
 
 /// Total time a stop gets, shared by its two stages: each runner's own
@@ -51,20 +56,30 @@ use crate::{SaciError, SaciResult};
 /// clean-stop line.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(30);
 
+/// The most `serve` waits, within the shutdown budget, for queued alerts to be delivered.
+const ALERT_FLUSH_BUDGET: Duration = Duration::from_secs(5);
+
 /// How [`serve`] reports itself and what it persists.
 #[derive(Debug, Clone, Default)]
 pub struct ServeOptions {
     /// The config file, when there is one: with a `store` block configured its
-    /// raw bytes (before variable substitution, so `${VAR}` secrets stay
+    /// raw bytes (before variable substitution, so `${VAR}` secrets stay as
     /// references) are stored beside the redb state. `None` stores nothing.
     pub config_path: Option<PathBuf>,
     /// Print the three stdout lines `serve` owns: `saci-service listening on
     /// ..`, the dashboard or endpoints line, and `saci-service stopped
     /// cleanly`.
     pub announce: bool,
-    /// Stops the service when cancelled, as SIGINT or SIGTERM do. `None`
+    /// Stops the service when cancelled, as SIGINT and SIGTERM do. `None`
     /// leaves the OS signals as the only way to stop it.
     pub shutdown: Option<CancellationToken>,
+    /// A bound listener to serve the HTTP control plane on instead of
+    /// binding `http.bind`, so the caller knows the address before `serve`
+    /// starts and no other process can take the port in between. `serve`
+    /// takes the socket over, sets it non-blocking, announces its address and
+    /// writes that address into `http.bind`. Nothing is served on it when
+    /// `http.enabled` is `false`. The `Arc` keeps `ServeOptions` `Clone`.
+    pub http_listener: Option<Arc<std::net::TcpListener>>,
 }
 
 /// How a [`serve`] call that stopped without an error ended.
@@ -86,13 +101,20 @@ pub enum ServeExit {
 /// workflow is built before the HTTP port is bound, so a bad config is a
 /// startup failure.
 ///
+/// The HTTP control plane serves on [`ServeOptions::http_listener`] when one
+/// is given. Otherwise a `http.bind` with port 0 is bound once, before the
+/// runners start, and that socket is served. A bind of any other address
+/// that fails is logged and the service keeps running without it.
+///
 /// Installs the process-wide tracing subscriber and OpenTelemetry meter
 /// provider, so it runs at most once per process.
 ///
 /// # Errors
 ///
 /// Logging or store initialisation failures, a workflow that does not build,
-/// an invalid HTTP bind address, or whatever error the runners returned.
+/// an invalid HTTP bind address, a port 0 address that cannot be bound, a
+/// [`ServeOptions::http_listener`] that cannot be taken over, or whatever
+/// error the runners returned.
 pub async fn serve(
     mut config: ServiceConfig,
     builder: ServiceBuilder,
@@ -102,6 +124,7 @@ pub async fn serve(
         config_path,
         announce,
         shutdown,
+        http_listener,
     } = options;
 
     // Logging must be initialised before any tracing call. The inspector is
@@ -224,15 +247,14 @@ pub async fn serve(
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok());
 
-    // Lifecycle control is standalone-only: `ServiceConfig::validate` allows
-    // exactly one workflow in cluster mode and stopping it is stopping the
-    // node. With no registry the routes are never mounted.
+    // Workflow lifecycle start/stop routes are standalone-only: in cluster mode
+    // every node runs the cluster DAG/runner under Raft coordination. With no
+    // registry the workflow lifecycle routes are never mounted.
     let control_enabled =
         matches!(config.mode, ServiceMode::Standalone { .. }) && config.http.control;
     let mut lifecycle_builder = LifecycleRegistryBuilder::new()
         .state_client(state_client.clone())
         .reload_channel(reload_tx)
-        .alerts(alerts.clone())
         .raw_kdl(initial_raw_kdl);
     let supervisor_channels: Vec<Option<SupervisorChannels>> = config
         .workflows
@@ -254,6 +276,8 @@ pub async fn serve(
         .collect();
     let lifecycle = control_enabled.then(|| Arc::new(lifecycle_builder.build()));
 
+    let cluster_controller_slot = crate::service::ClusterSlot::default();
+
     let state = ServiceState {
         node_id: config.node.id,
         node_name: config.node.name.clone(),
@@ -271,38 +295,22 @@ pub async fn serve(
             (!dlq_registry.is_empty()).then_some(dlq_registry.clone())
         },
         lineage: Some(lineage.clone()),
+        cluster: cluster_controller_slot.clone(),
+        cluster_control: config.http.control,
     };
 
     let watchdog_handle = spawn_watchdog(state.clone(), coord.child());
 
-    // Resolve the bind address and print it so test harnesses can read the
-    // port. For port 0 we pre-bind to learn the OS-assigned port, drop the
-    // temporary listener, and let serve_http rebind. The gap is safe because
-    // the OS does not hand out ephemeral ports in LIFO order.
-    let http_bind_addr: std::net::SocketAddr = config.http.bind.parse().map_err(|e| {
-        SaciError::configuration(format!(
-            "invalid HTTP bind address '{}': {e}",
-            config.http.bind
-        ))
-    })?;
-    let resolved_addr = if http_bind_addr.port() == 0 {
-        let tmp = tokio::net::TcpListener::bind(http_bind_addr)
-            .await
-            .map_err(|e| {
-                SaciError::generic(format!(
-                    "failed to probe HTTP bind address {http_bind_addr}: {e}"
-                ))
-            })?;
-        let addr = tmp
-            .local_addr()
-            .map_err(|e| SaciError::generic(format!("failed to read local address: {e}")))?;
-        drop(tmp);
-        // Update config so serve_http binds the same concrete port.
-        config.http.bind = addr.to_string();
-        addr
-    } else {
-        http_bind_addr
-    };
+    // The control plane's own socket, when it is bound before the runners
+    // start, and the address to announce. Binding once and serving that
+    // socket leaves no gap in which another process can take a port 0 bind's
+    // port.
+    let (http_listener, resolved_addr) =
+        resolve_http_listener(http_listener, &config.http.bind).await?;
+    if http_listener.is_some() {
+        // Whatever reads `http.bind` later sees the address actually served.
+        config.http.bind = resolved_addr.to_string();
+    }
     if announce {
         println!("saci-service listening on {resolved_addr}");
         if state.inspector.as_ref().is_some_and(|i| i.ui_enabled()) {
@@ -316,7 +324,13 @@ pub async fn serve(
     let http_state = state.clone();
     let http_cancel = coord.child();
     let http_handle = tokio::spawn(async move {
-        if let Err(e) = serve_http(&http_config, http_state, http_cancel).await {
+        let served = match http_listener {
+            Some(listener) if http_config.enabled => {
+                serve_http_on(listener, http_state, http_cancel).await
+            }
+            _ => serve_http(&http_config, http_state, http_cancel).await,
+        };
+        if let Err(e) = served {
             tracing::error!(error = %e, "http server failed");
         }
     });
@@ -330,9 +344,9 @@ pub async fn serve(
     // Future: Send bound.
     //
     // One cancel-child token per built workflow, taken before `coord` itself
-    // is consumed by `wait_for_signal()` below. This works uniformly for
-    // standalone mode (N workflows) and cluster mode (exactly one, guaranteed
-    // by `ServiceConfig::validate`).
+    // is consumed by `wait_for_signal()` below. Standalone runs each workflow
+    // independently; cluster shares the first cancel child token across the
+    // cluster runner.
     let items: Vec<_> = built
         .into_iter()
         .zip(supervisor_channels)
@@ -347,6 +361,7 @@ pub async fn serve(
     let initial_config = config.clone();
     let runner_stats = standalone_stats.clone();
     let runner_config_path = config_path.clone();
+    let alerts_for_exit = alerts.clone();
 
     let runner_fut = async move {
         let _reload_tx_keepalive = reload_tx_keepalive;
@@ -359,7 +374,6 @@ pub async fn serve(
                     state_client,
                     &factory,
                     lifecycle,
-                    dlq_registry,
                     alerts,
                     lineage,
                     coord_root,
@@ -371,13 +385,19 @@ pub async fn serve(
             #[cfg(feature = "service-cluster")]
             ServiceMode::Cluster { .. } => {
                 drop(lineage);
-                let (b, cancel_child, _channels) = items
-                    .into_iter()
-                    .next()
-                    .expect("cluster mode config validation guarantees exactly one workflow");
-                crate::service::run_cluster(b, &initial_config, cancel_child)
-                    .await
-                    .map(|_| ())
+                let cluster_cancel = items
+                    .first()
+                    .map(|(_, cancel_child, _)| cancel_child.clone())
+                    .unwrap_or_else(|| coord_root.child_token());
+                let workflows: Vec<_> = items.into_iter().map(|(b, _, _)| b).collect();
+                crate::service::run_cluster_workflows(
+                    workflows,
+                    &initial_config,
+                    cluster_cancel,
+                    Some(cluster_controller_slot),
+                )
+                .await
+                .map(|_| ())
             }
             // `service`-only build: the config parses, so the refusal names
             // the feature instead of reporting `mode` as an unknown value.
@@ -393,7 +413,6 @@ pub async fn serve(
                 drop(runner_stats);
                 drop(factory);
                 drop(lifecycle);
-                drop(dlq_registry);
                 drop(alerts);
                 drop(lineage);
                 drop(coord_root);
@@ -468,6 +487,20 @@ pub async fn serve(
         tracing::error!(error = %e, "runner exited with error");
     }
 
+    // Alerts queued as the runners exited (a `workflow_failed` above all) get a bounded chance to
+    // leave before the process does.
+    let now = tokio::time::Instant::now();
+    if !alerts_for_exit
+        .flush(
+            deadline
+                .saturating_duration_since(now)
+                .min(ALERT_FLUSH_BUDGET),
+        )
+        .await
+    {
+        tracing::warn!("alerts still undelivered at exit; dropping them");
+    }
+
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let drain_coord = ShutdownCoordinator::new(remaining);
     let clean = drain_coord.drain(vec![http_handle, watchdog_handle]).await;
@@ -489,10 +522,57 @@ pub async fn serve(
     runner_result.map(|()| ServeExit::Clean)
 }
 
+/// The listener `serve` binds before the runners start, with the address it
+/// announces.
+///
+/// `preset` is [`ServeOptions::http_listener`], taken over as it is. With none,
+/// a `bind` of port 0 is bound here and the socket is returned for the server
+/// to use. Any other address is left to [`serve_http`], so a bind failure there
+/// is logged by the HTTP task and does not stop the service.
+async fn resolve_http_listener(
+    preset: Option<Arc<std::net::TcpListener>>,
+    bind: &str,
+) -> SaciResult<(Option<tokio::net::TcpListener>, std::net::SocketAddr)> {
+    let listener = match preset {
+        Some(listener) => adopt_listener(listener).map_err(|e| {
+            SaciError::generic(format!("failed to take over the HTTP listener: {e}"))
+        })?,
+        None => {
+            let addr: std::net::SocketAddr = bind.parse().map_err(|e| {
+                SaciError::configuration(format!("invalid HTTP bind address '{bind}': {e}"))
+            })?;
+            if addr.port() != 0 {
+                return Ok((None, addr));
+            }
+            tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                SaciError::generic(format!("failed to bind HTTP address {addr}: {e}"))
+            })?
+        }
+    };
+    let addr = listener.local_addr().map_err(|e| {
+        SaciError::generic(format!("failed to read the HTTP listener's address: {e}"))
+    })?;
+    Ok((Some(listener), addr))
+}
+
+/// Turns a caller's listener into a tokio one. The socket is duplicated when
+/// the caller still holds a reference to it, and either way its blocking mode
+/// changes for every holder.
+fn adopt_listener(
+    listener: Arc<std::net::TcpListener>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let listener = Arc::try_unwrap(listener).or_else(|shared| shared.try_clone())?;
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
+}
+
 struct ActiveWorkflow {
     spec: WorkflowSpec,
     artifact_mtimes: Vec<(String, Option<u64>, Option<SystemTime>)>,
     cancel: CancellationToken,
+    /// The stats the runner publishes into, reused when the workflow is respawned so `/status`
+    /// keeps its counters.
+    live_stats: Option<Arc<RwLock<WorkflowStats>>>,
 }
 
 fn artifact_stat(
@@ -587,10 +667,16 @@ async fn next_sighup(
     }
 }
 
+/// Workflows that exited while a drain or a reply wait was running, for the caller to judge.
+type Finished = Vec<(String, Result<(), SaciError>)>;
+
+/// Wait for every workflow in `pending_ids` to exit. An exit of any other workflow is pushed to
+/// `finished`; a target's own error is logged, since the target was stopped on purpose.
 async fn drain_workflow_ids<'a>(
     active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
     active: &mut HashMap<String, ActiveWorkflow>,
     mut pending_ids: HashSet<String>,
+    finished: &mut Finished,
 ) -> Result<(), SaciError> {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
     while !pending_ids.is_empty() {
@@ -598,17 +684,19 @@ async fn drain_workflow_ids<'a>(
             .await
             .map_err(|_| {
                 SaciError::generic(format!(
-                    "timed out waiting for workflows {:?} to stop during reload",
-                    pending_ids
+                    "timed out waiting for workflows {pending_ids:?} to stop during reload"
                 ))
             })?;
         match next_item {
             Some((id, res)) => {
                 active.remove(&id);
                 if pending_ids.remove(&id) {
-                    let _ = res;
+                    if let Err(_e) = res {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(workflow = %id, error = %_e, "workflow failed while stopping for a reload");
+                    }
                 } else {
-                    res?;
+                    finished.push((id, res));
                 }
             }
             None => break,
@@ -617,6 +705,8 @@ async fn drain_workflow_ids<'a>(
     Ok(())
 }
 
+/// Wait for one supervisor's answer to a reload. Other workflows that exit meanwhile go to
+/// `finished`.
 async fn wait_reload_replies<'a>(
     active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
     active: &mut HashMap<String, ActiveWorkflow>,
@@ -624,6 +714,7 @@ async fn wait_reload_replies<'a>(
         String,
         tokio::sync::oneshot::Receiver<Result<crate::inspector_wire::WorkflowStatus, String>>,
     )>,
+    finished: &mut Finished,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
     for (id, mut rx) in pending {
@@ -636,8 +727,8 @@ async fn wait_reload_replies<'a>(
                         Err(_) => return Err(format!("workflow '{id}' supervisor channel closed during reload")),
                     }
                 }
-                finished = active_futs.next(), if !active_futs.is_empty() => {
-                    if let Some((fin_id, res)) = finished {
+                done = active_futs.next(), if !active_futs.is_empty() => {
+                    if let Some((fin_id, res)) = done {
                         active.remove(&fin_id);
                         if fin_id == id {
                             if let Err(e) = res {
@@ -645,9 +736,7 @@ async fn wait_reload_replies<'a>(
                             }
                             return Err(format!("workflow '{id}' exited before confirming reload"));
                         }
-                        if let Err(e) = res {
-                            return Err(format!("workflow '{fin_id}' failed during reload: {e}"));
-                        }
+                        finished.push((fin_id, res));
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -657,6 +746,149 @@ async fn wait_reload_replies<'a>(
         }
     }
     Ok(())
+}
+
+/// Cancel workflow `id`'s runner and wait for it to exit. A workflow that is not running is
+/// already stopped.
+async fn stop_active<'a>(
+    id: &str,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+    finished: &mut Finished,
+) -> Result<(), SaciError> {
+    let Some(entry) = active.get(id) else {
+        return Ok(());
+    };
+    entry.cancel.cancel();
+    drain_workflow_ids(
+        active_futs,
+        active,
+        HashSet::from([id.to_string()]),
+        finished,
+    )
+    .await
+}
+
+/// Start `built` as workflow `spec`'s runner and record it as active.
+#[allow(clippy::too_many_arguments)]
+fn spawn_active<'a>(
+    spec: WorkflowSpec,
+    built: BuiltWorkflow,
+    live_stats: Option<Arc<RwLock<WorkflowStats>>>,
+    channels: Option<SupervisorChannels>,
+    config_dir: Option<&std::path::Path>,
+    coord_root: &CancellationToken,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+    state_client: &Option<Arc<RedbStateClient>>,
+    factory: &'a RefCell<WorkflowFactory>,
+) {
+    let cancel_child = coord_root.child_token();
+    active.insert(
+        spec.id.clone(),
+        ActiveWorkflow {
+            spec: spec.clone(),
+            artifact_mtimes: workflow_artifact_mtimes(&spec, config_dir),
+            cancel: cancel_child.clone(),
+            live_stats: live_stats.clone(),
+        },
+    );
+    active_futs.push(spawn_workflow(
+        built,
+        spec,
+        cancel_child,
+        live_stats,
+        state_client.clone(),
+        factory,
+        channels,
+    ));
+}
+
+/// Send `plan` to workflow `id`'s supervisor and wait for its answer.
+async fn swap_supervised<'a>(
+    lc: &LifecycleRegistry,
+    id: &str,
+    plan: ReloadPlan,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    finished: &mut Finished,
+) -> Result<(), String> {
+    let rx = lc
+        .send_reload_workflow(id, plan)
+        .map_err(|e| format!("sending reload to '{id}': {e}"))?;
+    wait_reload_replies(active_futs, active, vec![(id.to_string(), rx)], finished).await
+}
+
+/// With the control plane off there is no supervisor to ask: stop workflow `id`'s runner,
+/// build `spec`, and start it; if it does not build, restore the factory settings and start
+/// `previous` instead.
+#[allow(clippy::too_many_arguments)]
+async fn swap_unsupervised<'a>(
+    spec: &WorkflowSpec,
+    previous: &WorkflowSpec,
+    snap: &FactorySettings,
+    factory: &'a RefCell<WorkflowFactory>,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+    finished: &mut Finished,
+    state_client: &Option<Arc<RedbStateClient>>,
+    coord_root: &CancellationToken,
+    config_dir: Option<&std::path::Path>,
+    topology: &mut Option<WorkflowTopology>,
+) -> Result<(), String> {
+    let id = spec.id.as_str();
+    let live_stats = active.get(id).and_then(|e| e.live_stats.clone());
+    stop_active(id, active, active_futs, finished)
+        .await
+        .map_err(|e| e.to_string())?;
+    let built = factory.borrow_mut().build(spec);
+    match built {
+        Ok(built) => {
+            factory.borrow().refresh_workflow_lineage(spec, &built);
+            *topology = Some(factory.borrow().topology_of(spec, &built));
+            spawn_active(
+                spec.clone(),
+                built,
+                live_stats,
+                None,
+                config_dir,
+                coord_root,
+                active,
+                active_futs,
+                state_client,
+                factory,
+            );
+            Ok(())
+        }
+        Err(e) => {
+            factory.borrow_mut().restore_settings(snap.clone());
+            let message = format!("building updated workflow '{id}': {e}");
+            let rebuilt = factory.borrow_mut().build(previous);
+            match rebuilt {
+                Ok(built) => {
+                    factory.borrow().refresh_workflow_lineage(previous, &built);
+                    spawn_active(
+                        previous.clone(),
+                        built,
+                        live_stats,
+                        None,
+                        config_dir,
+                        coord_root,
+                        active,
+                        active_futs,
+                        state_client,
+                        factory,
+                    );
+                    Err(format!(
+                        "{message}; '{id}' was restarted from its previous definition"
+                    ))
+                }
+                Err(previous_error) => Err(format!(
+                    "{message}; restarting its previous definition also failed: {previous_error}"
+                )),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,10 +901,10 @@ async fn apply_reload<'a>(
     state_client: &Option<Arc<RedbStateClient>>,
     factory: &'a RefCell<WorkflowFactory>,
     lifecycle: &Option<Arc<LifecycleRegistry>>,
-    dlq_registry: &Arc<DlqRegistry>,
     alerts: &AlertDispatcher,
     lineage: &Arc<crate::service::lineage::LineageDispatcher>,
     coord_root: &CancellationToken,
+    finished: &mut Finished,
 ) -> Result<ReloadReport, String> {
     let raw_kdl = match kdl {
         Some(text) => text,
@@ -733,31 +965,179 @@ async fn apply_reload<'a>(
         .map(|w| w.id.clone())
         .collect();
 
-    // Sync DLQ registry before building added/updated workflows so newly declared
-    // DLQ queues attach to the shared HTTP registry rather than private instances.
-    let snap = factory.borrow().snapshot_settings();
+    // Stage 1: factory settings and the dead letter queue registry follow the new config, so
+    // newly declared queues attach to the shared HTTP registry. A failed reload puts both back.
+    let snap = factory.borrow().snapshot_settings(current_config);
     factory.borrow_mut().update_config(&new_config);
-    dlq_registry.sync_with_config(&new_config);
+    let rollback = || factory.borrow_mut().restore_settings(snap.clone());
 
+    // Stage 2: build everything before anything stops. A changed workflow whose new definition
+    // needs a resource its running instance still holds cannot be built beside it; it is
+    // stopped first (stage 3).
     let mut built_added: Vec<(WorkflowSpec, BuiltWorkflow, WorkflowTopology)> =
         Vec::with_capacity(added_specs.len());
     for spec in &added_specs {
         let build_res = factory.borrow_mut().build(spec);
-        let built = match build_res {
-            Ok(b) => b,
+        match build_res {
+            Ok(built) => {
+                let topo =
+                    workflow_topology(&new_config, factory.borrow().registry(), spec, &built.nodes);
+                built_added.push((spec.clone(), built, topo));
+            }
             Err(e) => {
-                factory.borrow_mut().restore_settings(snap);
-                dlq_registry.sync_with_config(current_config);
+                rollback();
                 return Err(format!("building added workflow '{}': {e}", spec.id));
             }
+        }
+    }
+    let mut prebuilt: Vec<(WorkflowSpec, BuiltWorkflow, WorkflowTopology)> = Vec::new();
+    let mut stop_first: Vec<WorkflowSpec> = Vec::new();
+    for spec in &updated_specs {
+        let holds_instance = match lifecycle {
+            Some(lc) => {
+                lc.is_supervised(&spec.id)
+                    && matches!(
+                        lc.state_of(&spec.id),
+                        Some(
+                            WorkflowRunState::Starting
+                                | WorkflowRunState::Running
+                                | WorkflowRunState::Pausing
+                                | WorkflowRunState::Paused
+                                | WorkflowRunState::Stopping
+                        )
+                    )
+            }
+            None => active.contains_key(&spec.id),
         };
-        let wf_topo =
-            workflow_topology(&new_config, factory.borrow().registry(), spec, &built.nodes);
-        built_added.push((spec.clone(), built, wf_topo));
+        if holds_instance
+            && let Some(previous) = prev_by_id.get(spec.id.as_str())
+            && !reload_blockers(previous, spec).is_empty()
+        {
+            stop_first.push(spec.clone());
+            continue;
+        }
+        let build_res = factory.borrow_mut().build(spec);
+        match build_res {
+            Ok(built) => {
+                let topo =
+                    workflow_topology(&new_config, factory.borrow().registry(), spec, &built.nodes);
+                prebuilt.push((spec.clone(), built, topo));
+            }
+            Err(e) => {
+                rollback();
+                return Err(format!("building updated workflow '{}': {e}", spec.id));
+            }
+        }
     }
 
-    // Drain and remove deleted workflows cleanly before updating/spawning others
-    // so freed channel slots or ports are available immediately.
+    // Stage 3: the workflows that had to stop first, one at a time. A failure restores the
+    // factory and swaps the earlier ones back, newest first; the reload is then refused.
+    let mut swapped: Vec<(WorkflowSpec, WorkflowSpec)> = Vec::new();
+    let mut built_topos: HashMap<String, WorkflowTopology> = HashMap::new();
+    for spec in &stop_first {
+        let topology_slot = TopologySlot::default();
+        let mut unsupervised_topology = None;
+        let Some(&previous) = prev_by_id.get(spec.id.as_str()) else {
+            continue;
+        };
+        let outcome = match lifecycle {
+            Some(lc) => {
+                let plan = ReloadPlan {
+                    spec: spec.clone(),
+                    swap: Swap::StopFirst {
+                        previous: Box::new(previous.clone()),
+                        settings: Box::new(snap.clone()),
+                        topology: Arc::clone(&topology_slot),
+                    },
+                };
+                swap_supervised(lc, &spec.id, plan, active_futs, active, finished).await
+            }
+            None => {
+                swap_unsupervised(
+                    spec,
+                    previous,
+                    &snap,
+                    factory,
+                    active,
+                    active_futs,
+                    finished,
+                    state_client,
+                    coord_root,
+                    config_dir,
+                    &mut unsupervised_topology,
+                )
+                .await
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                let topology = unsupervised_topology.or_else(|| {
+                    topology_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                });
+                if let Some(topology) = topology {
+                    built_topos.insert(spec.id.clone(), topology);
+                }
+                if let Some(lc) = lifecycle {
+                    lc.set_spec(&spec.id, spec.clone());
+                }
+                swapped.push((previous.clone(), spec.clone()));
+            }
+            Err(e) => {
+                rollback();
+                for (old, new) in swapped.iter().rev() {
+                    let back = match lifecycle {
+                        Some(lc) => {
+                            let plan = ReloadPlan {
+                                spec: old.clone(),
+                                swap: Swap::StopFirst {
+                                    previous: Box::new(new.clone()),
+                                    settings: Box::new(snap.clone()),
+                                    topology: TopologySlot::default(),
+                                },
+                            };
+                            swap_supervised(lc, &old.id, plan, active_futs, active, finished).await
+                        }
+                        None => {
+                            swap_unsupervised(
+                                old,
+                                new,
+                                &snap,
+                                factory,
+                                active,
+                                active_futs,
+                                finished,
+                                state_client,
+                                coord_root,
+                                config_dir,
+                                &mut None,
+                            )
+                            .await
+                        }
+                    };
+                    match back {
+                        Ok(()) => {
+                            if let Some(lc) = lifecycle {
+                                lc.set_spec(&old.id, old.clone());
+                            }
+                        }
+                        Err(_back_error) => {
+                            #[cfg(feature = "tracing")]
+                            tracing::error!(workflow = %old.id, error = %_back_error, "reload rollback: restoring the previous definition failed");
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // From here the reload is committed: every remaining step records its error and goes on.
+    let mut reload_errors: Vec<String> = Vec::new();
+
+    // Stage 4: drain removed workflows, so their channel slots and ports are free for the rest.
     let mut to_drain = HashSet::new();
     for id in &removed_ids {
         if let Some(lc) = lifecycle {
@@ -768,136 +1148,123 @@ async fn apply_reload<'a>(
             to_drain.insert(id.clone());
         }
     }
-    if !to_drain.is_empty() {
-        drain_workflow_ids(active_futs, active, to_drain)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Apply updates: live-reload controlled active workflows, or stop+rebuild
-    // if unsupervised / already exited. Track partial update errors without
-    // leaving `current_config` / `active` out of sync.
-    let mut reload_waiters = Vec::new();
-    let mut respawn_specs = Vec::new();
-    let mut stop_for_respawn = HashSet::new();
-    let mut reload_errors = Vec::new();
-
-    for spec in &updated_specs {
-        if active.contains_key(&spec.id) {
-            if let Some(lc) = lifecycle {
-                match lc.send_reload_workflow(&spec.id, spec.clone()) {
-                    Ok(rx) => reload_waiters.push((spec.id.clone(), rx)),
-                    Err(e) => reload_errors.push(format!("sending reload to '{}': {e}", spec.id)),
-                }
-            } else if let Some(entry) = active.get(&spec.id) {
-                entry.cancel.cancel();
-                stop_for_respawn.insert(spec.id.clone());
-                respawn_specs.push(spec.clone());
-            }
-        } else {
-            if let Some(lc) = lifecycle {
-                lc.remove_workflow(&spec.id);
-            }
-            respawn_specs.push(spec.clone());
-        }
-    }
-
-    if !stop_for_respawn.is_empty() {
-        drain_workflow_ids(active_futs, active, stop_for_respawn)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    if !reload_waiters.is_empty()
-        && let Err(e) = wait_reload_replies(active_futs, active, reload_waiters).await
+    if !to_drain.is_empty()
+        && let Err(e) = drain_workflow_ids(active_futs, active, to_drain, finished).await
     {
-        reload_errors.push(e);
+        reload_errors.push(e.to_string());
     }
 
-    for spec in &updated_specs {
-        if let Some(entry) = active.get_mut(&spec.id) {
-            entry.spec = spec.clone();
-            entry.artifact_mtimes = workflow_artifact_mtimes(spec, config_dir);
+    // Stage 5: swap the pre-built instances in. A supervised workflow swaps without a build
+    // after its old runner stops; one with no live supervisor starts fresh.
+    let mut waiters = Vec::new();
+    let mut confirm: Vec<WorkflowSpec> = Vec::new();
+    for (spec, built, topo) in prebuilt {
+        built_topos.insert(spec.id.clone(), topo);
+        lineage.update_workflow_nodes(&new_config, &spec, &built.nodes);
+        let supervised = lifecycle
+            .as_ref()
+            .is_some_and(|lc| lc.is_supervised(&spec.id))
+            && active.contains_key(&spec.id);
+        if supervised && let Some(lc) = lifecycle {
+            let plan = ReloadPlan {
+                spec: spec.clone(),
+                swap: Swap::Prebuilt(Box::new(built)),
+            };
+            match lc.send_reload_workflow(&spec.id, plan) {
+                Ok(rx) => {
+                    waiters.push((spec.id.clone(), rx));
+                    confirm.push(spec);
+                }
+                Err(e) => reload_errors.push(format!("sending reload to '{}': {e}", spec.id)),
+            }
+            continue;
         }
+        let live_stats = match lifecycle {
+            Some(lc) => {
+                lc.remove_workflow(&spec.id);
+                Some(
+                    active
+                        .get(&spec.id)
+                        .and_then(|e| e.live_stats.clone())
+                        .unwrap_or_default(),
+                )
+            }
+            None => active.get(&spec.id).and_then(|e| e.live_stats.clone()),
+        };
+        if lifecycle.is_none()
+            && let Err(e) = stop_active(&spec.id, active, active_futs, finished).await
+        {
+            reload_errors.push(e.to_string());
+            continue;
+        }
+        let channels = lifecycle
+            .as_ref()
+            .map(|lc| lc.register_dynamic(&spec, live_stats.clone()));
+        spawn_active(
+            spec,
+            built,
+            live_stats,
+            channels,
+            config_dir,
+            coord_root,
+            active,
+            active_futs,
+            state_client,
+            factory,
+        );
+    }
+    let mut confirmed: HashSet<String> = HashSet::new();
+    for (id, rx) in waiters {
+        match wait_reload_replies(active_futs, active, vec![(id.clone(), rx)], finished).await {
+            Ok(()) => {
+                confirmed.insert(id);
+            }
+            Err(e) => reload_errors.push(e),
+        }
+    }
+    for spec in confirm {
+        if confirmed.contains(&spec.id) {
+            if let Some(lc) = lifecycle {
+                lc.set_spec(&spec.id, spec.clone());
+            }
+            if let Some(entry) = active.get_mut(&spec.id) {
+                entry.artifact_mtimes = workflow_artifact_mtimes(&spec, config_dir);
+                entry.spec = spec;
+            }
+        }
+    }
+    for (_, spec) in &swapped {
+        if let Some(entry) = active.get_mut(&spec.id) {
+            entry.artifact_mtimes = workflow_artifact_mtimes(spec, config_dir);
+            entry.spec = spec.clone();
+        }
+    }
+
+    // Stage 6: added workflows, then the parts that describe the new configuration.
+    for (spec, built, topo) in built_added {
+        built_topos.insert(spec.id.clone(), topo);
+        lineage.update_workflow_nodes(&new_config, &spec, &built.nodes);
+        let live_stats = lifecycle
+            .as_ref()
+            .map(|_| Arc::new(RwLock::new(WorkflowStats::default())));
+        let channels = lifecycle
+            .as_ref()
+            .map(|lc| lc.register_dynamic(&spec, live_stats.clone()));
+        spawn_active(
+            spec,
+            built,
+            live_stats,
+            channels,
+            config_dir,
+            coord_root,
+            active,
+            active_futs,
+            state_client,
+            factory,
+        );
     }
 
     lineage.update_config(&new_config, None);
-
-    let mut built_topos: HashMap<String, WorkflowTopology> = HashMap::new();
-    for spec in respawn_specs {
-        let build_res = factory.borrow_mut().build(&spec);
-        let built = match build_res {
-            Ok(b) => b,
-            Err(e) => {
-                reload_errors.push(format!("rebuilding workflow '{}': {e}", spec.id));
-                continue;
-            }
-        };
-        let wf_topo = workflow_topology(
-            &new_config,
-            factory.borrow().registry(),
-            &spec,
-            &built.nodes,
-        );
-        built_topos.insert(spec.id.clone(), wf_topo);
-        lineage.update_workflow_nodes(&new_config, &spec, &built.nodes);
-        let live_stats = lifecycle
-            .as_ref()
-            .map(|_| Arc::new(RwLock::new(WorkflowStats::default())));
-        let channels = lifecycle
-            .as_ref()
-            .map(|lc| lc.register_dynamic(&spec, live_stats.clone()));
-        let cancel_child = coord_root.child_token();
-        let mtimes = workflow_artifact_mtimes(&spec, config_dir);
-        active.insert(
-            spec.id.clone(),
-            ActiveWorkflow {
-                spec: spec.clone(),
-                artifact_mtimes: mtimes,
-                cancel: cancel_child.clone(),
-            },
-        );
-        active_futs.push(spawn_workflow(
-            built,
-            spec,
-            cancel_child,
-            live_stats,
-            state_client.clone(),
-            factory,
-            channels,
-        ));
-    }
-
-    for (spec, built, wf_topo) in built_added {
-        built_topos.insert(spec.id.clone(), wf_topo);
-        lineage.update_workflow_nodes(&new_config, &spec, &built.nodes);
-        let live_stats = lifecycle
-            .as_ref()
-            .map(|_| Arc::new(RwLock::new(WorkflowStats::default())));
-        let channels = lifecycle
-            .as_ref()
-            .map(|lc| lc.register_dynamic(&spec, live_stats.clone()));
-        let cancel_child = coord_root.child_token();
-        let mtimes = workflow_artifact_mtimes(&spec, config_dir);
-        active.insert(
-            spec.id.clone(),
-            ActiveWorkflow {
-                spec: spec.clone(),
-                artifact_mtimes: mtimes,
-                cancel: cancel_child.clone(),
-            },
-        );
-        active_futs.push(spawn_workflow(
-            built,
-            spec,
-            cancel_child,
-            live_stats,
-            state_client.clone(),
-            factory,
-            channels,
-        ));
-    }
-
     alerts.update_config(&new_config.alerts);
 
     let topology_version = if let Some(inspector) = factory.borrow().inspector() {
@@ -944,6 +1311,46 @@ async fn apply_reload<'a>(
     })
 }
 
+/// A workflow failed: cancel the rest and let each finish its own shutdown drain, then return
+/// the failure that started it. Secondary failures during the drain are logged.
+async fn fail_fast<'a>(
+    failure: SaciError,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+) -> SaciError {
+    for entry in active.values() {
+        entry.cancel.cancel();
+    }
+    let ids: HashSet<String> = active.keys().cloned().collect();
+    let mut finished = Vec::new();
+    if let Err(_e) = drain_workflow_ids(active_futs, active, ids, &mut finished).await {
+        #[cfg(feature = "tracing")]
+        tracing::error!(error = %_e, "workflows did not drain after another workflow's failure");
+    }
+    for (_id, res) in finished {
+        if let Err(_e) = res {
+            #[cfg(feature = "tracing")]
+            tracing::error!(workflow = %_id, error = %_e, "workflow failed while draining after another workflow's failure");
+        }
+    }
+    failure
+}
+
+/// Judge the workflows that exited during a reload: the first failure takes the service down.
+async fn settle_finished<'a>(
+    finished: Finished,
+    active: &mut HashMap<String, ActiveWorkflow>,
+    active_futs: &mut FuturesUnordered<LocalBoxFuture<'a, (String, Result<(), SaciError>)>>,
+) -> Result<(), SaciError> {
+    for (id, res) in finished {
+        active.remove(&id);
+        if let Err(e) = res {
+            return Err(fail_fast(e, active, active_futs).await);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_standalone_with_reload<'a>(
     mut current_config: ServiceConfig,
@@ -952,7 +1359,6 @@ async fn run_standalone_with_reload<'a>(
     state_client: Option<Arc<RedbStateClient>>,
     factory: &'a RefCell<WorkflowFactory>,
     lifecycle: Option<Arc<LifecycleRegistry>>,
-    dlq_registry: Arc<DlqRegistry>,
     alerts: AlertDispatcher,
     lineage: Arc<crate::service::lineage::LineageDispatcher>,
     coord_root: CancellationToken,
@@ -978,6 +1384,7 @@ async fn run_standalone_with_reload<'a>(
                 spec: spec.clone(),
                 artifact_mtimes: workflow_artifact_mtimes(&spec, config_dir),
                 cancel: cancel_child.clone(),
+                live_stats: live_stats.clone(),
             },
         );
         active_futs.push(spawn_workflow(
@@ -1009,15 +1416,13 @@ async fn run_standalone_with_reload<'a>(
                     }
                     Some((id, Err(e))) => {
                         active.remove(&id);
-                        for entry in active.values() {
-                            entry.cancel.cancel();
-                        }
-                        return Err(e);
+                        return Err(fail_fast(e, &mut active, &mut active_futs).await);
                     }
                     None => return Ok(()),
                 }
             }
             Some(envelope) = reload_rx.recv() => {
+                let mut finished = Finished::new();
                 let res = apply_reload(
                     envelope.kdl,
                     config_path.as_deref(),
@@ -1027,16 +1432,18 @@ async fn run_standalone_with_reload<'a>(
                     &state_client,
                     factory,
                     &lifecycle,
-                    &dlq_registry,
                     &alerts,
                     &lineage,
                     &coord_root,
+                    &mut finished,
                 )
                 .await;
                 let _ = envelope.reply.send(res);
+                settle_finished(finished, &mut active, &mut active_futs).await?;
             }
             _ = next_sighup(&mut sighup) => {
-                match apply_reload(
+                let mut finished = Finished::new();
+                let outcome = apply_reload(
                     None,
                     config_path.as_deref(),
                     &mut current_config,
@@ -1045,12 +1452,13 @@ async fn run_standalone_with_reload<'a>(
                     &state_client,
                     factory,
                     &lifecycle,
-                    &dlq_registry,
                     &alerts,
                     &lineage,
                     &coord_root,
+                    &mut finished,
                 )
-                .await {
+                .await;
+                match outcome {
                     Ok(report) => {
                         tracing::info!(
                             added = ?report.added,
@@ -1065,7 +1473,212 @@ async fn run_standalone_with_reload<'a>(
                         tracing::error!(error = %e, "SIGHUP configuration reload failed; keeping running workflows");
                     }
                 }
+                settle_finished(finished, &mut active, &mut active_futs).await?;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "connector-channel"))]
+mod tests {
+    use super::*;
+    use crate::connector::{ConfigValue, Connector, ConnectorContext};
+    use crate::service::ServiceBuilder;
+    use crate::service::lineage::LineageDispatcher;
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl crate::io::Source for Idle {
+        fn schema(&self) -> Arc<arrow_schema::Schema> {
+            Arc::new(arrow_schema::Schema::empty())
+        }
+
+        async fn next_batch(&mut self) -> crate::SaciResult<Option<arrow_array::RecordBatch>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::Sink for Idle {
+        async fn write_batch(
+            &mut self,
+            _batch: &arrow_array::RecordBatch,
+        ) -> crate::SaciResult<()> {
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> crate::SaciResult<()> {
+            Ok(())
+        }
+
+        fn schema(&self) -> Arc<arrow_schema::Schema> {
+            Arc::new(arrow_schema::Schema::empty())
+        }
+    }
+
+    struct IdleConnector;
+
+    impl Connector for IdleConnector {
+        fn name(&self) -> &'static str {
+            "idle"
+        }
+
+        fn source(
+            &self,
+            _config: &ConfigValue,
+            _ctx: &ConnectorContext,
+        ) -> crate::SaciResult<Box<dyn crate::io::Source>> {
+            Ok(Box::new(Idle))
+        }
+
+        fn sink(
+            &self,
+            _config: &ConfigValue,
+            _ctx: &ConnectorContext,
+        ) -> crate::SaciResult<Box<dyn crate::io::Sink>> {
+            Ok(Box::new(Idle))
+        }
+    }
+
+    fn config(sink: &str) -> ServiceConfig {
+        ServiceConfig::from_kdl(&format!(
+            r#"
+mode "standalone"
+node id=1 data_dir="x"
+workflow "w" {{
+    source "src" connector="idle" component="V"
+    sink "{sink}" connector="idle" component="V"
+    link from="src" to="{sink}"
+}}
+"#
+        ))
+        .expect("config parses")
+    }
+
+    /// Without a control plane the swap builds and spawns the new instance itself, so it is
+    /// also what refreshes lineage and reports the topology the reload then publishes.
+    #[tokio::test]
+    async fn an_unsupervised_stop_first_swap_refreshes_lineage_and_reports_topology() {
+        let old = config("out");
+        let new = config("out_renamed");
+        let lineage = Arc::new(LineageDispatcher::new(&old, None));
+        let factory = RefCell::new(
+            ServiceBuilder::empty()
+                .connector(IdleConnector)
+                .lineage(Arc::clone(&lineage))
+                .into_factory(&old),
+        );
+        let snap = factory.borrow().snapshot_settings(&old);
+        factory.borrow_mut().update_config(&new);
+        let render = |l: &LineageDispatcher| {
+            l.workflow_lineage("w")
+                .map(|g| serde_json::to_string(&g).expect("graph serializes"))
+                .unwrap_or_default()
+        };
+        assert!(!render(&lineage).contains("out_renamed"));
+
+        let mut active = HashMap::new();
+        let mut active_futs = FuturesUnordered::new();
+        let mut finished = Finished::new();
+        let mut topology = None;
+        swap_unsupervised(
+            &new.workflows[0],
+            &old.workflows[0],
+            &snap,
+            &factory,
+            &mut active,
+            &mut active_futs,
+            &mut finished,
+            &None,
+            &CancellationToken::new(),
+            None,
+            &mut topology,
+        )
+        .await
+        .expect("the new definition builds");
+
+        let topology = topology.expect("the swap reports a topology");
+        let ids: Vec<&str> = topology.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert!(
+            ids.contains(&"out_renamed") && !ids.contains(&"out"),
+            "{ids:?}"
+        );
+        assert!(render(&lineage).contains("out_renamed"));
+        assert!(active.contains_key("w"), "the new instance is active");
+    }
+}
+
+#[cfg(test)]
+mod http_listener_tests {
+    use super::*;
+
+    /// A listener handed to `serve` stays the socket that is served: same
+    /// address, accepting connections, and taken throughout so nobody else
+    /// can bind it. Run with the caller keeping its own reference too, which
+    /// takes the duplicating path.
+    #[tokio::test]
+    async fn a_listener_handed_in_is_taken_over_as_bound() {
+        for keep_a_reference in [false, true] {
+            let handed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = handed.local_addr().expect("addr");
+            let handed = Arc::new(handed);
+            let kept = keep_a_reference.then(|| Arc::clone(&handed));
+
+            let (listener, announced) = resolve_http_listener(Some(handed), "127.0.0.1:1")
+                .await
+                .expect("the listener is taken over");
+            let listener = listener.expect("the handed listener is served");
+            assert_eq!(announced, addr);
+            assert_eq!(listener.local_addr().expect("addr"), addr);
+            assert!(
+                std::net::TcpListener::bind(addr).is_err(),
+                "{addr} must stay taken"
+            );
+
+            let (client, accepted) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            client.expect("connect to the handed listener");
+            accepted.expect("accept on the handed listener");
+            drop(kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn port_zero_is_bound_once_and_the_socket_is_kept() {
+        let (listener, announced) = resolve_http_listener(None, "127.0.0.1:0")
+            .await
+            .expect("port 0 binds");
+        let listener = listener.expect("the bound socket is returned for serving");
+        assert_ne!(announced.port(), 0);
+        assert_eq!(listener.local_addr().expect("addr"), announced);
+        assert!(
+            std::net::TcpListener::bind(announced).is_err(),
+            "{announced} must stay taken"
+        );
+    }
+
+    /// A fixed port is bound by `serve_http` inside the HTTP task, where a
+    /// failure is logged and the service runs on, so it must not be bound
+    /// here, where a failure would stop `serve`.
+    #[tokio::test]
+    async fn a_fixed_port_is_left_to_the_http_task() {
+        let (listener, announced) = resolve_http_listener(None, "127.0.0.1:8080")
+            .await
+            .expect("a fixed port resolves");
+        assert!(listener.is_none());
+        assert_eq!(
+            announced,
+            "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_address_is_a_configuration_error() {
+        let err = resolve_http_listener(None, "not-an-address")
+            .await
+            .expect_err("the address does not parse");
+        assert_eq!(err.category(), "configuration");
+        assert!(err.message().contains("not-an-address"), "{err}");
     }
 }

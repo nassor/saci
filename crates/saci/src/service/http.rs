@@ -15,6 +15,11 @@
 //! control is enabled, the workflow endpoints from
 //! [`lifecycle`].
 //!
+//! In `mode "cluster"`, `GET /api/cluster/members` is mounted too, and the
+//! `POST /api/cluster/{join,leave,rebalance}` routes when `http { control }`
+//! is on. A cluster router times a request out after 35 s instead of 10 s,
+//! because a membership change waits for a Raft commit.
+//!
 //! ## Usage
 //!
 //! ```rust,no_run
@@ -55,6 +60,8 @@
 //!         lifecycle: None,
 //!         dlq: None,
 //!         lineage: None,
+//!         cluster: saci::service::ClusterSlot::default(),
+//!         cluster_control: false,
 //!     };
 //!
 //!     let cancel = CancellationToken::new();
@@ -65,6 +72,10 @@
 //! }
 //! # }
 //! ```
+//!
+//! [`serve_http`] binds `HttpConfig::bind` itself. To serve on a socket you
+//! already hold, such as a port-0 listener whose address you need first,
+//! pass it to [`serve_http_on`].
 
 use std::sync::{
     Arc,
@@ -91,6 +102,8 @@ use crate::error::{SaciError, SaciResult};
 use crate::service::config::HttpConfig;
 use crate::service::standalone::WorkflowStats;
 
+#[cfg(feature = "service-cluster")]
+mod cluster;
 mod dlq;
 mod inspector;
 mod lifecycle;
@@ -171,6 +184,39 @@ pub struct ServiceState {
     /// OpenLineage dispatcher and dataset/column lineage graphs for
     /// `/api/lineage` and `/api/workflows/{id}/lineage`.
     pub lineage: Option<Arc<crate::service::lineage::LineageDispatcher>>,
+    /// Live cluster membership / rebalance controller populated when running
+    /// in `mode "cluster"`.
+    /// Present in every build, so a `ServiceState` literal compiles whether
+    /// or not `service-cluster` is on; without it the slot stays empty.
+    pub cluster: ClusterSlot,
+    /// Mount `POST /api/cluster/{join,leave,rebalance}`, from
+    /// `http { control }`. Read only in `mode "cluster"`.
+    pub cluster_control: bool,
+}
+
+/// The cluster controller a `mode "cluster"` node publishes once it has
+/// started; empty in standalone mode and in builds without `service-cluster`.
+///
+/// Clones share one slot.
+#[derive(Clone, Default)]
+pub struct ClusterSlot {
+    #[cfg(feature = "service-cluster")]
+    inner: Arc<std::sync::OnceLock<Arc<crate::service::cluster::ClusterController>>>,
+}
+
+impl ClusterSlot {
+    /// The published controller, or `None` before the node has started.
+    #[cfg(feature = "service-cluster")]
+    #[must_use]
+    pub fn get(&self) -> Option<&Arc<crate::service::cluster::ClusterController>> {
+        self.inner.get()
+    }
+
+    /// Publish `controller`; a second call keeps the first.
+    #[cfg(feature = "service-cluster")]
+    pub(crate) fn set(&self, controller: Arc<crate::service::cluster::ClusterController>) {
+        let _ = self.inner.set(controller);
+    }
 }
 
 /// Build the axum [`Router`] with the origin and the five control-plane
@@ -179,7 +225,10 @@ pub struct ServiceState {
 ///
 /// Both optional groups are merged, not gated inside a handler, so a disabled
 /// inspector has no `/api/topology` and no `/ui` at all, and a service with no
-/// lifecycle registry has no `/api/workflows`.
+/// lifecycle registry has no `/api/workflows`. In `mode "cluster"` the router
+/// carries `GET /api/cluster/members`, the three `POST /api/cluster/*` routes
+/// when `ServiceState::cluster_control` is set, and a 35 s request timeout
+/// in place of 10 s.
 ///
 /// The router is not bound to a port here; call [`serve_http`] for that.
 pub fn build_router(state: ServiceState) -> Router {
@@ -215,11 +264,25 @@ pub fn build_router(state: ServiceState) -> Router {
         router = router.merge(lineage::routes());
     }
 
+    #[cfg(feature = "service-cluster")]
+    if matches!(state.mode, ServiceModeLabel::Cluster) {
+        router = router.merge(cluster::read_routes());
+        if state.cluster_control {
+            router = router.merge(cluster::control_routes());
+        }
+    }
+
+    let timeout = if matches!(state.mode, ServiceModeLabel::Cluster) {
+        Duration::from_secs(35)
+    } else {
+        Duration::from_secs(10)
+    };
+
     router
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(10),
+            timeout,
         ))
         .with_state(state)
 }
@@ -289,6 +352,19 @@ async fn handle_root(State(state): State<ServiceState>) -> Response {
 
     let mut body = String::from("saci-service\n\n");
     body.push_str(PROBE_INDEX);
+    #[cfg(feature = "service-cluster")]
+    if matches!(state.mode, ServiceModeLabel::Cluster) {
+        body.push_str(
+            "  GET  /api/cluster/members   active Raft voters, learners, leader, and partition assignment\n",
+        );
+        if state.cluster_control {
+            body.push_str(
+                "  POST /api/cluster/join      add a node to the Raft cluster\n\
+                 \x20 POST /api/cluster/leave     remove a node from the Raft cluster\n\
+                 \x20 POST /api/cluster/rebalance trigger partition and window state rebalancing\n",
+            );
+        }
+    }
     if api_mounted {
         body.push_str(API_INDEX);
         body.push_str(
@@ -496,16 +572,16 @@ async fn handle_status(State(state): State<ServiceState>) -> impl IntoResponse {
 /// Bind and serve the HTTP control plane.
 ///
 /// If `config.enabled` is `false` this function logs a notice and returns
-/// immediately without binding any port.
-///
-/// The server runs until `cancel` is cancelled, at which point axum drains
-/// any in-flight requests and exits cleanly.
+/// immediately without binding any port. Otherwise it binds `config.bind` and
+/// serves on that listener through [`serve_http_on`], which a caller that
+/// needs the port before the server starts calls with a listener of its own.
 ///
 /// # Errors
 ///
 /// Returns [`SaciError::Generic`] if:
 /// - `config.bind` is not a valid [`std::net::SocketAddr`].
 /// - The OS rejects the `bind` call (e.g. port already in use).
+/// - The server fails, as [`serve_http_on`] describes.
 pub async fn serve_http(
     config: &HttpConfig,
     state: ServiceState,
@@ -523,6 +599,34 @@ pub async fn serve_http(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| SaciError::generic(format!("failed to bind HTTP server on {addr}: {e}")))?;
+
+    serve_http_on(listener, state, cancel).await
+}
+
+/// Serve the HTTP control plane on a listener the caller already bound.
+///
+/// [`serve_http`] binds `config.bind` and calls this. A caller that binds
+/// `127.0.0.1:0` itself, reads the port from the listener and passes it here
+/// leaves no gap in which another process can take the port.
+///
+/// The listener is served as it is. There is no [`HttpConfig`] here, so
+/// `enabled` is not consulted.
+///
+/// The server runs until `cancel` is cancelled, at which point axum drains
+/// any in-flight requests and exits cleanly.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Generic`] if the listener's local address cannot be
+/// read or the server fails.
+pub async fn serve_http_on(
+    listener: tokio::net::TcpListener,
+    state: ServiceState,
+    cancel: CancellationToken,
+) -> SaciResult<()> {
+    let addr = listener.local_addr().map_err(|e| {
+        SaciError::generic(format!("failed to read the HTTP listener's address: {e}"))
+    })?;
 
     tracing::info!("HTTP control plane listening on {addr}");
 
@@ -563,6 +667,8 @@ mod tests {
             lifecycle: None,
             dlq: None,
             lineage: None,
+            cluster: ClusterSlot::default(),
+            cluster_control: true,
         }
     }
 
@@ -581,16 +687,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
 
-        let state_clone = state.clone();
-        let cancel_clone = cancel.clone();
-
-        let handle = tokio::spawn(async move {
-            let router = build_router(state_clone);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { cancel_clone.cancelled().await })
-                .await
-                .map_err(|e| SaciError::generic(format!("HTTP server error: {e}")))
-        });
+        let handle = tokio::spawn(serve_http_on(listener, state, cancel.clone()));
 
         // Give the server a moment to start.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -805,6 +902,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serve_http_on_serves_on_the_listener_it_is_handed() {
+        crate::service::install_ring_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(serve_http_on(
+            listener,
+            make_state(ServiceModeLabel::Standalone),
+            cancel.clone(),
+        ));
+
+        let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        // The listener the server holds is the one that was bound, so its
+        // port is never free for anyone else.
+        assert!(
+            std::net::TcpListener::bind(addr).is_err(),
+            "{addr} must stay taken while the server runs"
+        );
+
+        cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("server shutdown took longer than 2 seconds");
+        assert!(done.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn serve_http_binds_its_address_and_stops_when_cancelled() {
+        let cfg = HttpConfig {
+            bind: "127.0.0.1:0".to_string(),
+            enabled: true,
+            control: false,
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_http(&cfg, make_state(ServiceModeLabel::Standalone), cancel),
+        )
+        .await
+        .expect("a cancelled server must return within 2 seconds");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
     async fn test_http_disabled_returns_ok_immediately() {
         let state = make_state(ServiceModeLabel::Standalone);
         let cfg = HttpConfig {
@@ -848,5 +992,34 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    /// A cluster node has no lifecycle plane, so with a declared queue it
+    /// mounts only the DLQ read routes.
+    #[tokio::test]
+    async fn cluster_router_mounts_no_dlq_posts() {
+        use crate::service::config::test_support::{minimal_standalone_kdl, parse};
+        let config = parse(&minimal_standalone_kdl()).expect("parse");
+        let mut state = make_state(ServiceModeLabel::Cluster);
+        state.dlq = Some(Arc::new(crate::service::dlq::DlqRegistry::from_config(
+            &config,
+        )));
+
+        let (addr, cancel, _handle) = bind_server(state).await;
+        let client = reqwest::Client::new();
+        let read = client
+            .get(format!("http://{addr}/api/dlq"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), 200);
+        let replay = client
+            .post(format!("http://{addr}/api/workflows/w/dlq/replay"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 404);
+
+        cancel.cancel();
     }
 }

@@ -61,8 +61,9 @@ use saci::service::ServiceBuilder;
 mod matrix;
 
 use matrix::{
-    CONNECTORS, Case, Connector, FORMATS, Fixtures, Format, PROCESSORS, PrivateTemp, ProcessorKind,
-    Report, Resources, run_case, run_maximal,
+    CONNECTORS, Case, Connector, FORMATS, Fixtures, Format, PORT_BLOCK, PORT_RANGE_END,
+    PORT_RANGE_START, PORT_SLOTS, PROCESSORS, PortHolds, PrivateTemp, ProcessorKind, Report,
+    Resources, claim_port, run_case, run_maximal, slot_blocks,
 };
 
 /// Run one slice and fail on any case that missed its expectation.
@@ -417,4 +418,125 @@ fn message_shape_agrees_with_the_message_surface() {
              the `{format}` codec (feature `codec-{format}`)",
         );
     }
+}
+
+/// Every port `slot` would try, in the order it tries them, when the host
+/// refuses all of them.
+fn ports_tried(slot: u16, start: u16) -> Vec<u16> {
+    let mut tried = Vec::new();
+    let refused = claim_port(slot, start, |port| {
+        tried.push(port);
+        None::<()>
+    });
+    assert!(
+        refused.is_err(),
+        "no port was claimable, yet one was handed out"
+    );
+    tried
+}
+
+/// Two nextest slots running at once must never be handed the same port,
+/// whichever round of blocks either one has reached.
+#[test]
+fn port_slots_never_share_a_port() {
+    let mut owner = std::collections::HashMap::new();
+    for slot in 0..PORT_SLOTS {
+        let ports = ports_tried(slot, 0);
+        assert!(!ports.is_empty(), "slot {slot} has no port to try");
+        for port in ports {
+            assert!(
+                (PORT_RANGE_START..PORT_RANGE_END).contains(&port),
+                "slot {slot} claims port {port}, outside {PORT_RANGE_START}..{PORT_RANGE_END}"
+            );
+            if let Some(other) = owner.insert(port, slot) {
+                panic!("slots {other} and {slot} both claim port {port}");
+            }
+        }
+    }
+}
+
+/// A host that reserves a slot's whole block (Windows does, for Hyper-V and
+/// Docker Desktop) moves the slot on to a block of a later round, and a
+/// partly reserved one leaves the search to wrap round the block it is in.
+#[test]
+fn a_reserved_block_moves_the_slot_on() {
+    let slot = 3;
+    let blocks: Vec<u16> = slot_blocks(slot).collect();
+    assert!(blocks.len() >= 2, "a slot needs a block to move on to");
+
+    let (port, ()) = claim_port(slot, 17, |port| (port >= blocks[1]).then_some(()))
+        .expect("the second block is free");
+    assert_eq!(
+        port,
+        blocks[1] + 17,
+        "the search starts at `start` in the block"
+    );
+
+    let (port, ()) = claim_port(slot, 100, |port| (port - blocks[0] < 13).then_some(()))
+        .expect("the first 13 ports of the block are free");
+    assert_eq!(port, blocks[0], "the search wraps round the block");
+}
+
+/// A port a case holds is not claimed again while it is held, so the cases of
+/// one slice, all pending at once, get a port each, and once a block is full
+/// the slot moves on to the next one rather than sharing.
+#[test]
+fn a_held_port_is_claimed_once() {
+    let slot = 0;
+    let blocks: Vec<u16> = slot_blocks(slot).collect();
+    let capacity = blocks.len() * usize::from(PORT_BLOCK);
+    let mut held = std::collections::HashSet::new();
+    let mut claimed = Vec::new();
+    for _ in 0..capacity {
+        // The worst case: every claim starts at the same place.
+        let (port, ()) = claim_port(slot, 0, |port| held.insert(port).then_some(()))
+            .expect("a free port is left");
+        claimed.push(port);
+    }
+    assert_eq!(held.len(), capacity, "a port was claimed twice");
+    assert_eq!(
+        claimed[usize::from(PORT_BLOCK)],
+        blocks[1],
+        "a full block did not move the slot to its next block"
+    );
+
+    let exhausted = claim_port(slot, 0, |port| held.insert(port).then_some(()));
+    assert!(
+        exhausted.is_err_and(|e| e.contains("slot 0")),
+        "a slot with every port held still got one, or the error does not name the slot"
+    );
+}
+
+/// More test threads than slots is an error that names the limit, never a
+/// port from another slot's block.
+#[test]
+fn a_slot_past_the_last_block_is_refused() {
+    let refused = claim_port(PORT_SLOTS, 0, |_| Some(()));
+    assert!(
+        refused.is_err_and(|e| e.contains(&PORT_SLOTS.to_string())),
+        "slot {PORT_SLOTS} was handed a port"
+    );
+}
+
+/// What [`PortHolds`] exists for: a claimed port stays unbindable, on both
+/// protocols, until `release`, so nothing can take it between the claim and
+/// the factory's bind.
+#[test]
+fn a_claimed_port_stays_bound_until_released() {
+    let mut holds = PortHolds::default();
+    let tcp = holds.tcp().expect("a tcp port");
+    let other = holds.tcp().expect("a second tcp port");
+    let udp = holds.udp().expect("a udp port");
+    assert_ne!(tcp, other, "two held ports are the same port");
+
+    let bind = |addr: &str| addr.parse::<std::net::SocketAddr>().expect("an address");
+    assert!(
+        std::net::TcpListener::bind(bind(&tcp)).is_err(),
+        "{tcp} could be bound while held"
+    );
+    assert!(
+        std::net::UdpSocket::bind(bind(&udp)).is_err(),
+        "{udp} could be bound while held"
+    );
+    holds.release();
 }

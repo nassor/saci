@@ -274,6 +274,7 @@ mod tests {
                     to: k.id.clone(),
                     branch: None,
                     schema_evolution: None,
+                    partition_by: None,
                 })
             })
             .collect();

@@ -42,6 +42,15 @@ pub(super) const SM_META_TABLE: TableDefinition<&str, &[u8]> =
 pub(crate) const KEY_SM_LAST_APPLIED: &str = "sm_last_applied";
 /// SM metadata key for `last_membership`; must match the table in `storage/mod.rs`.
 pub(crate) const KEY_SM_LAST_MEMBERSHIP: &str = "sm_last_membership";
+/// SM metadata key for the node ids removed from the cluster: a JSON sorted
+/// `Vec<u64>`, written by `MemberRemoved`.
+pub(crate) const KEY_SM_REMOVED_MEMBERS: &str = "sm_removed_members";
+/// SM metadata key for the batch ids `PoisonBatch` disqualified: a JSON sorted
+/// `Vec<u64>`.
+pub(crate) const KEY_SM_POISONED_BATCHES: &str = "sm_poisoned_batches";
+/// SM metadata key for the partition width of the last applied
+/// `RebalancePartitions`: a JSON `u32`.
+pub(crate) const KEY_SM_REBALANCED_WIDTH: &str = "sm_rebalanced_width";
 
 /// Eligibility status of a master batch.
 ///
@@ -55,8 +64,8 @@ pub enum BatchStatus {
     Active,
     /// Batch has been permanently disqualified by a runner-side release-cap
     /// trip. `claim_next_batch` will never return this batch again. Operators
-    /// can observe poisoned batches via `/status` and must re-register a new
-    /// batch if they want to retry the same data.
+    /// see poisoned batches in `GET /api/cluster/members` and must register a
+    /// new batch to retry the same data.
     Poisoned,
 }
 
@@ -83,9 +92,9 @@ pub struct MasterBatchRecord {
     /// Consecutive release-attempt counter.
     ///
     /// Incremented by `apply_release_claim` and `apply_reclaim_expired`,
-    /// reset to 0 by `apply_ack_claim`. When a runner observes this value
-    /// crossing `RunnerConfig::max_claim_releases`, it proposes a
-    /// `PoisonBatch` command to disqualify the batch.
+    /// reset to 0 by `apply_ack_claim`. The runner keeps its own count of
+    /// consecutive releases and proposes `PoisonBatch` once it reaches
+    /// `RunnerConfig::max_claim_releases`.
     #[serde(default)]
     pub release_attempts: u32,
     /// Batch eligibility status. Defaults to `Active` when absent on disk.
@@ -107,6 +116,16 @@ pub struct ClaimRecord {
     pub instance_id: [u8; 16],
     pub lease_expires_at: u64,
     pub status: ClaimStatus,
+    /// Set by a partition rebalance that re-sharded window accumulators while
+    /// this claim was held: the claim's accumulator save is refused, because
+    /// the state it loaded no longer exists in that shape.
+    #[serde(default)]
+    pub accumulator_fenced: bool,
+    /// Set when a later save of the same chain superseded this claim's
+    /// accumulator checkpoint: a replayed save for this claim is refused, so
+    /// it cannot write back a checkpoint the chain already retired.
+    #[serde(default)]
+    pub accumulator_superseded: bool,
 }
 
 /// Stored checkpoint record.
@@ -165,5 +184,24 @@ mod tests {
             record.poisoned_at, None,
             "missing field must default to None"
         );
+    }
+
+    /// Claim records written before `accumulator_fenced` existed decode with
+    /// the claim unfenced.
+    #[test]
+    fn test_claim_record_decodes_legacy_json() {
+        let legacy = br#"{
+            "batch_id": 3,
+            "row_range_start": 0,
+            "row_range_end": 10,
+            "instance_id": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+            "lease_expires_at": 99,
+            "status": "Claimed"
+        }"#;
+        let record: ClaimRecord = dec(legacy).unwrap();
+        assert_eq!(record.batch_id, 3);
+        assert_eq!(record.row_range_end, 10);
+        assert_eq!(record.status, ClaimStatus::Claimed);
+        assert!(!record.accumulator_fenced);
     }
 }

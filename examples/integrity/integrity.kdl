@@ -39,13 +39,12 @@
 //
 // ── Lifecycle ──────────────────────────────────────────────────────────────
 //
-// Both workflows here hold a Channel node, so `ServiceBuilder::rebuild_blocker`
-// refuses `stop`, `start` and `restart` on them with 409: an mpsc pair is
-// created once per process and the sink being the only Sender is what gives
-// the source a real EOF. `pause`/`resume` stays available, because it keeps
-// the runner and every resource it holds alive. `audit`, in the other config,
-// holds no Channel node and its wasm node names a module, so it is
-// restartable; the verifier asserts both halves of that contrast.
+// Both workflows here hold a Channel node. A channel workflow can be rebuilt
+// (`rebuild_blocker` returns `None`), so `/api/workflows` reports `ingest`
+// and `settle` as `restartable`. The verifier pauses and resumes `settle`
+// and asserts the flag; it does not stop them, because a stop redelivers the
+// last in-flight batch and the data checks count rows exactly. `audit`, in
+// the other config, is stopped and started.
 //
 // Build the three processors first, from the repository root:
 //   cargo build --release -p integrity-classify-wasm -p integrity-aggregate-wasm \
@@ -420,9 +419,9 @@ workflow "settle" name="Windowed settlement" {
 // ----------------------------------------------------------- control plane
 //
 // `control #true` mounts /api/workflows*, which is what the verifier drives:
-// pause and resume on `ingest` and `settle`, and a 409 on stop/start/restart
-// because both hold a Channel node. It is the default; spelled out because
-// this example is about the lifecycle plane.
+// pause and resume on `settle`, and the `restartable` flag of `ingest` and
+// `settle`. It is the default; spelled out because this example is about the
+// lifecycle plane.
 http bind="127.0.0.1:8088" control=#true
 
 observability log_format="pretty" log_level="info" sample_ratio=0.02 error_sample_ratio=1.0 {

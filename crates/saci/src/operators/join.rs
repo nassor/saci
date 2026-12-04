@@ -10,7 +10,6 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take;
 use async_trait::async_trait;
-use fnv::FnvHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::component::Component;
@@ -20,8 +19,9 @@ use crate::sdk::State;
 use crate::system::{System, SystemMeta};
 
 use super::deduplicate::{DeduplicateSystem, KeepPolicy};
-use super::hash::{common_join_key_type, compute_coerced_row_keys};
-use super::time::{RecordBatchWrap, batch_to_ipc, concat_non_empty, ipc_to_batch, to_ms_array};
+use super::hash::{KeyTable, common_join_key_type};
+use super::state::{StateRow, decode_buffer, encode_buffer, row_mut};
+use super::time::{concat_non_empty, to_ms_array};
 
 /// Relational join strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,11 +94,10 @@ pub(crate) fn build_joined_schema(
         ));
     }
     for f in right_schema.fields() {
-        let name = if seen.contains(f.name()) {
-            format!("{right_prefix}{}", f.name())
-        } else {
-            f.name().clone()
-        };
+        let mut name = f.name().clone();
+        while seen.contains(&name) {
+            name = format!("{right_prefix}{name}");
+        }
         seen.insert(name.clone());
         fields.push(Field::new(
             name,
@@ -126,10 +125,6 @@ fn extract_key_arrays<'a>(
         .collect()
 }
 
-fn row_has_null(cols: &[&ArrayRef], row: usize) -> bool {
-    cols.iter().any(|c| c.is_null(row))
-}
-
 fn resolve_coerced_key_types(
     left_cols: &[&ArrayRef],
     right_cols: &[&ArrayRef],
@@ -150,7 +145,9 @@ fn resolve_coerced_key_types(
         .collect()
 }
 
-fn materialize_join_pairs(
+/// Gather the joined rows: `pairs` holds one `(left, right)` ordinal pair per
+/// output row, `None` for the side a row null-extends.
+pub(crate) fn materialize_join_pairs(
     left: &RecordBatch,
     right: &RecordBatch,
     out_schema: &Arc<Schema>,
@@ -177,6 +174,107 @@ fn materialize_join_pairs(
     }
     RecordBatch::try_new(out_schema.clone(), cols)
         .map_err(|e| SaciError::generic(format!("JoinSystem output RecordBatch: {e}")))
+}
+
+/// The row pairs an equi-join matched, by ordinal: `left[i]` joins `right[i]`.
+/// Left ordinals ascend; the right matches of one left row ascend too.
+#[derive(Debug, Default)]
+pub(crate) struct JoinPairs {
+    pub(crate) left: Vec<u32>,
+    pub(crate) right: Vec<u32>,
+}
+
+/// Match the rows of `left` and `right` on `keys`, keeping the pairs `accept`
+/// admits. A row with a null key column never matches, and neither does a
+/// right row `keep_right` rejects. Probe order: left rows ascending, each with
+/// its right matches ascending.
+fn match_key_rows(
+    keys: &[JoinKey],
+    left: (&RecordBatch, &str),
+    right: (&RecordBatch, &str),
+    op_name: &str,
+    keep_right: impl FnMut(usize) -> bool,
+    mut accept: impl FnMut(u32, u32) -> bool,
+) -> SaciResult<JoinPairs> {
+    let left_names: Vec<&str> = keys.iter().map(|k| k.left.as_str()).collect();
+    let right_names: Vec<&str> = keys.iter().map(|k| k.right.as_str()).collect();
+    let left_cols = extract_key_arrays(left.0, &left_names, left.1)?;
+    let right_cols = extract_key_arrays(right.0, &right_names, right.1)?;
+    let targets = resolve_coerced_key_types(&left_cols, &right_cols, op_name)?;
+
+    let table = KeyTable::build(&right_cols, &targets, keep_right)?;
+    let mut pairs = JoinPairs::default();
+    table.probe(&left_cols, &targets, |l, matches| {
+        for &r in matches.unwrap_or(&[]) {
+            if accept(l as u32, r) {
+                pairs.left.push(l as u32);
+                pairs.right.push(r);
+            }
+        }
+    })?;
+    Ok(pairs)
+}
+
+/// The output rows of a non-semi join of `left_rows` by `right_rows` rows whose
+/// equi-matches are `pairs`: matched pairs, null-extended left rows for
+/// `Left`/`Full`, null-extended right rows after them for `Right`/`Full`.
+pub(crate) fn pair_rows(
+    kind: JoinKind,
+    left_rows: usize,
+    right_rows: usize,
+    pairs: &JoinPairs,
+) -> Vec<(Option<u32>, Option<u32>)> {
+    let keep_unmatched_left = matches!(kind, JoinKind::Left | JoinKind::Full);
+    let mut out =
+        Vec::with_capacity(pairs.left.len() + if keep_unmatched_left { left_rows } else { 0 });
+    if keep_unmatched_left {
+        let mut next = 0;
+        for l in 0..left_rows as u32 {
+            let first = next;
+            while next < pairs.left.len() && pairs.left[next] == l {
+                out.push((Some(l), Some(pairs.right[next])));
+                next += 1;
+            }
+            if next == first {
+                out.push((Some(l), None));
+            }
+        }
+    } else {
+        out.extend(
+            pairs
+                .left
+                .iter()
+                .zip(&pairs.right)
+                .map(|(&l, &r)| (Some(l), Some(r))),
+        );
+    }
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        let mut matched = vec![false; right_rows];
+        for &r in &pairs.right {
+            matched[r as usize] = true;
+        }
+        out.extend(
+            matched
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| !**hit)
+                .map(|(r, _)| (None, Some(r as u32))),
+        );
+    }
+    out
+}
+
+/// The left rows a `Semi` join keeps (those with a match in `pairs`) or an
+/// `Anti` join keeps (those without), ascending.
+pub(crate) fn semi_anti_rows(kind: JoinKind, left_rows: usize, pairs: &JoinPairs) -> Vec<u32> {
+    let mut matched = vec![false; left_rows];
+    for &l in &pairs.left {
+        matched[l as usize] = true;
+    }
+    let keep_matched = kind == JoinKind::Semi;
+    (0..left_rows as u32)
+        .filter(|&l| matched[l as usize] == keep_matched)
+        .collect()
 }
 
 /// Pure-Arrow in-batch relational join operator between two components in a
@@ -258,43 +356,31 @@ impl JoinSystem {
         ))
     }
 
+    /// The equi-matched row pairs of `left` and `right`, by ordinal: left rows
+    /// ascending, each with its right matches ascending. A row with a null key
+    /// column never matches.
+    pub(crate) fn matching_pairs(
+        &self,
+        left: &RecordBatch,
+        right: &RecordBatch,
+    ) -> SaciResult<JoinPairs> {
+        match_key_rows(
+            &self.keys,
+            (left, self.left_component),
+            (right, self.right_component),
+            "JoinSystem",
+            |_| true,
+            |_, _| true,
+        )
+    }
+
     /// Join `left` and `right` batches directly.
     pub fn join_batches(&self, left: &RecordBatch, right: &RecordBatch) -> SaciResult<RecordBatch> {
         let out_schema = self.output_schema(left.schema_ref(), right.schema_ref())?;
-
-        let left_key_names: Vec<&str> = self.keys.iter().map(|k| k.left.as_str()).collect();
-        let right_key_names: Vec<&str> = self.keys.iter().map(|k| k.right.as_str()).collect();
-        let left_cols = extract_key_arrays(left, &left_key_names, self.left_component)?;
-        let right_cols = extract_key_arrays(right, &right_key_names, self.right_component)?;
-        let target_types = resolve_coerced_key_types(&left_cols, &right_cols, "JoinSystem")?;
-
-        let left_keys = super::hash::compute_coerced_row_keys(&left_cols, &target_types)?;
-        let right_keys = super::hash::compute_coerced_row_keys(&right_cols, &target_types)?;
-
-        let mut right_table: FnvHashMap<i64, Vec<u32>> =
-            FnvHashMap::with_capacity_and_hasher(right.num_rows(), Default::default());
-        for (r_idx, (hash, _)) in right_keys.iter().enumerate() {
-            if !row_has_null(&right_cols, r_idx) {
-                right_table.entry(*hash).or_default().push(r_idx as u32);
-            }
-        }
+        let pairs = self.matching_pairs(left, right)?;
 
         if matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
-            let mut keep = Vec::new();
-            for (l_idx, (hash, l_key)) in left_keys.iter().enumerate() {
-                let matched = if row_has_null(&left_cols, l_idx) {
-                    false
-                } else if let Some(cands) = right_table.get(hash) {
-                    cands.iter().any(|&r| right_keys[r as usize].1 == *l_key)
-                } else {
-                    false
-                };
-                if (self.kind == JoinKind::Semi && matched)
-                    || (self.kind == JoinKind::Anti && !matched)
-                {
-                    keep.push(l_idx as u32);
-                }
-            }
+            let keep = semi_anti_rows(self.kind, left.num_rows(), &pairs);
             if keep.is_empty() {
                 return Ok(RecordBatch::new_empty(out_schema));
             }
@@ -311,36 +397,8 @@ impl JoinSystem {
                 .map_err(|e| SaciError::generic(format!("JoinSystem semi/anti batch: {e}")));
         }
 
-        let mut pairs: Vec<(Option<u32>, Option<u32>)> = Vec::new();
-        let mut right_matched = vec![false; right.num_rows()];
-
-        for (l_idx, (hash, l_key)) in left_keys.iter().enumerate() {
-            let mut any_match = false;
-            if !row_has_null(&left_cols, l_idx)
-                && let Some(cands) = right_table.get(hash)
-            {
-                for &r_idx in cands {
-                    if right_keys[r_idx as usize].1 == *l_key {
-                        any_match = true;
-                        right_matched[r_idx as usize] = true;
-                        pairs.push((Some(l_idx as u32), Some(r_idx)));
-                    }
-                }
-            }
-            if !any_match && matches!(self.kind, JoinKind::Left | JoinKind::Full) {
-                pairs.push((Some(l_idx as u32), None));
-            }
-        }
-
-        if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
-            for (r_idx, &matched) in right_matched.iter().enumerate() {
-                if !matched {
-                    pairs.push((None, Some(r_idx as u32)));
-                }
-            }
-        }
-
-        materialize_join_pairs(left, right, &out_schema, &pairs)
+        let rows = pair_rows(self.kind, left.num_rows(), right.num_rows(), &pairs);
+        materialize_join_pairs(left, right, &out_schema, &rows)
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
@@ -369,24 +427,79 @@ impl System for JoinSystem {
     }
 }
 
-/// Checkpointable state for [`IntervalJoinSystem`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Checkpointable state for [`IntervalJoinSystem`], one row per operator
+/// instance.
+///
+/// The buffered rows stay in memory as Arrow batches and are encoded as Arrow
+/// IPC only when the state is serialized. Each system owns the row whose
+/// `operator` equals its [`state_id`](IntervalJoinSystem::state_id).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "IntervalJoinWire")]
 pub struct IntervalJoinState {
+    /// The state id of the system this row belongs to.
+    pub operator: String,
     /// Highest event timestamp observed across both streams.
     pub watermark_ms: i64,
-    /// Buffered active left-stream rows encoded as Arrow IPC stream bytes.
-    pub left_ipc: Vec<u8>,
-    /// Buffered active right-stream rows encoded as Arrow IPC stream bytes.
-    pub right_ipc: Vec<u8>,
+    /// Buffered active left-stream rows.
+    pub left: Option<RecordBatch>,
+    /// Buffered active right-stream rows.
+    pub right: Option<RecordBatch>,
 }
 
 impl Default for IntervalJoinState {
     fn default() -> Self {
         Self {
+            operator: String::new(),
             watermark_ms: i64::MIN,
-            left_ipc: Vec::new(),
-            right_ipc: Vec::new(),
+            left: None,
+            right: None,
         }
+    }
+}
+
+impl StateRow for IntervalJoinState {
+    fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    fn set_operator(&mut self, id: &str) {
+        id.clone_into(&mut self.operator);
+    }
+}
+
+/// The checkpoint form: each buffer as Arrow IPC bytes, empty for none.
+#[derive(Serialize, Deserialize)]
+struct IntervalJoinWire {
+    operator: String,
+    watermark_ms: i64,
+    #[serde(with = "serde_bytes")]
+    left_ipc: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    right_ipc: Vec<u8>,
+}
+
+impl Serialize for IntervalJoinState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        IntervalJoinWire {
+            operator: self.operator.clone(),
+            watermark_ms: self.watermark_ms,
+            left_ipc: encode_buffer(self.left.as_ref()).map_err(serde::ser::Error::custom)?,
+            right_ipc: encode_buffer(self.right.as_ref()).map_err(serde::ser::Error::custom)?,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<IntervalJoinWire> for IntervalJoinState {
+    type Error = String;
+
+    fn try_from(wire: IntervalJoinWire) -> Result<Self, String> {
+        Ok(Self {
+            operator: wire.operator,
+            watermark_ms: wire.watermark_ms,
+            left: decode_buffer(&wire.left_ipc)?,
+            right: decode_buffer(&wire.right_ipc)?,
+        })
     }
 }
 
@@ -398,9 +511,9 @@ impl Component for IntervalJoinState {
     fn schema() -> Arc<Schema> {
         use serde_arrow::schema::{SchemaLike as _, TracingOptions};
         let sample = IntervalJoinState {
+            operator: "x".to_string(),
             watermark_ms: 0,
-            left_ipc: vec![0],
-            right_ipc: vec![0],
+            ..Self::default()
         };
         let fields =
             Vec::<arrow_schema::FieldRef>::from_samples(&[sample], TracingOptions::default())
@@ -428,6 +541,7 @@ pub struct IntervalJoinSystem {
     allowed_lateness_ms: i64,
     max_buffered_rows: Option<usize>,
     right_prefix: String,
+    state_id: String,
     fallback_state: Mutex<IntervalJoinState>,
 }
 
@@ -449,6 +563,7 @@ impl Clone for IntervalJoinSystem {
             allowed_lateness_ms: self.allowed_lateness_ms,
             max_buffered_rows: self.max_buffered_rows,
             right_prefix: self.right_prefix.clone(),
+            state_id: self.state_id.clone(),
             fallback_state: Mutex::new(guard.clone()),
         }
     }
@@ -496,6 +611,9 @@ impl IntervalJoinSystem {
             allowed_lateness_ms: 0,
             max_buffered_rows: None,
             right_prefix: "right_".to_string(),
+            state_id: format!(
+                "interval_join:{left_component}+{right_component}>{target_component}"
+            ),
             fallback_state: Mutex::new(IntervalJoinState::default()),
         })
     }
@@ -515,6 +633,13 @@ impl IntervalJoinSystem {
     /// Set collision prefix for right-side columns (default `"right_"`).
     pub fn right_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.right_prefix = prefix.into();
+        self
+    }
+
+    /// Name the [`IntervalJoinState`] row this system owns, replacing the
+    /// default `interval_join:{left}+{right}>{target}`.
+    pub fn state_id(mut self, id: impl Into<String>) -> Self {
+        self.state_id = id.into();
         self
     }
 
@@ -566,16 +691,6 @@ impl IntervalJoinSystem {
         if left.num_rows() == 0 || right.num_rows() == 0 {
             return Ok(RecordBatch::new_empty(out_schema.clone()));
         }
-        let left_key_names: Vec<&str> = self.keys.iter().map(|k| k.left.as_str()).collect();
-        let right_key_names: Vec<&str> = self.keys.iter().map(|k| k.right.as_str()).collect();
-        let left_cols = extract_key_arrays(left, &left_key_names, self.left_component)?;
-        let right_cols = extract_key_arrays(right, &right_key_names, self.right_component)?;
-        let target_types =
-            resolve_coerced_key_types(&left_cols, &right_cols, "IntervalJoinSystem")?;
-
-        let left_keys = compute_coerced_row_keys(&left_cols, &target_types)?;
-        let right_keys = compute_coerced_row_keys(&right_cols, &target_types)?;
-
         let l_ts_idx = left
             .schema_ref()
             .index_of(&self.left_time_field)
@@ -589,47 +704,47 @@ impl IntervalJoinSystem {
         let l_ts = to_ms_array(left.column(l_ts_idx))?;
         let r_ts = to_ms_array(right.column(r_ts_idx))?;
 
-        let mut right_table: FnvHashMap<i64, Vec<u32>> =
-            FnvHashMap::with_capacity_and_hasher(right.num_rows(), Default::default());
-        for (r_idx, (hash, _)) in right_keys.iter().enumerate() {
-            if !row_has_null(&right_cols, r_idx) && r_ts.is_valid(r_idx) {
-                right_table.entry(*hash).or_default().push(r_idx as u32);
-            }
-        }
-
-        let mut pairs = Vec::new();
-        for (l_idx, (hash, l_key)) in left_keys.iter().enumerate() {
-            if row_has_null(&left_cols, l_idx) || l_ts.is_null(l_idx) {
-                continue;
-            }
-            let lt = l_ts.value(l_idx);
-            let min_rt = lt.saturating_add(self.lower_bound_ms);
-            let max_rt = lt.saturating_add(self.upper_bound_ms);
-            if let Some(cands) = right_table.get(hash) {
-                for &r_idx in cands {
-                    if right_keys[r_idx as usize].1 == *l_key {
-                        let rt = r_ts.value(r_idx as usize);
-                        if rt >= min_rt && rt <= max_rt {
-                            pairs.push((Some(l_idx as u32), Some(r_idx)));
-                        }
-                    }
+        let pairs = match_key_rows(
+            &self.keys,
+            (left, self.left_component),
+            (right, self.right_component),
+            "IntervalJoinSystem",
+            |r| r_ts.is_valid(r),
+            |l, r| {
+                l_ts.is_valid(l as usize) && {
+                    let lt = l_ts.value(l as usize);
+                    let rt = r_ts.value(r as usize);
+                    rt >= lt.saturating_add(self.lower_bound_ms)
+                        && rt <= lt.saturating_add(self.upper_bound_ms)
                 }
-            }
-        }
+            },
+        )?;
+        let rows: Vec<(Option<u32>, Option<u32>)> = pairs
+            .left
+            .iter()
+            .zip(&pairs.right)
+            .map(|(&l, &r)| (Some(l), Some(r)))
+            .collect();
 
-        materialize_join_pairs(left, right, out_schema, &pairs)
+        materialize_join_pairs(left, right, out_schema, &rows)
     }
 
+    /// Join the new arrivals against the buffers and each other, and work out
+    /// the buffers and watermark to keep. Reads `state`, changes nothing.
     fn execute_with_state(
         &self,
         new_left: &RecordBatch,
         new_right: &RecordBatch,
-        state: &mut IntervalJoinState,
-    ) -> SaciResult<RecordBatch> {
+        state: &IntervalJoinState,
+    ) -> SaciResult<(RecordBatch, IntervalCommit)> {
         let out_schema = self.output_schema(new_left.schema_ref(), new_right.schema_ref())?;
-        let buf_left = ipc_to_batch(&state.left_ipc)?
+        let buf_left = state
+            .left
+            .clone()
             .unwrap_or_else(|| RecordBatch::new_empty(new_left.schema()));
-        let buf_right = ipc_to_batch(&state.right_ipc)?
+        let buf_right = state
+            .right
+            .clone()
             .unwrap_or_else(|| RecordBatch::new_empty(new_right.schema()));
 
         let m1 = self.match_pair(new_left, &buf_right, &out_schema)?;
@@ -638,6 +753,7 @@ impl IntervalJoinSystem {
         let matched = concat_non_empty(&out_schema, &[m1, m2, m3])?;
 
         // Advance watermark from new arrivals on both streams.
+        let mut watermark_ms = state.watermark_ms;
         if new_left.num_rows() > 0 {
             let l_idx = new_left
                 .schema_ref()
@@ -646,9 +762,7 @@ impl IntervalJoinSystem {
                     SaciError::field_not_found(self.left_component, &self.left_time_field)
                 })?;
             for ts in to_ms_array(new_left.column(l_idx))?.iter().flatten() {
-                if ts > state.watermark_ms {
-                    state.watermark_ms = ts;
-                }
+                watermark_ms = watermark_ms.max(ts);
             }
         }
         if new_right.num_rows() > 0 {
@@ -659,9 +773,7 @@ impl IntervalJoinSystem {
                     SaciError::field_not_found(self.right_component, &self.right_time_field)
                 })?;
             for ts in to_ms_array(new_right.column(r_idx))?.iter().flatten() {
-                if ts > state.watermark_ms {
-                    state.watermark_ms = ts;
-                }
+                watermark_ms = watermark_ms.max(ts);
             }
         }
 
@@ -669,8 +781,8 @@ impl IntervalJoinSystem {
         let mut merged_right =
             concat_non_empty(&new_right.schema(), &[buf_right, new_right.clone()])?;
 
-        if state.watermark_ms != i64::MIN {
-            let cutoff = state.watermark_ms.saturating_sub(self.allowed_lateness_ms);
+        if watermark_ms != i64::MIN {
+            let cutoff = watermark_ms.saturating_sub(self.allowed_lateness_ms);
             let left_horizon = self.upper_bound_ms.max(0);
             let right_horizon = self.lower_bound_ms.min(0);
             if merged_left.num_rows() > 0 {
@@ -714,18 +826,12 @@ impl IntervalJoinSystem {
             }
         }
 
-        state.left_ipc = if merged_left.num_rows() > 0 {
-            batch_to_ipc(&RecordBatchWrap(&merged_left))?
-        } else {
-            Vec::new()
+        let commit = IntervalCommit {
+            watermark_ms,
+            left: (merged_left.num_rows() > 0).then_some(merged_left),
+            right: (merged_right.num_rows() > 0).then_some(merged_right),
         };
-        state.right_ipc = if merged_right.num_rows() > 0 {
-            batch_to_ipc(&RecordBatchWrap(&merged_right))?
-        } else {
-            Vec::new()
-        };
-
-        Ok(matched)
+        Ok((matched, commit))
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
@@ -733,19 +839,37 @@ impl IntervalJoinSystem {
         let new_right = data.batch_named(self.right_component)?.clone();
 
         let out = if let Some(state_res) = data.get_resource_mut::<State<IntervalJoinState>>() {
-            if state_res.rows.is_empty() {
-                state_res.rows.push(IntervalJoinState::default());
-            }
-            self.execute_with_state(&new_left, &new_right, &mut state_res.rows[0])?
+            let row = row_mut(&mut state_res.rows, &self.state_id);
+            let (out, commit) = self.execute_with_state(&new_left, &new_right, row)?;
+            commit.apply(row);
+            out
         } else {
             let mut guard = self
                 .fallback_state
                 .lock()
                 .map_err(|_| SaciError::generic("IntervalJoinSystem fallback state poisoned"))?;
-            self.execute_with_state(&new_left, &new_right, &mut guard)?
+            let (out, commit) = self.execute_with_state(&new_left, &new_right, &guard)?;
+            commit.apply(&mut guard);
+            out
         };
 
         data.put_batch_named(self.target_component, out)
+    }
+}
+
+/// What one interval-join pass leaves in its state, computed before any of it
+/// is applied.
+struct IntervalCommit {
+    watermark_ms: i64,
+    left: Option<RecordBatch>,
+    right: Option<RecordBatch>,
+}
+
+impl IntervalCommit {
+    fn apply(self, state: &mut IntervalJoinState) {
+        state.watermark_ms = self.watermark_ms;
+        state.left = self.left;
+        state.right = self.right;
     }
 }
 
@@ -768,11 +892,59 @@ impl System for IntervalJoinSystem {
     }
 }
 
-/// Checkpointable dimension-table state for [`LookupJoinSystem`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Checkpointable dimension-table state for [`LookupJoinSystem`], one row per
+/// operator instance.
+///
+/// The dimension stays in memory as an Arrow batch and is encoded as Arrow IPC
+/// only when the state is serialized. Each system owns the row whose
+/// `operator` equals its [`state_id`](LookupJoinSystem::state_id).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(try_from = "LookupJoinWire")]
 pub struct LookupJoinState {
-    /// Current keyed dimension table encoded as Arrow IPC stream bytes.
-    pub dimension_ipc: Vec<u8>,
+    /// The state id of the system this row belongs to.
+    pub operator: String,
+    /// Current keyed dimension table.
+    pub dimension: Option<RecordBatch>,
+}
+
+impl StateRow for LookupJoinState {
+    fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    fn set_operator(&mut self, id: &str) {
+        id.clone_into(&mut self.operator);
+    }
+}
+
+/// The checkpoint form: the dimension as Arrow IPC bytes, empty for none.
+#[derive(Serialize, Deserialize)]
+struct LookupJoinWire {
+    operator: String,
+    #[serde(with = "serde_bytes")]
+    dimension_ipc: Vec<u8>,
+}
+
+impl Serialize for LookupJoinState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        LookupJoinWire {
+            operator: self.operator.clone(),
+            dimension_ipc: encode_buffer(self.dimension.as_ref())
+                .map_err(serde::ser::Error::custom)?,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<LookupJoinWire> for LookupJoinState {
+    type Error = String;
+
+    fn try_from(wire: LookupJoinWire) -> Result<Self, String> {
+        Ok(Self {
+            operator: wire.operator,
+            dimension: decode_buffer(&wire.dimension_ipc)?,
+        })
+    }
 }
 
 impl Component for LookupJoinState {
@@ -783,7 +955,8 @@ impl Component for LookupJoinState {
     fn schema() -> Arc<Schema> {
         use serde_arrow::schema::{SchemaLike as _, TracingOptions};
         let sample = LookupJoinState {
-            dimension_ipc: vec![0],
+            operator: "x".to_string(),
+            dimension: None,
         };
         let fields =
             Vec::<arrow_schema::FieldRef>::from_samples(&[sample], TracingOptions::default())
@@ -798,6 +971,10 @@ impl Component for LookupJoinState {
 /// dimension table ([`LookupJoinState`]) and joins each arriving
 /// `fact_component` batch against that table using `Inner` or `Left` join
 /// semantics.
+///
+/// Each system owns the state row named by its [`state_id`](Self::state_id),
+/// `lookup_join:{fact}+{dimension}>{target}` by default; two lookup joins
+/// sharing all three components need an explicit id.
 #[derive(Debug)]
 pub struct LookupJoinSystem {
     fact_component: &'static str,
@@ -806,6 +983,11 @@ pub struct LookupJoinSystem {
     kind: JoinKind,
     keys: Vec<JoinKey>,
     right_prefix: String,
+    /// The join of a fact batch against the dimension, built once.
+    join: JoinSystem,
+    /// Keeps the last row per key of the upserted dimension, built once.
+    dedup: DeduplicateSystem,
+    state_id: String,
     fallback_state: Mutex<LookupJoinState>,
 }
 
@@ -822,6 +1004,9 @@ impl Clone for LookupJoinSystem {
             kind: self.kind,
             keys: self.keys.clone(),
             right_prefix: self.right_prefix.clone(),
+            join: self.join.clone(),
+            dedup: self.dedup.clone(),
+            state_id: self.state_id.clone(),
             fallback_state: Mutex::new(guard.clone()),
         }
     }
@@ -851,6 +1036,17 @@ impl LookupJoinSystem {
                 "LookupJoinSystem supports only JoinKind::Inner or JoinKind::Left",
             ));
         }
+        let join = JoinSystem::new(
+            fact_component,
+            dimension_component,
+            target_component,
+            kind,
+            keys.clone(),
+        )?;
+        let dim_key_fields: Vec<&str> = keys.iter().map(|k| k.right.as_str()).collect();
+        let dedup = DeduplicateSystem::in_place(dimension_component, dim_key_fields)?
+            .keep(KeepPolicy::Last)
+            .stateful(false);
         Ok(Self {
             fact_component: intern_component_name(fact_component),
             dimension_component: intern_component_name(dimension_component),
@@ -858,6 +1054,11 @@ impl LookupJoinSystem {
             kind,
             keys,
             right_prefix: "right_".to_string(),
+            join,
+            dedup,
+            state_id: format!(
+                "lookup_join:{fact_component}+{dimension_component}>{target_component}"
+            ),
             fallback_state: Mutex::new(LookupJoinState::default()),
         })
     }
@@ -865,6 +1066,14 @@ impl LookupJoinSystem {
     /// Set collision prefix for dimension-side columns (default `"right_"`).
     pub fn right_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.right_prefix = prefix.into();
+        self.join = self.join.right_prefix(self.right_prefix.clone());
+        self
+    }
+
+    /// Name the [`LookupJoinState`] row this system owns, replacing the default
+    /// `lookup_join:{fact}+{dimension}>{target}`.
+    pub fn state_id(mut self, id: impl Into<String>) -> Self {
+        self.state_id = id.into();
         self
     }
 
@@ -874,51 +1083,33 @@ impl LookupJoinSystem {
         fact_schema: &Schema,
         dim_schema: &Schema,
     ) -> SaciResult<Arc<Schema>> {
-        JoinSystem::new(
-            self.fact_component,
-            self.dimension_component,
-            self.target_component,
-            self.kind,
-            self.keys.clone(),
-        )?
-        .right_prefix(&self.right_prefix)
-        .output_schema(fact_schema, dim_schema)
+        self.join.output_schema(fact_schema, dim_schema)
     }
 
+    /// Join `fact` against the dimension `state` holds upserted with `new_dim`.
+    /// Returns the joined rows and the dimension to keep, `None` when
+    /// `new_dim` has no rows and the state stays as it is. Reads `state`,
+    /// changes nothing.
     fn execute_with_state(
         &self,
         fact: &RecordBatch,
         new_dim: &RecordBatch,
-        state: &mut LookupJoinState,
-    ) -> SaciResult<RecordBatch> {
-        let prev_dim = ipc_to_batch(&state.dimension_ipc)?
-            .unwrap_or_else(|| RecordBatch::new_empty(new_dim.schema()));
-        let combined_dim = concat_non_empty(&new_dim.schema(), &[prev_dim, new_dim.clone()])?;
-
-        let dim_key_fields: Vec<String> = self.keys.iter().map(|k| k.right.clone()).collect();
-        let dedup = DeduplicateSystem::new(
-            self.dimension_component,
-            self.dimension_component,
-            dim_key_fields,
-        )?
-        .keep(KeepPolicy::Last);
-        let active_dim = dedup.deduplicate_batch_stateless(&combined_dim)?;
-
-        state.dimension_ipc = if active_dim.num_rows() > 0 {
-            batch_to_ipc(&RecordBatchWrap(&active_dim))?
-        } else {
-            Vec::new()
+        state: &LookupJoinState,
+    ) -> SaciResult<(RecordBatch, Option<RecordBatch>)> {
+        if new_dim.num_rows() == 0 {
+            let dim = state
+                .dimension
+                .clone()
+                .unwrap_or_else(|| RecordBatch::new_empty(new_dim.schema()));
+            return Ok((self.join.join_batches(fact, &dim)?, None));
+        }
+        let combined_dim = match &state.dimension {
+            Some(prev) => concat_non_empty(&new_dim.schema(), &[prev.clone(), new_dim.clone()])?,
+            None => new_dim.clone(),
         };
-
-        let join = JoinSystem::new(
-            self.fact_component,
-            self.dimension_component,
-            self.target_component,
-            self.kind,
-            self.keys.clone(),
-        )?
-        .right_prefix(&self.right_prefix);
-        join.join_batches(fact, &active_dim)
+        let active_dim = self.dedup.deduplicate_batch_stateless(&combined_dim)?;
+        let joined = self.join.join_batches(fact, &active_dim)?;
+        Ok((joined, Some(active_dim)))
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
@@ -926,16 +1117,22 @@ impl LookupJoinSystem {
         let new_dim = data.batch_named(self.dimension_component)?.clone();
 
         let out = if let Some(state_res) = data.get_resource_mut::<State<LookupJoinState>>() {
-            if state_res.rows.is_empty() {
-                state_res.rows.push(LookupJoinState::default());
+            let row = row_mut(&mut state_res.rows, &self.state_id);
+            let (out, dimension) = self.execute_with_state(&fact, &new_dim, row)?;
+            if dimension.is_some() {
+                row.dimension = dimension;
             }
-            self.execute_with_state(&fact, &new_dim, &mut state_res.rows[0])?
+            out
         } else {
             let mut guard = self
                 .fallback_state
                 .lock()
                 .map_err(|_| SaciError::generic("LookupJoinSystem fallback state poisoned"))?;
-            self.execute_with_state(&fact, &new_dim, &mut guard)?
+            let (out, dimension) = self.execute_with_state(&fact, &new_dim, &guard)?;
+            if dimension.is_some() {
+                guard.dimension = dimension;
+            }
+            out
         };
 
         data.put_batch_named(self.target_component, out)
@@ -1234,6 +1431,90 @@ mod tests {
         assert_eq!(err.category(), "configuration");
     }
 
+    #[test]
+    fn right_prefix_never_duplicates_names() {
+        let left = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+        let right = Schema::new(vec![
+            Field::new("right_x", DataType::Int64, false),
+            Field::new("x", DataType::Int64, false),
+        ]);
+        let out = build_joined_schema(&left, &right, JoinKind::Inner, "right_");
+        let names: Vec<&str> = out.fields().iter().map(|f| f.name().as_str()).collect();
+        let unique: HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "duplicate output name in {names:?}"
+        );
+    }
+
+    #[test]
+    fn left_join_with_empty_right_and_list_column_nulls_right_side() {
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let l_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let r_schema = Arc::new(Schema::new(vec![
+            Field::new("rid", DataType::Int64, false),
+            Field::new("tags", DataType::List(item), true),
+        ]));
+        let left = RecordBatch::try_new(
+            l_schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef],
+        )
+        .unwrap();
+        let right = RecordBatch::new_empty(r_schema);
+        let sys = JoinSystem::new(
+            "L",
+            "R",
+            "Out",
+            JoinKind::Left,
+            vec![JoinKey::new("id", "rid")],
+        )
+        .unwrap();
+        let out = sys.join_batches(&left, &right).unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert_eq!(out.column(1).null_count(), 2);
+        assert_eq!(out.column(2).null_count(), 2);
+    }
+
+    #[test]
+    fn timestamp_keys_500us_apart_do_not_match() {
+        use arrow_array::TimestampMicrosecondArray;
+        use arrow_schema::TimeUnit;
+
+        let l_schema = Arc::new(Schema::new(vec![Field::new(
+            "t",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        )]));
+        let r_schema = Arc::new(Schema::new(vec![Field::new(
+            "u",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let left = RecordBatch::try_new(
+            l_schema,
+            vec![Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 1_000_500])) as ArrayRef],
+        )
+        .unwrap();
+        let right = RecordBatch::try_new(
+            r_schema,
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000]).with_timezone("UTC"))
+                    as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let sys = JoinSystem::new(
+            "L",
+            "R",
+            "Out",
+            JoinKind::Inner,
+            vec![JoinKey::new("t", "u")],
+        )
+        .unwrap();
+        assert_eq!(sys.join_batches(&left, &right).unwrap().num_rows(), 1);
+    }
+
     #[cfg(feature = "engine")]
     #[tokio::test]
     async fn interval_join_positive_lower_bound_out_of_order_and_checkpoint_roundtrip() {
@@ -1401,5 +1682,201 @@ mod tests {
                 .value(0),
             "vip"
         );
+    }
+
+    fn order_row(order_id: i64, cust: i64, ts: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            order_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![order_id])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(cust)])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![ts])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    fn customer_row(id: i64, ts: i64, tier: &str) -> RecordBatch {
+        RecordBatch::try_new(
+            cust_schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![id])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![ts])) as ArrayRef,
+                Arc::new(StringArray::from(vec![tier])) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn interval_and_lookup_state_roundtrip_through_record_batch() {
+        let interval = IntervalJoinState {
+            operator: "interval_join:a".to_string(),
+            watermark_ms: 1234,
+            left: Some(order_row(1, 10, 1000)),
+            right: Some(customer_row(10, 1000, "gold")),
+        };
+        let cold = IntervalJoinState {
+            operator: "interval_join:b".to_string(),
+            ..IntervalJoinState::default()
+        };
+        let batch = IntervalJoinState::to_record_batch(&[interval.clone(), cold.clone()]).unwrap();
+        assert_eq!(
+            IntervalJoinState::from_record_batch(&batch).unwrap(),
+            [interval, cold]
+        );
+
+        let lookup = LookupJoinState {
+            operator: "lookup_join:a".to_string(),
+            dimension: Some(customer_row(10, 1000, "gold")),
+        };
+        let none = LookupJoinState {
+            operator: "lookup_join:b".to_string(),
+            dimension: None,
+        };
+        let batch = LookupJoinState::to_record_batch(&[lookup.clone(), none.clone()]).unwrap();
+        assert_eq!(
+            LookupJoinState::from_record_batch(&batch).unwrap(),
+            [lookup, none]
+        );
+    }
+
+    #[test]
+    fn lookup_fact_only_batch_leaves_dimension_untouched() {
+        let sys = LookupJoinSystem::new(
+            "Order",
+            "Customer",
+            "Enriched",
+            JoinKind::Inner,
+            vec![JoinKey::new("cust_id", "id")],
+        )
+        .unwrap();
+        let mut ds = Dataset::new();
+        ds.register_schema("Order", order_schema()).unwrap();
+        ds.register_schema("Customer", cust_schema()).unwrap();
+        ds.register_schema(
+            "Enriched",
+            build_joined_schema(&order_schema(), &cust_schema(), JoinKind::Inner, "right_"),
+        )
+        .unwrap();
+        ds.insert_resource(State::<LookupJoinState>::new(Vec::new()));
+        let dimension_of = |ds: &Dataset| {
+            ds.get_resource::<State<LookupJoinState>>()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|row| row.operator == "lookup_join:Order+Customer>Enriched")
+                .and_then(|row| row.dimension.clone())
+        };
+
+        ds.set_batch_named("Order", RecordBatch::new_empty(order_schema()))
+            .unwrap();
+        ds.set_batch_named("Customer", customer_row(10, 1, "gold"))
+            .unwrap();
+        sys.run_sync(&mut ds).unwrap().unwrap();
+        let loaded = dimension_of(&ds).expect("the dimension batch is kept");
+
+        // A batch with facts and no new dimension rows joins against the kept
+        // dimension and does not touch it.
+        ds.set_batch_named("Order", order_row(7, 10, 5)).unwrap();
+        ds.set_batch_named("Customer", RecordBatch::new_empty(cust_schema()))
+            .unwrap();
+        sys.run_sync(&mut ds).unwrap().unwrap();
+        assert_eq!(ds.batch_named("Enriched").unwrap().num_rows(), 1);
+        assert_eq!(dimension_of(&ds), Some(loaded));
+    }
+
+    #[test]
+    fn failed_interval_join_run_leaves_state_unchanged() {
+        let sys = IntervalJoinSystem::new(
+            "Order",
+            "Customer",
+            "Matched",
+            "ts",
+            "ts",
+            vec![JoinKey::new("cust_id", "id")],
+            -50,
+            100,
+        )
+        .unwrap();
+        let mut ds = Dataset::new();
+        ds.register_schema("Order", order_schema()).unwrap();
+        ds.register_schema("Customer", cust_schema()).unwrap();
+        ds.insert_resource(State::<IntervalJoinState>::new(Vec::new()));
+        ds.set_batch_named("Order", order_row(1, 10, 1000)).unwrap();
+        ds.set_batch_named("Customer", RecordBatch::new_empty(cust_schema()))
+            .unwrap();
+        sys.run_sync(&mut ds).unwrap().unwrap();
+        let before = ds
+            .get_resource::<State<IntervalJoinState>>()
+            .unwrap()
+            .rows
+            .clone();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].watermark_ms, 1000);
+
+        // The same state against inputs whose time column is not a time: the
+        // run fails and the state keeps its watermark and buffers.
+        let bad_order_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("cust_id", DataType::Int64, true),
+            Field::new("ts", DataType::Utf8, false),
+            Field::new("amount", DataType::Float64, false),
+        ]));
+        let bad_order = RecordBatch::try_new(
+            bad_order_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(10)])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["not a time"])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut failing = Dataset::new();
+        failing.register_schema("Order", bad_order_schema).unwrap();
+        failing.register_schema("Customer", cust_schema()).unwrap();
+        failing.insert_resource(State::new(before.clone()));
+        failing.set_batch_named("Order", bad_order).unwrap();
+        failing
+            .set_batch_named("Customer", customer_row(10, 1000, "gold"))
+            .unwrap();
+        assert!(sys.run_sync(&mut failing).unwrap().is_err());
+        assert_eq!(
+            failing
+                .get_resource::<State<IntervalJoinState>>()
+                .unwrap()
+                .rows,
+            before
+        );
+    }
+}
+
+#[cfg(test)]
+mod pairs_tests {
+    use super::*;
+    use arrow_array::Int64Array;
+
+    #[test]
+    fn matching_pairs_skip_null_keys_and_keep_left_order() {
+        let batch = |name: &str, v: Vec<Option<i64>>| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![arrow_schema::Field::new(
+                    name,
+                    DataType::Int64,
+                    true,
+                )])),
+                vec![Arc::new(Int64Array::from(v)) as ArrayRef],
+            )
+            .unwrap()
+        };
+        let left = batch("k", vec![Some(1), None, Some(1)]);
+        let right = batch("k", vec![Some(1), Some(1), None]);
+        let join =
+            JoinSystem::new("l", "r", "o", JoinKind::Inner, vec![JoinKey::new("k", "k")]).unwrap();
+        let pairs = join.matching_pairs(&left, &right).unwrap();
+        assert_eq!(pairs.left, [0, 0, 2, 2]);
+        assert_eq!(pairs.right, [0, 1, 0, 1]);
     }
 }

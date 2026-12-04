@@ -90,6 +90,17 @@ impl<S: Source + 'static> Source for RetryingSource<S> {
     fn drain_corrupt(&mut self) -> Vec<crate::io::CorruptRecord> {
         self.inner.drain_corrupt()
     }
+
+    async fn seek(
+        &mut self,
+        target: &crate::io::SeekTarget,
+    ) -> Result<crate::io::SeekOutcome, SaciError> {
+        self.inner.seek(target).await
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        self.inner.position()
+    }
 }
 
 /// A [`Sink`] that retries failed [`write_batch`](Sink::write_batch) and

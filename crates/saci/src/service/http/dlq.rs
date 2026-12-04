@@ -230,6 +230,8 @@ workflow "plain" {
             lifecycle: None,
             dlq,
             lineage: None,
+            cluster: crate::service::ClusterSlot::default(),
+            cluster_control: false,
         }
     }
 

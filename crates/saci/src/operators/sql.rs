@@ -12,23 +12,37 @@
 //! [ORDER BY <expr> [ASC|DESC] [NULLS FIRST|NULLS LAST], ...]
 //! [LIMIT <n> [OFFSET <m>]]
 //! ```
+//!
+//! Each table needs its own alias. A bare integer in `ORDER BY` or `GROUP BY`
+//! is a position in the select list (`ORDER BY 2 DESC`). An `ON` condition
+//! needs at least one equality between the two sides; every other conjunct is
+//! a residual that decides which equal-key pairs match, for every join kind
+//! (an outer join null-extends a row whose pairs all fail it).
+//!
+//! A query is planned once per set of input schemas: the join keys, residuals,
+//! wildcard expansion, `ORDER BY` resolution and aggregate rewrite are done
+//! then, and each batch only runs the plan.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_select::filter::filter_record_batch;
+use arrow_select::take::take;
 use async_trait::async_trait;
 
 use crate::dataset::{Dataset, intern_component_name};
 use crate::error::{SaciError, SaciResult};
 use crate::system::{System, SystemMeta};
 
-use super::aggregate::{AggregateOp, AggregateSpec, aggregate_output_field};
+use super::aggregate::{AggregateOp, AggregateSpec};
 use super::deduplicate::DeduplicateSystem;
-use super::expr::{BinaryOp, Expr, ExprParser, ScalarFunc, ScalarValue, Token, UnaryOp, tokenize};
+use super::expr::{BinaryOp, Expr, ExprParser, ScalarValue, Token, null_as_false, tokenize};
 use super::group_by::GroupBySystem;
-use super::join::{JoinKey, JoinKind, JoinSystem};
+use super::join::{
+    JoinKey, JoinKind, JoinPairs, JoinSystem, materialize_join_pairs, pair_rows, semi_anti_rows,
+};
 use super::sort::{SortKey, SortSystem};
 
 /// Table reference in `FROM` or `JOIN`.
@@ -62,90 +76,18 @@ pub enum SqlSelectItem {
     /// `<expr> [AS <alias>]`
     Expr {
         /// Scalar or aggregate expression.
-        expr: SqlExpr,
+        expr: Expr,
         /// Output column name (inferred when omitted).
         alias: Option<String>,
-    },
-}
-
-/// Expression node extended with SQL aggregate calls for [`SqlQuery`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum SqlExpr {
-    /// Pure scalar expression.
-    Scalar(Expr),
-    /// Aggregate call such as `SUM(amount)` or `COUNT(*)`.
-    Aggregate {
-        /// Aggregate operation.
-        op: AggregateOp,
-        /// Input expression (`None` for `COUNT(*)`).
-        arg: Option<Box<Expr>>,
-    },
-    /// Unary operation (`NOT`, `-`, `IS NULL`, `IS NOT NULL`).
-    Unary {
-        /// Unary operator.
-        op: UnaryOp,
-        /// Operand expression.
-        expr: Box<SqlExpr>,
-    },
-    /// Binary combination of two SQL expressions (e.g. `SUM(a) / COUNT(*)`).
-    Binary {
-        /// Left sub-expression.
-        left: Box<SqlExpr>,
-        /// Binary operator.
-        op: BinaryOp,
-        /// Right sub-expression.
-        right: Box<SqlExpr>,
-    },
-    /// Explicit type cast (`CAST(expr AS type)` or `expr::type`).
-    Cast {
-        /// Expression being cast.
-        expr: Box<SqlExpr>,
-        /// Target Arrow data type.
-        data_type: DataType,
-    },
-    /// Built-in scalar function call wrapping SQL sub-expressions.
-    Call {
-        /// Scalar function.
-        func: ScalarFunc,
-        /// Argument expressions.
-        args: Vec<SqlExpr>,
-    },
-    /// Conditional `CASE [operand] WHEN cond THEN val ... [ELSE val] END`.
-    Case {
-        /// Optional switch operand.
-        operand: Option<Box<SqlExpr>>,
-        /// Ordered `(when, then)` pairs.
-        when_then: Vec<(SqlExpr, SqlExpr)>,
-        /// Optional fallback expression.
-        else_expr: Option<Box<SqlExpr>>,
-    },
-    /// `[NOT] IN (v1, v2, ...)` membership test.
-    InList {
-        /// Left-hand expression.
-        expr: Box<SqlExpr>,
-        /// Candidate expressions.
-        list: Vec<SqlExpr>,
-        /// `true` for `NOT IN`.
-        negated: bool,
-    },
-    /// `[NOT] BETWEEN low AND high` inclusive range check.
-    Between {
-        /// Tested expression.
-        expr: Box<SqlExpr>,
-        /// Lower bound expression.
-        low: Box<SqlExpr>,
-        /// Upper bound expression.
-        high: Box<SqlExpr>,
-        /// `true` for `NOT BETWEEN`.
-        negated: bool,
     },
 }
 
 /// Parsed SQL `ORDER BY` item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SqlOrderItem {
-    /// Ordering expression.
-    pub expr: SqlExpr,
+    /// Ordering expression (a position in the select list parses to the
+    /// column it names).
+    pub expr: Expr,
     /// `true` for ascending (`ASC`, default), `false` for `DESC`.
     pub ascending: bool,
     /// `Some(true)` for `NULLS FIRST`, `Some(false)` for `NULLS LAST`, `None` for Arrow default.
@@ -168,7 +110,7 @@ pub struct SqlQuery {
     /// `GROUP BY` expressions.
     pub group_by: Vec<Expr>,
     /// Optional `HAVING` predicate over grouped columns / aggregates.
-    pub having: Option<SqlExpr>,
+    pub having: Option<Expr>,
     /// `ORDER BY` specification.
     pub order_by: Vec<SqlOrderItem>,
     /// Optional `LIMIT`.
@@ -182,7 +124,9 @@ impl SqlQuery {
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] on syntax errors or unsupported clauses.
+    /// Returns [`SaciError::Configuration`] on syntax errors, unsupported
+    /// clauses, a repeated table alias, or an `ORDER BY`/`GROUP BY` position
+    /// outside the select list.
     pub fn parse(sql: &str) -> SaciResult<Self> {
         let tokens = tokenize(sql)?;
         let mut p = SqlParser::new(&tokens);
@@ -208,6 +152,11 @@ impl SqlQuery {
         out
     }
 
+    /// The `FROM` table, then each `JOIN` table.
+    fn tables(&self) -> impl Iterator<Item = &SqlTableRef> {
+        std::iter::once(&self.from).chain(self.joins.iter().map(|j| &j.table))
+    }
+
     fn is_grouped(&self) -> bool {
         !self.group_by.is_empty()
             || self.having.is_some()
@@ -215,142 +164,7 @@ impl SqlQuery {
                 SqlSelectItem::Expr { expr, .. } => expr.contains_aggregate(),
                 SqlSelectItem::Wildcard { .. } => false,
             })
-    }
-}
-
-impl SqlExpr {
-    fn contains_aggregate(&self) -> bool {
-        match self {
-            Self::Scalar(_) => false,
-            Self::Aggregate { .. } => true,
-            Self::Unary { expr, .. } | Self::Cast { expr, .. } => expr.contains_aggregate(),
-            Self::Binary { left, right, .. } => {
-                left.contains_aggregate() || right.contains_aggregate()
-            }
-            Self::Call { args, .. } => args.iter().any(Self::contains_aggregate),
-            Self::Case {
-                operand,
-                when_then,
-                else_expr,
-            } => {
-                operand.as_deref().is_some_and(Self::contains_aggregate)
-                    || when_then
-                        .iter()
-                        .any(|(w, t)| w.contains_aggregate() || t.contains_aggregate())
-                    || else_expr.as_deref().is_some_and(Self::contains_aggregate)
-            }
-            Self::InList { expr, list, .. } => {
-                expr.contains_aggregate() || list.iter().any(Self::contains_aggregate)
-            }
-            Self::Between {
-                expr, low, high, ..
-            } => expr.contains_aggregate() || low.contains_aggregate() || high.contains_aggregate(),
-        }
-    }
-
-    fn default_alias(&self) -> String {
-        match self {
-            Self::Scalar(e) => e.default_alias(),
-            Self::Aggregate { op, arg } => {
-                let col = arg
-                    .as_ref()
-                    .map_or_else(|| "all".to_string(), |e| e.default_alias());
-                AggregateSpec::new(col, op.clone()).output_name()
-            }
-            _ => "expr".to_string(),
-        }
-    }
-
-    fn to_pure_scalar(&self) -> SaciResult<Expr> {
-        self.map_to_expr(&mut |op, _arg| {
-            Err(SaciError::configuration(format!(
-                "aggregate function '{op:?}' cannot appear in this clause"
-            )))
-        })
-    }
-
-    fn map_to_expr<F>(&self, on_agg: &mut F) -> SaciResult<Expr>
-    where
-        F: FnMut(&AggregateOp, Option<&Expr>) -> SaciResult<Expr>,
-    {
-        match self {
-            Self::Scalar(e) => Ok(e.clone()),
-            Self::Aggregate { op, arg } => on_agg(op, arg.as_deref()),
-            Self::Unary { op, expr } => Ok(Expr::Unary {
-                op: *op,
-                expr: Box::new(expr.map_to_expr(on_agg)?),
-            }),
-            Self::Binary { left, op, right } => Ok(Expr::binary(
-                left.map_to_expr(on_agg)?,
-                *op,
-                right.map_to_expr(on_agg)?,
-            )),
-            Self::Cast { expr, data_type } => Ok(Expr::Cast {
-                expr: Box::new(expr.map_to_expr(on_agg)?),
-                data_type: data_type.clone(),
-            }),
-            Self::Call { func, args } => {
-                let mut out = Vec::with_capacity(args.len());
-                for a in args {
-                    out.push(a.map_to_expr(on_agg)?);
-                }
-                Ok(Expr::Call {
-                    func: *func,
-                    args: out,
-                })
-            }
-            Self::Case {
-                operand,
-                when_then,
-                else_expr,
-            } => {
-                let op = operand
-                    .as_deref()
-                    .map(|e| e.map_to_expr(on_agg))
-                    .transpose()?
-                    .map(Box::new);
-                let mut wt = Vec::with_capacity(when_then.len());
-                for (w, t) in when_then {
-                    wt.push((w.map_to_expr(on_agg)?, t.map_to_expr(on_agg)?));
-                }
-                let el = else_expr
-                    .as_deref()
-                    .map(|e| e.map_to_expr(on_agg))
-                    .transpose()?
-                    .map(Box::new);
-                Ok(Expr::Case {
-                    operand: op,
-                    when_then: wt,
-                    else_expr: el,
-                })
-            }
-            Self::InList {
-                expr,
-                list,
-                negated,
-            } => {
-                let mut out = Vec::with_capacity(list.len());
-                for item in list {
-                    out.push(item.map_to_expr(on_agg)?);
-                }
-                Ok(Expr::InList {
-                    expr: Box::new(expr.map_to_expr(on_agg)?),
-                    list: out,
-                    negated: *negated,
-                })
-            }
-            Self::Between {
-                expr,
-                low,
-                high,
-                negated,
-            } => Ok(Expr::Between {
-                expr: Box::new(expr.map_to_expr(on_agg)?),
-                low: Box::new(low.map_to_expr(on_agg)?),
-                high: Box::new(high.map_to_expr(on_agg)?),
-                negated: *negated,
-            }),
-        }
+            || self.order_by.iter().any(|o| o.expr.contains_aggregate())
     }
 }
 
@@ -361,6 +175,8 @@ pub struct SqlSystem {
     query: SqlQuery,
     reads: Vec<&'static str>,
     target_component: &'static str,
+    /// The plan for the last input schemas seen, shared by clones.
+    plan: Arc<Mutex<Option<Arc<SqlPlan>>>>,
 }
 
 impl SqlSystem {
@@ -381,6 +197,7 @@ impl SqlSystem {
             query,
             reads,
             target_component,
+            plan: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -409,7 +226,9 @@ impl SqlSystem {
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError`] if any referenced source schema or column is missing.
+    /// Returns [`SaciError`] if any referenced source schema or column is
+    /// missing, or the query does not plan against these schemas (an unknown
+    /// `ORDER BY` column, a column missing from `GROUP BY`, ...).
     pub fn infer_output_schema(&self, schemas: &[(&str, &Schema)]) -> SaciResult<SchemaRef> {
         let mut empty_batches = HashMap::with_capacity(schemas.len());
         for (name, schema) in schemas {
@@ -426,88 +245,53 @@ impl SqlSystem {
     /// Returns [`SaciError`] when any referenced component or column is missing or an
     /// expression/aggregate fails.
     pub fn execute_batches(&self, inputs: &HashMap<&str, RecordBatch>) -> SaciResult<RecordBatch> {
-        let base_raw = inputs
-            .get(self.query.from.component.as_str())
-            .ok_or_else(|| SaciError::component_not_registered(&self.query.from.component))?;
-
-        let (mut working, mut col_origins) = qualify_batch(base_raw, &self.query.from.alias);
-
-        for join in &self.query.joins {
-            let right_raw = inputs
-                .get(join.table.component.as_str())
-                .ok_or_else(|| SaciError::component_not_registered(&join.table.component))?;
-            let (right_q, right_origins) = qualify_batch(right_raw, &join.table.alias);
-
-            working = execute_sql_join(&working, &right_q, join, &col_origins)?;
-            if !matches!(join.kind, Some(JoinKind::Semi) | Some(JoinKind::Anti)) {
-                col_origins.extend(right_origins);
-            }
+        let mut batches: Vec<&RecordBatch> = Vec::with_capacity(1 + self.query.joins.len());
+        for table in self.query.tables() {
+            batches.push(
+                inputs
+                    .get(table.component.as_str())
+                    .ok_or_else(|| SaciError::component_not_registered(&table.component))?,
+            );
         }
+        let schemas: Vec<SchemaRef> = batches.iter().map(|b| b.schema()).collect();
+        self.plan_for(&schemas)?.run(&batches)
+    }
 
-        // WHERE
-        if let Some(ref pred) = self.query.where_clause {
-            let rewritten = qualify_expr_refs(pred, &col_origins)?;
-            let mask = rewritten.evaluate_predicate(&working)?;
-            working = arrow_select::filter::filter_record_batch(&working, &mask)
-                .map_err(|e| SaciError::generic(format!("SQL WHERE filter: {e}")))?;
-        }
-
-        // GROUP BY + aggregates or plain SELECT
-        let is_grouped = self.query.is_grouped();
-        let pre_project_working = if !is_grouped && !self.query.order_by.is_empty() {
-            Some(working.clone())
-        } else {
-            None
-        };
-        let (projected, _out_origins) = if is_grouped {
-            execute_grouped_select(&self.query, &working, &col_origins)?
-        } else {
-            execute_flat_select(&self.query, &working, &col_origins)?
-        };
-
-        working = projected;
-
-        // DISTINCT
-        if self.query.distinct {
-            let all_cols: Vec<String> = working
-                .schema_ref()
-                .fields()
+    /// The plan for `schemas`, built on first use and again whenever they change.
+    fn plan_for(&self, schemas: &[SchemaRef]) -> SaciResult<Arc<SqlPlan>> {
+        let cached = self
+            .plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(plan) = cached
+            && plan.schemas.len() == schemas.len()
+            && plan
+                .schemas
                 .iter()
-                .map(|f| f.name().clone())
-                .collect();
-            let dedup = DeduplicateSystem::in_place("_sql", all_cols)?.stateful(false);
-            working = dedup.deduplicate_batch_stateless(&working)?;
+                .zip(schemas)
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+        {
+            return Ok(plan);
         }
+        let plan = Arc::new(SqlPlan::build(&self.query, schemas)?);
+        *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&plan));
+        Ok(plan)
+    }
 
-        // ORDER BY (grouped queries were already sorted inside execute_grouped_select)
-        if !is_grouped && !self.query.order_by.is_empty() {
-            working = execute_order_by(
-                &self.query.order_by,
-                &working,
-                pre_project_working.as_ref(),
-                &col_origins,
-            )?;
-        }
-
-        // OFFSET / LIMIT
-        if self.query.offset > 0 || self.query.limit.is_some() {
-            let n = working.num_rows();
-            let offset = self.query.offset.min(n);
-            let avail = n - offset;
-            let take_len = self.query.limit.map_or(avail, |l| l.min(avail));
-            working = working.slice(offset, take_len);
-        }
-
-        Ok(working)
+    #[cfg(test)]
+    fn cached_plan(&self) -> Option<Arc<SqlPlan>> {
+        self.plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
-        let mut owned: Vec<(&'static str, RecordBatch)> = Vec::with_capacity(self.reads.len());
+        let mut inputs: HashMap<&str, RecordBatch> = HashMap::with_capacity(self.reads.len());
         for &comp in &self.reads {
-            owned.push((comp, data.batch_named(comp)?.clone()));
+            inputs.insert(comp, data.batch_named(comp)?.clone());
         }
-        let inputs: HashMap<&str, RecordBatch> =
-            owned.iter().map(|(k, b)| (*k, b.clone())).collect();
         let out = self.execute_batches(&inputs)?;
         data.put_batch_named(self.target_component, out)
     }
@@ -533,9 +317,11 @@ impl System for SqlSystem {
 }
 
 // ---------------------------------------------------------------------------
-// Query execution helpers
+// Plan
 // ---------------------------------------------------------------------------
 
+/// A column of a qualified input: its internal name (`alias.col#idx`, unique
+/// across the query), the table alias and the column's own name.
 #[derive(Debug, Clone)]
 struct ColumnOrigin {
     internal_name: String,
@@ -543,10 +329,11 @@ struct ColumnOrigin {
     bare_name: String,
 }
 
-fn qualify_batch(batch: &RecordBatch, qualifier: &str) -> (RecordBatch, Vec<ColumnOrigin>) {
-    let mut fields = Vec::with_capacity(batch.num_columns());
-    let mut origins = Vec::with_capacity(batch.num_columns());
-    for (idx, f) in batch.schema_ref().fields().iter().enumerate() {
+/// `schema` with every field renamed `alias.name#idx` and made nullable.
+fn qualify_schema(schema: &Schema, qualifier: &str) -> (SchemaRef, Vec<ColumnOrigin>) {
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut origins = Vec::with_capacity(schema.fields().len());
+    for (idx, f) in schema.fields().iter().enumerate() {
         let internal = format!("{qualifier}.{}#{idx}", f.name());
         fields.push(Field::new(&internal, f.data_type().clone(), true));
         origins.push(ColumnOrigin {
@@ -555,217 +342,38 @@ fn qualify_batch(batch: &RecordBatch, qualifier: &str) -> (RecordBatch, Vec<Colu
             bare_name: f.name().clone(),
         });
     }
-    let schema = Arc::new(Schema::new(fields));
-    let out = RecordBatch::try_new(schema, batch.columns().to_vec())
-        .unwrap_or_else(|_| RecordBatch::new_empty(Arc::new(Schema::empty())));
-    (out, origins)
+    (Arc::new(Schema::new(fields)), origins)
 }
 
 fn resolve_origin<'a>(origins: &'a [ColumnOrigin], ref_name: &str) -> SaciResult<&'a str> {
     if let Some((q, bare)) = ref_name.split_once('.') {
-        let matches: Vec<&ColumnOrigin> = origins
+        let mut matches = origins
             .iter()
-            .filter(|o| o.qualifier == q && o.bare_name == bare)
-            .collect();
-        if matches.len() == 1 {
-            return Ok(matches[0].internal_name.as_str());
-        }
-        if matches.is_empty() {
-            return Err(SaciError::field_not_found("SqlSystem", ref_name));
-        }
-        return Err(SaciError::configuration(format!(
-            "ambiguous column '{ref_name}'"
-        )));
+            .filter(|o| o.qualifier == q && o.bare_name == bare);
+        return match (matches.next(), matches.next()) {
+            (Some(o), None) => Ok(o.internal_name.as_str()),
+            (None, _) => Err(SaciError::field_not_found("SqlSystem", ref_name)),
+            _ => Err(SaciError::configuration(format!(
+                "ambiguous column '{ref_name}'"
+            ))),
+        };
     }
-    let matches: Vec<&ColumnOrigin> = origins.iter().filter(|o| o.bare_name == ref_name).collect();
-    if matches.len() == 1 {
-        return Ok(matches[0].internal_name.as_str());
-    }
-    if matches.is_empty() {
-        return Err(SaciError::field_not_found("SqlSystem", ref_name));
-    }
-    Err(SaciError::configuration(format!(
-        "ambiguous column '{ref_name}' (qualify with table alias)"
-    )))
-}
-
-fn qualify_expr_refs(expr: &Expr, origins: &[ColumnOrigin]) -> SaciResult<Expr> {
-    match expr {
-        Expr::Column(name) => Ok(Expr::Column(resolve_origin(origins, name)?.to_string())),
-        Expr::Literal(v) => Ok(Expr::Literal(v.clone())),
-        Expr::Binary { left, op, right } => Ok(Expr::Binary {
-            left: Box::new(qualify_expr_refs(left, origins)?),
-            op: *op,
-            right: Box::new(qualify_expr_refs(right, origins)?),
-        }),
-        Expr::Unary { op, expr } => Ok(Expr::Unary {
-            op: *op,
-            expr: Box::new(qualify_expr_refs(expr, origins)?),
-        }),
-        Expr::Cast { expr, data_type } => Ok(Expr::Cast {
-            expr: Box::new(qualify_expr_refs(expr, origins)?),
-            data_type: data_type.clone(),
-        }),
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            let op = operand
-                .as_deref()
-                .map(|e| qualify_expr_refs(e, origins))
-                .transpose()?
-                .map(Box::new);
-            let mut wt = Vec::with_capacity(when_then.len());
-            for (w, t) in when_then {
-                wt.push((
-                    qualify_expr_refs(w, origins)?,
-                    qualify_expr_refs(t, origins)?,
-                ));
-            }
-            let el = else_expr
-                .as_deref()
-                .map(|e| qualify_expr_refs(e, origins))
-                .transpose()?
-                .map(Box::new);
-            Ok(Expr::Case {
-                operand: op,
-                when_then: wt,
-                else_expr: el,
-            })
-        }
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => {
-            let mut q_list = Vec::with_capacity(list.len());
-            for item in list {
-                q_list.push(qualify_expr_refs(item, origins)?);
-            }
-            Ok(Expr::InList {
-                expr: Box::new(qualify_expr_refs(expr, origins)?),
-                list: q_list,
-                negated: *negated,
-            })
-        }
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => Ok(Expr::Between {
-            expr: Box::new(qualify_expr_refs(expr, origins)?),
-            low: Box::new(qualify_expr_refs(low, origins)?),
-            high: Box::new(qualify_expr_refs(high, origins)?),
-            negated: *negated,
-        }),
-        Expr::Call { func, args } => {
-            let mut q_args = Vec::with_capacity(args.len());
-            for a in args {
-                q_args.push(qualify_expr_refs(a, origins)?);
-            }
-            Ok(Expr::Call {
-                func: *func,
-                args: q_args,
-            })
-        }
+    let mut matches = origins.iter().filter(|o| o.bare_name == ref_name);
+    match (matches.next(), matches.next()) {
+        (Some(o), None) => Ok(o.internal_name.as_str()),
+        (None, _) => Err(SaciError::field_not_found("SqlSystem", ref_name)),
+        _ => Err(SaciError::configuration(format!(
+            "ambiguous column '{ref_name}' (qualify with table alias)"
+        ))),
     }
 }
 
-fn execute_sql_join(
-    left: &RecordBatch,
-    right: &RecordBatch,
-    clause: &SqlJoinClause,
-    left_origins: &[ColumnOrigin],
-) -> SaciResult<RecordBatch> {
-    let right_origins: Vec<ColumnOrigin> = right
-        .schema_ref()
-        .fields()
-        .iter()
-        .map(|f| ColumnOrigin {
-            internal_name: f.name().clone(),
-            qualifier: clause.table.alias.clone(),
-            bare_name: f
-                .name()
-                .split_once('.')
-                .and_then(|(_, rest)| rest.rsplit_once('#').map(|(b, _)| b.to_string()))
-                .unwrap_or_else(|| f.name().clone()),
-        })
-        .collect();
-
-    let combined_origins: Vec<ColumnOrigin> = left_origins
-        .iter()
-        .cloned()
-        .chain(right_origins.iter().cloned())
-        .collect();
-
-    // Cross join (no ON clause)
-    let Some(kind) = clause.kind else {
-        return cross_join_batches(left, right);
-    };
-
-    let on_expr = clause.on.as_ref().ok_or_else(|| {
-        SaciError::configuration(format!("{kind:?} JOIN requires an ON condition"))
-    })?;
-
-    let mut conjuncts = Vec::new();
-    split_conjuncts(on_expr, &mut conjuncts);
-
-    let left_set: HashSet<&str> = left_origins
-        .iter()
-        .map(|o| o.internal_name.as_str())
-        .collect();
-    let right_set: HashSet<&str> = right_origins
-        .iter()
-        .map(|o| o.internal_name.as_str())
-        .collect();
-
-    let mut keys = Vec::new();
-    let mut residual = Vec::new();
-
-    for c in conjuncts {
-        if let Expr::Binary {
-            left: l,
-            op: BinaryOp::Eq,
-            right: r,
-        } = c
-            && let (Expr::Column(ln), Expr::Column(rn)) = (l.as_ref(), r.as_ref())
-        {
-            let li = resolve_origin(&combined_origins, ln)?;
-            let ri = resolve_origin(&combined_origins, rn)?;
-            if left_set.contains(li) && right_set.contains(ri) {
-                keys.push(JoinKey::new(li, ri));
-                continue;
-            }
-            if left_set.contains(ri) && right_set.contains(li) {
-                keys.push(JoinKey::new(ri, li));
-                continue;
-            }
-        }
-        residual.push(qualify_expr_refs(c, &combined_origins)?);
+/// `expr` with every column reference replaced by its internal name.
+fn qualify_expr(expr: &Expr, origins: &[ColumnOrigin]) -> SaciResult<Expr> {
+    if let Expr::Column(name) = expr {
+        return Ok(Expr::Column(resolve_origin(origins, name)?.to_string()));
     }
-
-    if keys.is_empty() {
-        return Err(SaciError::configuration(
-            "SQL JOIN ON condition must contain at least one equality key across left and right inputs",
-        ));
-    }
-
-    let join = JoinSystem::new("_l", "_r", "_out", kind, keys)?;
-    let mut joined = join.join_batches(left, right)?;
-
-    if !residual.is_empty() && !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-        let mut combined_pred = residual.remove(0);
-        for next in residual {
-            combined_pred = Expr::binary(combined_pred, BinaryOp::And, next);
-        }
-        let mask = combined_pred.evaluate_predicate(&joined)?;
-        joined = arrow_select::filter::filter_record_batch(&joined, &mask)
-            .map_err(|e| SaciError::generic(format!("SQL JOIN ON residual filter: {e}")))?;
-    }
-
-    Ok(joined)
+    expr.try_map_children(&mut |child| qualify_expr(child, origins))
 }
 
 fn split_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -782,25 +390,243 @@ fn split_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn cross_join_batches(left: &RecordBatch, right: &RecordBatch) -> SaciResult<RecordBatch> {
-    let mut fields: Vec<Field> = left
-        .schema_ref()
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    fields.extend(
-        right
-            .schema_ref()
-            .fields()
+fn with_rows(batch_rows: usize) -> RecordBatchOptions {
+    RecordBatchOptions::new().with_row_count(Some(batch_rows))
+}
+
+/// The `ON` conjuncts that are not key equalities, with the columns they read.
+#[derive(Debug)]
+struct Residual {
+    expr: Expr,
+    /// `(from the left input, column index)` for each column `expr` reads.
+    cols: Vec<(bool, usize)>,
+    /// The narrow schema over `cols`.
+    schema: SchemaRef,
+}
+
+impl Residual {
+    fn build(expr: Expr, left: &Schema, right: &Schema) -> SaciResult<Self> {
+        let mut cols = Vec::new();
+        let mut fields = Vec::new();
+        for name in expr.referenced_columns() {
+            if let Ok(idx) = left.index_of(&name) {
+                cols.push((true, idx));
+                fields.push(left.field(idx).clone());
+            } else if let Ok(idx) = right.index_of(&name) {
+                cols.push((false, idx));
+                fields.push(right.field(idx).clone());
+            } else {
+                return Err(SaciError::field_not_found("SqlSystem", &name));
+            }
+        }
+        Ok(Self {
+            expr,
+            cols,
+            schema: Arc::new(Schema::new(fields)),
+        })
+    }
+
+    /// The pairs of `pairs` the residual accepts; a NULL result rejects.
+    fn retain(
+        &self,
+        left: &RecordBatch,
+        right: &RecordBatch,
+        pairs: JoinPairs,
+    ) -> SaciResult<JoinPairs> {
+        if pairs.left.is_empty() {
+            return Ok(pairs);
+        }
+        let left_rows = UInt32Array::from(pairs.left.clone());
+        let right_rows = UInt32Array::from(pairs.right.clone());
+        let mut cols = Vec::with_capacity(self.cols.len());
+        for &(from_left, idx) in &self.cols {
+            let (source, rows) = if from_left {
+                (left, &left_rows)
+            } else {
+                (right, &right_rows)
+            };
+            cols.push(
+                take(source.column(idx).as_ref(), rows, None)
+                    .map_err(|e| SaciError::generic(format!("SQL JOIN residual take: {e}")))?,
+            );
+        }
+        let narrow = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            cols,
+            &with_rows(pairs.left.len()),
+        )
+        .map_err(|e| SaciError::generic(format!("SQL JOIN residual batch: {e}")))?;
+        let mask = null_as_false(&self.expr.evaluate_predicate(&narrow)?);
+        let mut kept = JoinPairs::default();
+        for i in 0..mask.len() {
+            if mask.value(i) {
+                kept.left.push(pairs.left[i]);
+                kept.right.push(pairs.right[i]);
+            }
+        }
+        Ok(kept)
+    }
+}
+
+#[derive(Debug)]
+enum JoinStep {
+    Cross {
+        out_schema: SchemaRef,
+    },
+    Keyed {
+        kind: JoinKind,
+        join: JoinSystem,
+        out_schema: SchemaRef,
+        residual: Option<Residual>,
+    },
+}
+
+impl JoinStep {
+    /// Plans `clause` over the left side so far and the right table.
+    fn build(
+        clause: &SqlJoinClause,
+        left_schema: &SchemaRef,
+        left_origins: &[ColumnOrigin],
+        right_schema: &SchemaRef,
+        right_origins: &[ColumnOrigin],
+    ) -> SaciResult<Self> {
+        let Some(kind) = clause.kind else {
+            let fields: Vec<Field> = left_schema
+                .fields()
+                .iter()
+                .chain(right_schema.fields())
+                .map(|f| f.as_ref().clone())
+                .collect();
+            return Ok(Self::Cross {
+                out_schema: Arc::new(Schema::new(fields)),
+            });
+        };
+        let on_expr = clause.on.as_ref().ok_or_else(|| {
+            SaciError::configuration(format!("{kind:?} JOIN requires an ON condition"))
+        })?;
+
+        let combined: Vec<ColumnOrigin> =
+            left_origins.iter().chain(right_origins).cloned().collect();
+        let left_set: HashSet<&str> = left_origins
             .iter()
-            .map(|f| f.as_ref().clone()),
-    );
-    let schema = Arc::new(Schema::new(fields));
+            .map(|o| o.internal_name.as_str())
+            .collect();
+        let right_set: HashSet<&str> = right_origins
+            .iter()
+            .map(|o| o.internal_name.as_str())
+            .collect();
+
+        let mut conjuncts = Vec::new();
+        split_conjuncts(on_expr, &mut conjuncts);
+        let mut keys = Vec::new();
+        let mut residual: Vec<Expr> = Vec::new();
+        for c in conjuncts {
+            if let Expr::Binary {
+                left: l,
+                op: BinaryOp::Eq,
+                right: r,
+            } = c
+                && let (Expr::Column(ln), Expr::Column(rn)) = (l.as_ref(), r.as_ref())
+            {
+                let li = resolve_origin(&combined, ln)?;
+                let ri = resolve_origin(&combined, rn)?;
+                if left_set.contains(li) && right_set.contains(ri) {
+                    keys.push(JoinKey::new(li, ri));
+                    continue;
+                }
+                if left_set.contains(ri) && right_set.contains(li) {
+                    keys.push(JoinKey::new(ri, li));
+                    continue;
+                }
+            }
+            residual.push(qualify_expr(c, &combined)?);
+        }
+        if keys.is_empty() {
+            return Err(SaciError::configuration(
+                "SQL JOIN ON condition must contain at least one equality key across left and right inputs",
+            ));
+        }
+
+        let join = JoinSystem::new("_l", "_r", "_out", kind, keys)?;
+        let out_schema = join.output_schema(left_schema, right_schema)?;
+        let residual = residual
+            .into_iter()
+            .reduce(|acc, next| Expr::binary(acc, BinaryOp::And, next))
+            .map(|expr| Residual::build(expr, left_schema, right_schema))
+            .transpose()?;
+        Ok(Self::Keyed {
+            kind,
+            join,
+            out_schema,
+            residual,
+        })
+    }
+
+    /// Whether the right table's columns stay visible after this join.
+    fn exposes_right(&self) -> bool {
+        !matches!(
+            self,
+            Self::Keyed {
+                kind: JoinKind::Semi | JoinKind::Anti,
+                ..
+            }
+        )
+    }
+
+    fn out_schema(&self) -> &SchemaRef {
+        match self {
+            Self::Cross { out_schema } | Self::Keyed { out_schema, .. } => out_schema,
+        }
+    }
+
+    fn run(&self, left: &RecordBatch, right: &RecordBatch) -> SaciResult<RecordBatch> {
+        match self {
+            Self::Cross { out_schema } => cross_join_batches(left, right, out_schema),
+            Self::Keyed {
+                kind,
+                join,
+                out_schema,
+                residual,
+            } => {
+                let mut pairs = join.matching_pairs(left, right)?;
+                if let Some(residual) = residual {
+                    pairs = residual.retain(left, right, pairs)?;
+                }
+                if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    let keep = UInt32Array::from(semi_anti_rows(*kind, left.num_rows(), &pairs));
+                    let cols = left
+                        .columns()
+                        .iter()
+                        .map(|c| {
+                            take(c.as_ref(), &keep, None).map_err(|e| {
+                                SaciError::generic(format!("SQL semi/anti join take: {e}"))
+                            })
+                        })
+                        .collect::<SaciResult<Vec<_>>>()?;
+                    RecordBatch::try_new_with_options(
+                        out_schema.clone(),
+                        cols,
+                        &with_rows(keep.len()),
+                    )
+                    .map_err(|e| SaciError::generic(format!("SQL semi/anti join batch: {e}")))
+                } else {
+                    let rows = pair_rows(*kind, left.num_rows(), right.num_rows(), &pairs);
+                    materialize_join_pairs(left, right, out_schema, &rows)
+                }
+            }
+        }
+    }
+}
+
+fn cross_join_batches(
+    left: &RecordBatch,
+    right: &RecordBatch,
+    schema: &SchemaRef,
+) -> SaciResult<RecordBatch> {
     let ln = left.num_rows();
     let rn = right.num_rows();
     if ln == 0 || rn == 0 {
-        return Ok(RecordBatch::new_empty(schema));
+        return Ok(RecordBatch::new_empty(schema.clone()));
     }
 
     let mut l_indices = Vec::with_capacity(ln * rn);
@@ -811,237 +637,231 @@ fn cross_join_batches(left: &RecordBatch, right: &RecordBatch) -> SaciResult<Rec
             r_indices.push(ri as u32);
         }
     }
-    let l_idx = arrow_array::UInt32Array::from(l_indices);
-    let r_idx = arrow_array::UInt32Array::from(r_indices);
+    let l_idx = UInt32Array::from(l_indices);
+    let r_idx = UInt32Array::from(r_indices);
 
     let mut cols = Vec::with_capacity(schema.fields().len());
     for c in left.columns() {
         cols.push(
-            arrow_select::take::take(c.as_ref(), &l_idx, None)
+            take(c.as_ref(), &l_idx, None)
                 .map_err(|e| SaciError::generic(format!("CROSS JOIN left take: {e}")))?,
         );
     }
     for c in right.columns() {
         cols.push(
-            arrow_select::take::take(c.as_ref(), &r_idx, None)
+            take(c.as_ref(), &r_idx, None)
                 .map_err(|e| SaciError::generic(format!("CROSS JOIN right take: {e}")))?,
         );
     }
-    RecordBatch::try_new(schema, cols)
+    RecordBatch::try_new_with_options(schema.clone(), cols, &with_rows(ln * rn))
         .map_err(|e| SaciError::generic(format!("CROSS JOIN batch: {e}")))
 }
 
-fn execute_flat_select(
-    query: &SqlQuery,
-    working: &RecordBatch,
-    origins: &[ColumnOrigin],
-) -> SaciResult<(RecordBatch, Vec<ColumnOrigin>)> {
-    let mut fields = Vec::new();
-    let mut cols = Vec::new();
-    let mut used_names = HashSet::new();
-    let mut out_origins = Vec::new();
-
-    for item in &query.select {
-        match item {
-            SqlSelectItem::Wildcard { qualifier } => {
-                let mut any = false;
-                for (idx, origin) in origins.iter().enumerate() {
-                    if let Some(q) = qualifier
-                        && origin.qualifier != *q
-                    {
-                        continue;
-                    }
-                    any = true;
-                    let mut out_name = origin.bare_name.clone();
-                    if !used_names.insert(out_name.clone()) {
-                        out_name = format!("{}.{}", origin.qualifier, origin.bare_name);
-                        used_names.insert(out_name.clone());
-                    }
-                    fields.push(Field::new(
-                        &out_name,
-                        working.column(idx).data_type().clone(),
-                        true,
-                    ));
-                    cols.push(working.column(idx).clone());
-                    out_origins.push(ColumnOrigin {
-                        internal_name: out_name,
-                        qualifier: origin.qualifier.clone(),
-                        bare_name: origin.bare_name.clone(),
-                    });
-                }
-                if !any && let Some(q) = qualifier {
-                    return Err(SaciError::configuration(format!(
-                        "unknown qualifier '{q}' in SELECT {q}.*"
-                    )));
-                }
-            }
-            SqlSelectItem::Expr { expr, alias } => {
-                let scalar = expr.to_pure_scalar()?;
-                let name = alias.clone().unwrap_or_else(|| scalar.default_alias());
-                if !used_names.insert(name.clone()) {
-                    return Err(SaciError::configuration(format!(
-                        "duplicate SELECT output column '{name}'"
-                    )));
-                }
-                let q_expr = qualify_expr_refs(&scalar, origins)?;
-                let arr = q_expr.evaluate(working)?;
-                fields.push(Field::new(&name, arr.data_type().clone(), true));
-                cols.push(arr);
-                out_origins.push(ColumnOrigin {
-                    internal_name: name.clone(),
-                    qualifier: String::new(),
-                    bare_name: name,
-                });
-            }
-        }
-    }
-
-    let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(schema, cols)
-        .map_err(|e| SaciError::generic(format!("SQL projection batch: {e}")))?;
-    Ok((batch, out_origins))
+/// How one output column of a flat (ungrouped) query is produced.
+#[derive(Debug)]
+enum FlatSource {
+    /// An input column, by index into the joined batch.
+    Column(usize),
+    /// An expression over the joined batch.
+    Computed(Expr),
 }
 
-fn execute_grouped_select(
-    query: &SqlQuery,
-    working: &RecordBatch,
-    origins: &[ColumnOrigin],
-) -> SaciResult<(RecordBatch, Vec<ColumnOrigin>)> {
-    let mut pre_fields: Vec<Field> = working
+#[derive(Debug)]
+struct FlatItem {
+    name: String,
+    source: FlatSource,
+    /// The qualified expression this item computes, to match `ORDER BY` against.
+    qualified: Expr,
+}
+
+/// What one `ORDER BY` key sorts by.
+#[derive(Debug)]
+enum OrderKey {
+    /// An output column.
+    Output(usize),
+    /// An expression over the projected columns' names (an alias used inside
+    /// an expression).
+    Projected(Expr),
+    /// An expression over the pre-projection (joined, filtered) batch.
+    Pre(Expr),
+}
+
+#[derive(Debug)]
+struct OrderPlan {
+    keys: Vec<OrderKey>,
+    sort: SortSystem,
+}
+
+fn build_sort(items: impl Iterator<Item = (bool, Option<bool>)>) -> SaciResult<SortSystem> {
+    let keys: Vec<SortKey> = items
+        .enumerate()
+        .map(|(idx, (ascending, nulls_first))| {
+            let name = format!("__sql_ord_{idx}");
+            let key = if ascending {
+                SortKey::asc(&name)
+            } else {
+                SortKey::desc(&name)
+            };
+            match nulls_first {
+                Some(nf) => key.nulls_first(nf),
+                None => key,
+            }
+        })
+        .collect();
+    SortSystem::in_place("_s", keys)
+}
+
+/// Sorts `batch` by `keys` (one array per sort key), dropping the key columns
+/// again. The keys are computed before the one-row shortcut so an invalid key
+/// is an error whatever the row count.
+fn sort_with_keys(
+    sort: &SortSystem,
+    batch: &RecordBatch,
+    keys: Vec<ArrayRef>,
+) -> SaciResult<RecordBatch> {
+    if batch.num_rows() <= 1 {
+        return Ok(batch.clone());
+    }
+    let kept = batch.num_columns();
+    let mut fields: Vec<Field> = batch
         .schema_ref()
         .fields()
         .iter()
         .map(|f| f.as_ref().clone())
         .collect();
-    let mut pre_cols: Vec<ArrayRef> = working.columns().to_vec();
-
-    // Materialize GROUP BY expressions into synthetic columns.
-    let mut group_col_names = Vec::with_capacity(query.group_by.len());
-    let mut group_expr_map: Vec<(Expr, String)> = Vec::with_capacity(query.group_by.len());
-
-    for (i, g_expr) in query.group_by.iter().enumerate() {
-        let q_expr = qualify_expr_refs(g_expr, origins)?;
-        let col_name = format!("__sql_grp_{i}");
-        let arr = q_expr.evaluate(working)?;
-        pre_fields.push(Field::new(&col_name, arr.data_type().clone(), true));
-        pre_cols.push(arr);
-        group_col_names.push(col_name.clone());
-        group_expr_map.push((q_expr, col_name));
-    }
-
-    // Extract aggregate specs from SELECT, HAVING, ORDER BY.
-    let mut agg_specs: Vec<AggregateSpec> = Vec::new();
-    let mut agg_counter = 0usize;
-
-    let mut rewrite = |sql_expr: &SqlExpr| -> SaciResult<Expr> {
-        rewrite_sql_expr_for_grouped(
-            sql_expr,
-            origins,
-            &group_expr_map,
-            working,
-            &mut pre_fields,
-            &mut pre_cols,
-            &mut agg_specs,
-            &mut agg_counter,
-        )
-    };
-
-    let mut select_rewritten = Vec::with_capacity(query.select.len());
-    for item in &query.select {
-        match item {
-            SqlSelectItem::Wildcard { .. } => {
-                return Err(SaciError::configuration(
-                    "SELECT * cannot be combined with GROUP BY or aggregate functions",
-                ));
-            }
-            SqlSelectItem::Expr { expr, alias } => {
-                let re = rewrite(expr)?;
-                let name = alias.clone().unwrap_or_else(|| expr.default_alias());
-                select_rewritten.push((name, re));
-            }
-        }
-    }
-
-    let having_rewritten = query.having.as_ref().map(&mut rewrite).transpose()?;
-    let mut order_rewritten = Vec::with_capacity(query.order_by.len());
-    for ord in &query.order_by {
-        let resolved = if let SqlExpr::Scalar(Expr::Column(col_name)) = &ord.expr
-            && let Some((_, aliased_expr)) =
-                select_rewritten.iter().find(|(alias, _)| alias == col_name)
-        {
-            aliased_expr.clone()
-        } else {
-            rewrite(&ord.expr)?
-        };
-        order_rewritten.push((resolved, ord.ascending, ord.nulls_first));
-    }
-
-    // GroupBySystem requires at least one AggregateSpec; add a dummy CountAll if query
-    // had only GROUP BY columns (e.g. `SELECT region FROM orders GROUP BY region`).
-    if agg_specs.is_empty() {
-        agg_specs.push(AggregateSpec::count_all().alias("__sql_dummy_cnt"));
-    }
-
-    let pre_batch = RecordBatch::try_new(Arc::new(Schema::new(pre_fields)), pre_cols)
-        .map_err(|e| SaciError::generic(format!("SQL pre-group batch: {e}")))?;
-
-    let group_sys = GroupBySystem::new("_pre", "_grp", &group_col_names, agg_specs)?;
-    let mut grouped = group_sys.execute_batch(&pre_batch)?;
-
-    if let Some(having_expr) = having_rewritten
-        && grouped.num_rows() > 0
-    {
-        let mask = having_expr.evaluate_predicate(&grouped)?;
-        grouped = arrow_select::filter::filter_record_batch(&grouped, &mask)
-            .map_err(|e| SaciError::generic(format!("SQL HAVING: {e}")))?;
-    }
-
-    // Apply ORDER BY before dropping hidden grouped columns so `ORDER BY SUM(amount)` works even if unprojected!
-    if !order_rewritten.is_empty() {
-        grouped = sort_batch_by_exprs(&grouped, &order_rewritten)?;
-    }
-
-    let mut fields = Vec::with_capacity(select_rewritten.len());
-    let mut cols = Vec::with_capacity(select_rewritten.len());
-    let mut used = HashSet::new();
-    let mut out_origins = Vec::with_capacity(select_rewritten.len());
-
-    for (name, expr) in select_rewritten {
-        if !used.insert(name.clone()) {
-            return Err(SaciError::configuration(format!(
-                "duplicate SELECT output column '{name}'"
-            )));
-        }
-        let arr = expr.evaluate(&grouped)?;
-        fields.push(Field::new(&name, arr.data_type().clone(), true));
+    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+    for (idx, arr) in keys.into_iter().enumerate() {
+        fields.push(Field::new(
+            format!("__sql_ord_{idx}"),
+            arr.data_type().clone(),
+            true,
+        ));
         cols.push(arr);
-        out_origins.push(ColumnOrigin {
-            internal_name: name.clone(),
-            qualifier: String::new(),
-            bare_name: name,
-        });
     }
-
-    let out = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
-        .map_err(|e| SaciError::generic(format!("SQL grouped select batch: {e}")))?;
-    Ok((out, out_origins))
+    let extended = RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        cols,
+        &with_rows(batch.num_rows()),
+    )
+    .map_err(|e| SaciError::generic(format!("SQL sort prepare: {e}")))?;
+    let sorted = sort.execute_batch(&extended)?;
+    let kept: Vec<usize> = (0..kept).collect();
+    sorted
+        .project(&kept)
+        .map_err(|e| SaciError::generic(format!("SQL sort finish: {e}")))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rewrite_sql_expr_for_grouped(
-    sql_expr: &SqlExpr,
-    origins: &[ColumnOrigin],
-    group_exprs: &[(Expr, String)],
-    pre_batch: &RecordBatch,
-    pre_fields: &mut Vec<Field>,
-    pre_cols: &mut Vec<ArrayRef>,
-    agg_specs: &mut Vec<AggregateSpec>,
-    agg_counter: &mut usize,
-) -> SaciResult<Expr> {
-    let raw = sql_expr.map_to_expr(&mut |op, arg| {
-        let alias = format!("__sql_agg_{}", *agg_counter);
-        *agg_counter += 1;
+impl OrderPlan {
+    fn apply(&self, projected: &RecordBatch, pre: &RecordBatch) -> SaciResult<RecordBatch> {
+        let mut keys = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            keys.push(match key {
+                OrderKey::Output(idx) => projected.column(*idx).clone(),
+                OrderKey::Projected(expr) => expr.evaluate(projected)?,
+                OrderKey::Pre(expr) => expr.evaluate(pre)?,
+            });
+        }
+        sort_with_keys(&self.sort, projected, keys)
+    }
 
+    /// Resolves `ORDER BY` of a flat query: an output column by name, an
+    /// expression equal to a select item, an alias used inside an expression,
+    /// or (without `DISTINCT`) an expression over the input columns.
+    fn build(
+        query: &SqlQuery,
+        items: &[FlatItem],
+        origins: &[ColumnOrigin],
+    ) -> SaciResult<Option<Self>> {
+        if query.order_by.is_empty() {
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(query.order_by.len());
+        for order in &query.order_by {
+            keys.push(Self::resolve_key(
+                &order.expr,
+                query.distinct,
+                items,
+                origins,
+            )?);
+        }
+        let sort = build_sort(query.order_by.iter().map(|o| (o.ascending, o.nulls_first)))?;
+        Ok(Some(Self { keys, sort }))
+    }
+
+    fn resolve_key(
+        expr: &Expr,
+        distinct: bool,
+        items: &[FlatItem],
+        origins: &[ColumnOrigin],
+    ) -> SaciResult<OrderKey> {
+        if let Expr::Column(name) = expr
+            && !name.contains('.')
+            && let Some(idx) = items.iter().position(|it| it.name == *name)
+        {
+            return Ok(OrderKey::Output(idx));
+        }
+        match qualify_expr(expr, origins) {
+            Ok(qualified) => {
+                if let Some(idx) = items.iter().position(|it| it.qualified == qualified) {
+                    Ok(OrderKey::Output(idx))
+                } else if distinct {
+                    Err(SaciError::configuration(
+                        "ORDER BY expression must appear in the select list with DISTINCT",
+                    ))
+                } else {
+                    Ok(OrderKey::Pre(qualified))
+                }
+            }
+            Err(err) => {
+                let over_outputs = expr
+                    .referenced_columns()
+                    .iter()
+                    .all(|c| items.iter().any(|it| it.name == *c));
+                if over_outputs {
+                    Ok(OrderKey::Projected(expr.clone()))
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// The aggregate rewrite of a grouped query's expressions.
+struct GroupRewriter<'a> {
+    origins: &'a [ColumnOrigin],
+    /// `GROUP BY` expressions (qualified) and the pre-group column holding each.
+    groups: &'a [(Expr, String)],
+    /// `(column, qualified argument)` for each aggregate input.
+    agg_inputs: Vec<(String, Expr)>,
+    specs: Vec<AggregateSpec>,
+}
+
+impl GroupRewriter<'_> {
+    /// `expr` over the grouped batch: an aggregate becomes its output column,
+    /// a `GROUP BY` expression its group column; any other column is an error.
+    fn rewrite(&mut self, expr: &Expr) -> SaciResult<Expr> {
+        if let Expr::Aggregate { op, arg } = expr {
+            return self.aggregate(op, arg.as_deref());
+        }
+        if !expr.contains_aggregate()
+            && let Ok(qualified) = qualify_expr(expr, self.origins)
+            && let Some((_, column)) = self.groups.iter().find(|(g, _)| *g == qualified)
+        {
+            return Ok(Expr::Column(column.clone()));
+        }
+        match expr {
+            Expr::Column(name) => Err(SaciError::configuration(format!(
+                "column '{name}' must appear in GROUP BY or be inside an aggregate function"
+            ))),
+            Expr::Literal(_) => Ok(expr.clone()),
+            other => other.try_map_children(&mut |child| self.rewrite(child)),
+        }
+    }
+
+    fn aggregate(&mut self, op: &AggregateOp, arg: Option<&Expr>) -> SaciResult<Expr> {
+        let n = self.specs.len();
+        let alias = format!("__sql_agg_{n}");
         let spec = match arg {
             None => {
                 if *op != AggregateOp::CountAll {
@@ -1052,232 +872,361 @@ fn rewrite_sql_expr_for_grouped(
                 AggregateSpec::count_all().alias(&alias)
             }
             Some(inner) => {
-                let q_inner = qualify_expr_refs(inner, origins)?;
-                let input_col = format!("__sql_agg_in_{}", *agg_counter);
-                let arr = q_inner.evaluate(pre_batch)?;
-                pre_fields.push(Field::new(&input_col, arr.data_type().clone(), true));
-                pre_cols.push(arr);
-                AggregateSpec::new(&input_col, op.clone()).alias(&alias)
+                let input = format!("__sql_agg_in_{n}");
+                self.agg_inputs
+                    .push((input.clone(), qualify_expr(inner, self.origins)?));
+                AggregateSpec::new(&input, op.clone()).alias(&alias)
             }
         };
         spec.validate()?;
-        let tmp_schema = Schema::new(pre_fields.clone());
-        let _ = aggregate_output_field(&spec, &tmp_schema)?;
-        agg_specs.push(spec);
-        // Synthetic placeholder column referencing the emitted aggregate column.
+        self.specs.push(spec);
         Ok(Expr::Column(alias))
-    })?;
-
-    rewrite_expr_against_groups(&raw, origins, group_exprs)
-}
-
-fn rewrite_expr_against_groups(
-    expr: &Expr,
-    origins: &[ColumnOrigin],
-    group_exprs: &[(Expr, String)],
-) -> SaciResult<Expr> {
-    if let Expr::Column(name) = expr
-        && name.starts_with("__sql_agg_")
-    {
-        return Ok(expr.clone());
-    }
-    if let Ok(q_expr) = qualify_expr_refs(expr, origins) {
-        for (g_expr, g_col) in group_exprs {
-            if *g_expr == q_expr {
-                return Ok(Expr::Column(g_col.clone()));
-            }
-        }
-    }
-    match expr {
-        Expr::Column(name) => Err(SaciError::configuration(format!(
-            "column '{name}' must appear in GROUP BY or be inside an aggregate function"
-        ))),
-        Expr::Literal(v) => Ok(Expr::Literal(v.clone())),
-        Expr::Binary { left, op, right } => Ok(Expr::Binary {
-            left: Box::new(rewrite_expr_against_groups(left, origins, group_exprs)?),
-            op: *op,
-            right: Box::new(rewrite_expr_against_groups(right, origins, group_exprs)?),
-        }),
-        Expr::Unary { op, expr } => Ok(Expr::Unary {
-            op: *op,
-            expr: Box::new(rewrite_expr_against_groups(expr, origins, group_exprs)?),
-        }),
-        Expr::Cast { expr, data_type } => Ok(Expr::Cast {
-            expr: Box::new(rewrite_expr_against_groups(expr, origins, group_exprs)?),
-            data_type: data_type.clone(),
-        }),
-        Expr::Call { func, args } => {
-            let mut out = Vec::with_capacity(args.len());
-            for a in args {
-                out.push(rewrite_expr_against_groups(a, origins, group_exprs)?);
-            }
-            Ok(Expr::Call {
-                func: *func,
-                args: out,
-            })
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            let op = operand
-                .as_deref()
-                .map(|e| rewrite_expr_against_groups(e, origins, group_exprs))
-                .transpose()?
-                .map(Box::new);
-            let mut wt = Vec::with_capacity(when_then.len());
-            for (w, t) in when_then {
-                wt.push((
-                    rewrite_expr_against_groups(w, origins, group_exprs)?,
-                    rewrite_expr_against_groups(t, origins, group_exprs)?,
-                ));
-            }
-            let el = else_expr
-                .as_deref()
-                .map(|e| rewrite_expr_against_groups(e, origins, group_exprs))
-                .transpose()?
-                .map(Box::new);
-            Ok(Expr::Case {
-                operand: op,
-                when_then: wt,
-                else_expr: el,
-            })
-        }
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => {
-            let mut out_list = Vec::with_capacity(list.len());
-            for i in list {
-                out_list.push(rewrite_expr_against_groups(i, origins, group_exprs)?);
-            }
-            Ok(Expr::InList {
-                expr: Box::new(rewrite_expr_against_groups(expr, origins, group_exprs)?),
-                list: out_list,
-                negated: *negated,
-            })
-        }
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => Ok(Expr::Between {
-            expr: Box::new(rewrite_expr_against_groups(expr, origins, group_exprs)?),
-            low: Box::new(rewrite_expr_against_groups(low, origins, group_exprs)?),
-            high: Box::new(rewrite_expr_against_groups(high, origins, group_exprs)?),
-            negated: *negated,
-        }),
     }
 }
 
-fn execute_order_by(
-    order_by: &[SqlOrderItem],
-    batch: &RecordBatch,
-    pre_project: Option<&RecordBatch>,
-    origins: &[ColumnOrigin],
-) -> SaciResult<RecordBatch> {
-    if batch.num_rows() <= 1 {
-        return Ok(batch.clone());
-    }
-    let orig_cols = batch.num_columns();
-    let mut fields: Vec<Field> = batch
-        .schema_ref()
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-    let mut sort_keys = Vec::with_capacity(order_by.len());
+#[derive(Debug)]
+struct GroupedPlan {
+    /// `(column, expression)` appended to the joined batch before grouping:
+    /// the `GROUP BY` keys, then the aggregate arguments.
+    pre_columns: Vec<(String, Expr)>,
+    group_by: GroupBySystem,
+    having: Option<Expr>,
+    order: Vec<Expr>,
+    sort: Option<SortSystem>,
+    select: Vec<(String, Expr)>,
+}
 
-    for (idx, item) in order_by.iter().enumerate() {
-        let e = item.expr.to_pure_scalar()?;
-        let arr = match e.evaluate(batch) {
-            Ok(a) => a,
-            Err(err) => {
-                if let Some(pre) = pre_project
-                    && pre.num_rows() == batch.num_rows()
-                {
-                    let qe = qualify_expr_refs(&e, origins)?;
-                    qe.evaluate(pre)?
-                } else {
-                    return Err(err);
+impl GroupedPlan {
+    fn build(query: &SqlQuery, origins: &[ColumnOrigin]) -> SaciResult<Self> {
+        let mut groups: Vec<(Expr, String)> = Vec::with_capacity(query.group_by.len());
+        let mut pre_columns: Vec<(String, Expr)> = Vec::new();
+        for (i, g) in query.group_by.iter().enumerate() {
+            let qualified = qualify_expr(g, origins)?;
+            let column = format!("__sql_grp_{i}");
+            pre_columns.push((column.clone(), qualified.clone()));
+            groups.push((qualified, column));
+        }
+        let group_columns: Vec<String> = groups.iter().map(|(_, c)| c.clone()).collect();
+
+        let mut rewriter = GroupRewriter {
+            origins,
+            groups: &groups,
+            agg_inputs: Vec::new(),
+            specs: Vec::new(),
+        };
+        let mut select = Vec::with_capacity(query.select.len());
+        let mut used = HashSet::new();
+        for item in &query.select {
+            match item {
+                SqlSelectItem::Wildcard { .. } => {
+                    return Err(SaciError::configuration(
+                        "SELECT * cannot be combined with GROUP BY or aggregate functions",
+                    ));
+                }
+                SqlSelectItem::Expr { expr, alias } => {
+                    let name = alias.clone().unwrap_or_else(|| expr.default_alias());
+                    if !used.insert(name.clone()) {
+                        return Err(SaciError::configuration(format!(
+                            "duplicate SELECT output column '{name}'"
+                        )));
+                    }
+                    select.push((name, rewriter.rewrite(expr)?));
                 }
             }
-        };
-        let key_name = format!("__sql_ord_{idx}");
-        fields.push(Field::new(&key_name, arr.data_type().clone(), true));
-        cols.push(arr);
-        let mut sk = if item.ascending {
-            SortKey::asc(&key_name)
-        } else {
-            SortKey::desc(&key_name)
-        };
-        if let Some(nf) = item.nulls_first {
-            sk = sk.nulls_first(nf);
         }
-        sort_keys.push(sk);
+        let having = query
+            .having
+            .as_ref()
+            .map(|h| rewriter.rewrite(h))
+            .transpose()?;
+        let mut order = Vec::with_capacity(query.order_by.len());
+        for item in &query.order_by {
+            let aliased = match &item.expr {
+                Expr::Column(name) => select.iter().find(|(alias, _)| alias == name),
+                _ => None,
+            };
+            order.push(match aliased {
+                Some((_, expr)) => expr.clone(),
+                None => rewriter.rewrite(&item.expr)?,
+            });
+        }
+        let sort = if order.is_empty() {
+            None
+        } else {
+            Some(build_sort(
+                query.order_by.iter().map(|o| (o.ascending, o.nulls_first)),
+            )?)
+        };
+
+        let GroupRewriter {
+            agg_inputs,
+            mut specs,
+            ..
+        } = rewriter;
+        // GroupBySystem needs an aggregate; `SELECT region ... GROUP BY region` has none.
+        if specs.is_empty() {
+            specs.push(AggregateSpec::count_all().alias("__sql_dummy_cnt"));
+        }
+        pre_columns.extend(agg_inputs);
+        Ok(Self {
+            pre_columns,
+            group_by: GroupBySystem::new("_pre", "_grp", &group_columns, specs)?,
+            having,
+            order,
+            sort,
+            select,
+        })
     }
 
-    let ext = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
-        .map_err(|e| SaciError::generic(format!("SQL sort prepare: {e}")))?;
-    let sorted = SortSystem::in_place("_s", sort_keys)?.execute_batch(&ext)?;
+    fn run(&self, working: &RecordBatch) -> SaciResult<RecordBatch> {
+        let mut fields: Vec<Field> = working
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        let mut cols: Vec<ArrayRef> = working.columns().to_vec();
+        for (name, expr) in &self.pre_columns {
+            let arr = expr.evaluate(working)?;
+            fields.push(Field::new(name, arr.data_type().clone(), true));
+            cols.push(arr);
+        }
+        let pre = RecordBatch::try_new_with_options(
+            Arc::new(Schema::new(fields)),
+            cols,
+            &with_rows(working.num_rows()),
+        )
+        .map_err(|e| SaciError::generic(format!("SQL pre-group batch: {e}")))?;
 
-    let out_fields: Vec<Field> = sorted.schema_ref().fields()[..orig_cols]
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    let out_cols = sorted.columns()[..orig_cols].to_vec();
-    RecordBatch::try_new(Arc::new(Schema::new(out_fields)), out_cols)
-        .map_err(|e| SaciError::generic(format!("SQL sort finish: {e}")))
+        let mut grouped = self.group_by.execute_batch(&pre)?;
+        if let Some(having) = &self.having
+            && grouped.num_rows() > 0
+        {
+            let mask = having.evaluate_predicate(&grouped)?;
+            grouped = filter_record_batch(&grouped, &mask)
+                .map_err(|e| SaciError::generic(format!("SQL HAVING: {e}")))?;
+        }
+        // Sort before projecting, so `ORDER BY SUM(amount)` works unprojected.
+        if let Some(sort) = &self.sort {
+            let mut keys = Vec::with_capacity(self.order.len());
+            for expr in &self.order {
+                keys.push(expr.evaluate(&grouped)?);
+            }
+            grouped = sort_with_keys(sort, &grouped, keys)?;
+        }
+
+        let mut fields = Vec::with_capacity(self.select.len());
+        let mut out = Vec::with_capacity(self.select.len());
+        for (name, expr) in &self.select {
+            let arr = expr.evaluate(&grouped)?;
+            fields.push(Field::new(name, arr.data_type().clone(), true));
+            out.push(arr);
+        }
+        RecordBatch::try_new_with_options(
+            Arc::new(Schema::new(fields)),
+            out,
+            &with_rows(grouped.num_rows()),
+        )
+        .map_err(|e| SaciError::generic(format!("SQL grouped select batch: {e}")))
+    }
 }
 
-fn sort_batch_by_exprs(
-    batch: &RecordBatch,
-    items: &[(Expr, bool, Option<bool>)],
-) -> SaciResult<RecordBatch> {
-    if batch.num_rows() <= 1 {
-        return Ok(batch.clone());
-    }
-    let orig_cols = batch.num_columns();
-    let mut fields: Vec<Field> = batch
-        .schema_ref()
-        .fields()
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-    let mut sort_keys = Vec::with_capacity(items.len());
+#[derive(Debug)]
+enum Body {
+    Flat(Vec<FlatItem>),
+    Grouped(Box<GroupedPlan>),
+}
 
-    for (idx, (expr, asc, nulls_first)) in items.iter().enumerate() {
-        let key_name = format!("__sql_ord_{idx}");
-        let arr = expr.evaluate(batch)?;
-        fields.push(Field::new(&key_name, arr.data_type().clone(), true));
-        cols.push(arr);
-        let mut sk = if *asc {
-            SortKey::asc(&key_name)
-        } else {
-            SortKey::desc(&key_name)
-        };
-        if let Some(nf) = nulls_first {
-            sk = sk.nulls_first(*nf);
+/// A query planned against one set of input schemas.
+#[derive(Debug)]
+struct SqlPlan {
+    /// The raw input schemas (`FROM`, then each `JOIN`): the cache key.
+    schemas: Vec<SchemaRef>,
+    /// The qualified schema of each input.
+    inputs: Vec<SchemaRef>,
+    joins: Vec<JoinStep>,
+    where_clause: Option<Expr>,
+    body: Body,
+    dedup: Option<DeduplicateSystem>,
+    order: Option<OrderPlan>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+impl SqlPlan {
+    fn build(query: &SqlQuery, schemas: &[SchemaRef]) -> SaciResult<Self> {
+        let mut inputs = Vec::with_capacity(schemas.len());
+        let mut input_origins = Vec::with_capacity(schemas.len());
+        for (table, schema) in query.tables().zip(schemas) {
+            let (qualified, origins) = qualify_schema(schema, &table.alias);
+            inputs.push(qualified);
+            input_origins.push(origins);
         }
-        sort_keys.push(sk);
+
+        let mut joins = Vec::with_capacity(query.joins.len());
+        let mut left_schema = inputs[0].clone();
+        let mut origins = input_origins[0].clone();
+        for (j, clause) in query.joins.iter().enumerate() {
+            let step = JoinStep::build(
+                clause,
+                &left_schema,
+                &origins,
+                &inputs[j + 1],
+                &input_origins[j + 1],
+            )?;
+            left_schema = step.out_schema().clone();
+            if step.exposes_right() {
+                origins.extend(input_origins[j + 1].iter().cloned());
+            }
+            joins.push(step);
+        }
+
+        let where_clause = query
+            .where_clause
+            .as_ref()
+            .map(|pred| qualify_expr(pred, &origins))
+            .transpose()?;
+
+        let (body, order, names) = if query.is_grouped() {
+            let grouped = GroupedPlan::build(query, &origins)?;
+            let names: Vec<String> = grouped.select.iter().map(|(n, _)| n.clone()).collect();
+            (Body::Grouped(Box::new(grouped)), None, names)
+        } else {
+            let items = Self::flat_items(query, &origins)?;
+            let order = OrderPlan::build(query, &items, &origins)?;
+            let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+            (Body::Flat(items), order, names)
+        };
+        let dedup = query
+            .distinct
+            .then(|| DeduplicateSystem::in_place("_sql", names))
+            .transpose()?
+            .map(|d| d.stateful(false));
+
+        Ok(Self {
+            schemas: schemas.to_vec(),
+            inputs,
+            joins,
+            where_clause,
+            body,
+            dedup,
+            order,
+            limit: query.limit,
+            offset: query.offset,
+        })
     }
 
-    let ext = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
-        .map_err(|e| SaciError::generic(format!("SQL sort prepare: {e}")))?;
-    let sorted = SortSystem::in_place("_s", sort_keys)?.execute_batch(&ext)?;
+    /// The select list of a flat query, with wildcards expanded.
+    fn flat_items(query: &SqlQuery, origins: &[ColumnOrigin]) -> SaciResult<Vec<FlatItem>> {
+        let mut items = Vec::new();
+        let mut used = HashSet::new();
+        for item in &query.select {
+            match item {
+                SqlSelectItem::Wildcard { qualifier } => {
+                    let mut any = false;
+                    for (idx, origin) in origins.iter().enumerate() {
+                        if let Some(q) = qualifier
+                            && origin.qualifier != *q
+                        {
+                            continue;
+                        }
+                        any = true;
+                        let mut name = origin.bare_name.clone();
+                        if !used.insert(name.clone()) {
+                            name = format!("{}.{}", origin.qualifier, origin.bare_name);
+                            used.insert(name.clone());
+                        }
+                        items.push(FlatItem {
+                            name,
+                            source: FlatSource::Column(idx),
+                            qualified: Expr::Column(origin.internal_name.clone()),
+                        });
+                    }
+                    if !any && let Some(q) = qualifier {
+                        return Err(SaciError::configuration(format!(
+                            "unknown qualifier '{q}' in SELECT {q}.*"
+                        )));
+                    }
+                }
+                SqlSelectItem::Expr { expr, alias } => {
+                    let name = alias.clone().unwrap_or_else(|| expr.default_alias());
+                    if !used.insert(name.clone()) {
+                        return Err(SaciError::configuration(format!(
+                            "duplicate SELECT output column '{name}'"
+                        )));
+                    }
+                    let qualified = qualify_expr(expr, origins)?;
+                    items.push(FlatItem {
+                        name,
+                        source: FlatSource::Computed(qualified.clone()),
+                        qualified,
+                    });
+                }
+            }
+        }
+        Ok(items)
+    }
 
-    let out_fields: Vec<Field> = sorted.schema_ref().fields()[..orig_cols]
-        .iter()
-        .map(|f| f.as_ref().clone())
-        .collect();
-    let out_cols = sorted.columns()[..orig_cols].to_vec();
-    RecordBatch::try_new(Arc::new(Schema::new(out_fields)), out_cols)
-        .map_err(|e| SaciError::generic(format!("SQL sort finish: {e}")))
+    fn run(&self, raw: &[&RecordBatch]) -> SaciResult<RecordBatch> {
+        let mut qualified = Vec::with_capacity(raw.len());
+        for (batch, schema) in raw.iter().zip(&self.inputs) {
+            qualified.push(
+                RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    batch.columns().to_vec(),
+                    &with_rows(batch.num_rows()),
+                )
+                .map_err(|e| SaciError::generic(format!("SQL input batch: {e}")))?,
+            );
+        }
+        let mut working = qualified[0].clone();
+        for (step, right) in self.joins.iter().zip(&qualified[1..]) {
+            working = step.run(&working, right)?;
+        }
+
+        if let Some(pred) = &self.where_clause {
+            let mask = pred.evaluate_predicate(&working)?;
+            working = filter_record_batch(&working, &mask)
+                .map_err(|e| SaciError::generic(format!("SQL WHERE filter: {e}")))?;
+        }
+
+        let mut out = match &self.body {
+            Body::Grouped(grouped) => grouped.run(&working)?,
+            Body::Flat(items) => {
+                let mut fields = Vec::with_capacity(items.len());
+                let mut cols = Vec::with_capacity(items.len());
+                for item in items {
+                    let arr = match &item.source {
+                        FlatSource::Column(idx) => working.column(*idx).clone(),
+                        FlatSource::Computed(expr) => expr.evaluate(&working)?,
+                    };
+                    fields.push(Field::new(&item.name, arr.data_type().clone(), true));
+                    cols.push(arr);
+                }
+                RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(fields)),
+                    cols,
+                    &with_rows(working.num_rows()),
+                )
+                .map_err(|e| SaciError::generic(format!("SQL projection batch: {e}")))?
+            }
+        };
+
+        if let Some(dedup) = &self.dedup {
+            out = dedup.deduplicate_batch_stateless(&out)?;
+        }
+        if let Some(order) = &self.order {
+            out = order.apply(&out, &working)?;
+        }
+        if self.offset > 0 || self.limit.is_some() {
+            let n = out.num_rows();
+            let offset = self.offset.min(n);
+            let avail = n - offset;
+            let take_len = self.limit.map_or(avail, |l| l.min(avail));
+            out = out.slice(offset, take_len);
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,6 +1246,12 @@ impl<'a> SqlParser<'a> {
         }
     }
 
+    /// One expression, with aggregate calls allowed or refused.
+    fn expr(&mut self, aggregates: bool) -> SaciResult<Expr> {
+        self.inner.set_aggregates(aggregates);
+        self.inner.parse_expr()
+    }
+
     fn parse_query(&mut self) -> SaciResult<SqlQuery> {
         self.inner.expect_keyword("SELECT")?;
         let distinct = self.inner.eat_keyword("DISTINCT");
@@ -1308,9 +1263,17 @@ impl<'a> SqlParser<'a> {
         while let Some(join) = self.try_parse_join()? {
             joins.push(join);
         }
+        let mut aliases = HashSet::new();
+        for alias in std::iter::once(&from.alias).chain(joins.iter().map(|j| &j.table.alias)) {
+            if !aliases.insert(alias.as_str()) {
+                return Err(SaciError::configuration(format!(
+                    "table alias '{alias}' is used twice; give each table in FROM and JOIN its own alias"
+                )));
+            }
+        }
 
         let where_clause = if self.inner.eat_keyword("WHERE") {
-            Some(self.inner.parse_expr()?)
+            Some(self.expr(false)?)
         } else {
             None
         };
@@ -1319,7 +1282,8 @@ impl<'a> SqlParser<'a> {
         if self.inner.eat_keyword("GROUP") {
             self.inner.expect_keyword("BY")?;
             loop {
-                group_by.push(self.inner.parse_expr()?);
+                let expr = self.expr(false)?;
+                group_by.push(resolve_position(expr, &select, "GROUP BY", true)?);
                 if !self.inner.eat(&Token::Comma) {
                     break;
                 }
@@ -1327,7 +1291,7 @@ impl<'a> SqlParser<'a> {
         }
 
         let having = if self.inner.eat_keyword("HAVING") {
-            Some(self.parse_sql_expr()?)
+            Some(self.expr(true)?)
         } else {
             None
         };
@@ -1336,7 +1300,8 @@ impl<'a> SqlParser<'a> {
         if self.inner.eat_keyword("ORDER") {
             self.inner.expect_keyword("BY")?;
             loop {
-                let expr = self.parse_sql_expr()?;
+                let expr = self.expr(true)?;
+                let expr = resolve_position(expr, &select, "ORDER BY", false)?;
                 let ascending = if self.inner.eat_keyword("DESC") {
                     false
                 } else {
@@ -1415,7 +1380,7 @@ impl<'a> SqlParser<'a> {
                 self.inner.expect(&Token::Star)?;
                 items.push(SqlSelectItem::Wildcard { qualifier: Some(q) });
             } else {
-                let expr = self.parse_sql_expr()?;
+                let expr = self.expr(true)?;
                 let has_alias = self.inner.eat_keyword("AS") || self.is_implicit_alias();
                 let alias = if has_alias {
                     Some(self.inner.expect_ident_name()?)
@@ -1485,508 +1450,58 @@ impl<'a> SqlParser<'a> {
         let table = self.parse_table_ref()?;
         let on = if kind.is_some() {
             self.inner.expect_keyword("ON")?;
-            Some(self.inner.parse_expr()?)
+            Some(self.expr(false)?)
         } else {
             None
         };
         Ok(Some(SqlJoinClause { kind, table, on }))
     }
+}
 
-    fn parse_sql_expr(&mut self) -> SaciResult<SqlExpr> {
-        self.parse_sql_or()
-    }
-
-    fn parse_sql_or(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_and()?;
-        while self.inner.eat_keyword("OR") {
-            let right = self.parse_sql_and()?;
-            left = SqlExpr::Binary {
-                left: Box::new(left),
-                op: BinaryOp::Or,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_sql_and(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_not()?;
-        while self.inner.eat_keyword("AND") {
-            let right = self.parse_sql_not()?;
-            left = SqlExpr::Binary {
-                left: Box::new(left),
-                op: BinaryOp::And,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_sql_not(&mut self) -> SaciResult<SqlExpr> {
-        if self.inner.eat_keyword("NOT") {
-            let inner = self.parse_sql_not()?;
-            return Ok(SqlExpr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(inner),
-            });
-        }
-        self.parse_sql_cmp()
-    }
-
-    fn parse_sql_cmp(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_concat()?;
-        loop {
-            if self.inner.eat(&Token::Eq) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Eq,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Ne) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Ne,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Lt) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Lt,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Le) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Le,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Gt) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Gt,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Ge) {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Ge,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat_keyword("IS") {
-                let negated = self.inner.eat_keyword("NOT");
-                if self.inner.eat_keyword("NULL") {
-                    left = SqlExpr::Unary {
-                        op: if negated {
-                            UnaryOp::IsNotNull
-                        } else {
-                            UnaryOp::IsNull
-                        },
-                        expr: Box::new(left),
-                    };
-                } else if self.inner.eat_keyword("DISTINCT") {
-                    self.inner.expect_keyword("FROM")?;
-                    let right = self.parse_sql_concat()?;
-                    left = SqlExpr::Binary {
-                        left: Box::new(left),
-                        op: if negated {
-                            BinaryOp::IsNotDistinctFrom
-                        } else {
-                            BinaryOp::IsDistinctFrom
-                        },
-                        right: Box::new(right),
-                    };
-                } else {
-                    return Err(SaciError::configuration(format!(
-                        "expected NULL or DISTINCT FROM after IS, found '{}'",
-                        self.inner.peek_display()
-                    )));
-                }
-            } else if self.inner.peek_keyword("NOT") {
-                let saved = self.inner.pos();
-                self.inner.set_pos(saved + 1);
-                if self.inner.eat_keyword("IN") {
-                    left = self.parse_sql_in_list(left, true)?;
-                } else if self.inner.eat_keyword("BETWEEN") {
-                    left = self.parse_sql_between(left, true)?;
-                } else if self.inner.eat_keyword("LIKE") {
-                    let right = self.parse_sql_concat()?;
-                    left = SqlExpr::Binary {
-                        left: Box::new(left),
-                        op: BinaryOp::NotLike,
-                        right: Box::new(right),
-                    };
-                } else if self.inner.eat_keyword("ILIKE") {
-                    let right = self.parse_sql_concat()?;
-                    left = SqlExpr::Binary {
-                        left: Box::new(left),
-                        op: BinaryOp::NotILike,
-                        right: Box::new(right),
-                    };
-                } else {
-                    self.inner.set_pos(saved);
-                    break;
-                }
-            } else if self.inner.eat_keyword("IN") {
-                left = self.parse_sql_in_list(left, false)?;
-            } else if self.inner.eat_keyword("BETWEEN") {
-                left = self.parse_sql_between(left, false)?;
-            } else if self.inner.eat_keyword("LIKE") {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Like,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat_keyword("ILIKE") {
-                let right = self.parse_sql_concat()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::ILike,
-                    right: Box::new(right),
-                };
+/// A bare integer in `ORDER BY` or `GROUP BY` names the select item at that
+/// 1-based position: `ORDER BY` sorts by its output column, `GROUP BY` groups
+/// by its expression (which must not be an aggregate). Anything else is
+/// unchanged.
+fn resolve_position(
+    expr: Expr,
+    select: &[SqlSelectItem],
+    clause: &str,
+    group: bool,
+) -> SaciResult<Expr> {
+    let Expr::Literal(ScalarValue::Int64(k)) = expr else {
+        return Ok(expr);
+    };
+    let count = select.len();
+    let position = usize::try_from(k)
+        .ok()
+        .filter(|p| (1..=count).contains(p))
+        .ok_or_else(|| {
+            SaciError::configuration(format!(
+                "{clause} position {k} is not in the select list (1 to {count})"
+            ))
+        })?;
+    match &select[position - 1] {
+        SqlSelectItem::Expr { expr, alias } if !select[..position].iter().any(is_wildcard) => {
+            if !group {
+                Ok(Expr::Column(
+                    alias.clone().unwrap_or_else(|| expr.default_alias()),
+                ))
+            } else if expr.contains_aggregate() {
+                Err(SaciError::configuration(format!(
+                    "GROUP BY position {k} is an aggregate"
+                )))
             } else {
-                break;
+                Ok(expr.clone())
             }
         }
-        Ok(left)
+        _ => Err(SaciError::configuration(format!(
+            "{clause} position {k} counts columns hidden by '*'; name the column instead"
+        ))),
     }
+}
 
-    fn parse_sql_in_list(&mut self, expr: SqlExpr, negated: bool) -> SaciResult<SqlExpr> {
-        self.inner.expect(&Token::LParen)?;
-        let mut list = Vec::new();
-        if !self.inner.eat(&Token::RParen) {
-            loop {
-                list.push(self.parse_sql_expr()?);
-                if self.inner.eat(&Token::Comma) {
-                    continue;
-                }
-                self.inner.expect(&Token::RParen)?;
-                break;
-            }
-        }
-        Ok(SqlExpr::InList {
-            expr: Box::new(expr),
-            list,
-            negated,
-        })
-    }
-
-    fn parse_sql_between(&mut self, expr: SqlExpr, negated: bool) -> SaciResult<SqlExpr> {
-        let low = self.parse_sql_concat()?;
-        self.inner.expect_keyword("AND")?;
-        let high = self.parse_sql_concat()?;
-        Ok(SqlExpr::Between {
-            expr: Box::new(expr),
-            low: Box::new(low),
-            high: Box::new(high),
-            negated,
-        })
-    }
-
-    fn parse_sql_concat(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_add()?;
-        while self.inner.eat(&Token::Concat) {
-            let right = self.parse_sql_add()?;
-            left = SqlExpr::Binary {
-                left: Box::new(left),
-                op: BinaryOp::Concat,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_sql_add(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_mul()?;
-        loop {
-            if self.inner.eat(&Token::Plus) {
-                let right = self.parse_sql_mul()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Add,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Minus) {
-                let right = self.parse_sql_mul()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Sub,
-                    right: Box::new(right),
-                };
-            } else {
-                break;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_sql_mul(&mut self) -> SaciResult<SqlExpr> {
-        let mut left = self.parse_sql_unary()?;
-        loop {
-            if self.inner.eat(&Token::Star) {
-                let right = self.parse_sql_unary()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Mul,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Slash) {
-                let right = self.parse_sql_unary()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Div,
-                    right: Box::new(right),
-                };
-            } else if self.inner.eat(&Token::Percent) {
-                let right = self.parse_sql_unary()?;
-                left = SqlExpr::Binary {
-                    left: Box::new(left),
-                    op: BinaryOp::Mod,
-                    right: Box::new(right),
-                };
-            } else {
-                break;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_sql_unary(&mut self) -> SaciResult<SqlExpr> {
-        if self.inner.eat(&Token::Minus) {
-            if let Some(&Token::Int(v)) = self.inner.peek() {
-                self.inner.set_pos(self.inner.pos() + 1);
-                return self
-                    .parse_sql_postfix(SqlExpr::Scalar(Expr::Literal(ScalarValue::Int64(-v))));
-            }
-            if let Some(&Token::Float(v)) = self.inner.peek() {
-                self.inner.set_pos(self.inner.pos() + 1);
-                return self
-                    .parse_sql_postfix(SqlExpr::Scalar(Expr::Literal(ScalarValue::Float64(-v))));
-            }
-            let inner = self.parse_sql_unary()?;
-            return Ok(SqlExpr::Unary {
-                op: UnaryOp::Neg,
-                expr: Box::new(inner),
-            });
-        }
-        if self.inner.eat(&Token::Plus) {
-            return self.parse_sql_unary();
-        }
-        let primary = self.parse_sql_atom()?;
-        self.parse_sql_postfix(primary)
-    }
-
-    fn parse_sql_postfix(&mut self, mut expr: SqlExpr) -> SaciResult<SqlExpr> {
-        while self.inner.eat(&Token::DoubleColon) {
-            let dt = self.inner.parse_type_name()?;
-            expr = SqlExpr::Cast {
-                expr: Box::new(expr),
-                data_type: dt,
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_sql_atom(&mut self) -> SaciResult<SqlExpr> {
-        match self.inner.peek().cloned() {
-            Some(Token::LParen) => {
-                self.inner.set_pos(self.inner.pos() + 1);
-                let inner = self.parse_sql_expr()?;
-                self.inner.expect(&Token::RParen)?;
-                Ok(inner)
-            }
-            Some(Token::Int(v)) => {
-                self.inner.set_pos(self.inner.pos() + 1);
-                Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Int64(v))))
-            }
-            Some(Token::Float(v)) => {
-                self.inner.set_pos(self.inner.pos() + 1);
-                Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Float64(v))))
-            }
-            Some(Token::String(s)) => {
-                self.inner.set_pos(self.inner.pos() + 1);
-                Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Utf8(s))))
-            }
-            Some(Token::QuotedIdent(name)) => {
-                self.inner.set_pos(self.inner.pos() + 1);
-                if self.inner.eat(&Token::Dot) {
-                    let col = self.inner.expect_ident_name()?;
-                    Ok(SqlExpr::Scalar(Expr::Column(format!("{name}.{col}"))))
-                } else {
-                    Ok(SqlExpr::Scalar(Expr::Column(name)))
-                }
-            }
-            Some(Token::Ident(word)) => {
-                if word.eq_ignore_ascii_case("NULL") {
-                    self.inner.set_pos(self.inner.pos() + 1);
-                    return Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Null)));
-                }
-                if word.eq_ignore_ascii_case("TRUE") {
-                    self.inner.set_pos(self.inner.pos() + 1);
-                    return Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Bool(true))));
-                }
-                if word.eq_ignore_ascii_case("FALSE") {
-                    self.inner.set_pos(self.inner.pos() + 1);
-                    return Ok(SqlExpr::Scalar(Expr::Literal(ScalarValue::Bool(false))));
-                }
-                if word.eq_ignore_ascii_case("CASE") {
-                    self.inner.set_pos(self.inner.pos() + 1);
-                    return self.parse_sql_case();
-                }
-                if word.eq_ignore_ascii_case("CAST")
-                    && matches!(self.tokens.get(self.inner.pos() + 1), Some(Token::LParen))
-                {
-                    self.inner.set_pos(self.inner.pos() + 2);
-                    let inner = self.parse_sql_expr()?;
-                    self.inner.expect_keyword("AS")?;
-                    let dt = self.inner.parse_type_name()?;
-                    self.inner.expect(&Token::RParen)?;
-                    return Ok(SqlExpr::Cast {
-                        expr: Box::new(inner),
-                        data_type: dt,
-                    });
-                }
-                if matches!(self.tokens.get(self.inner.pos() + 1), Some(Token::LParen))
-                    && is_aggregate_func_name(&word)
-                {
-                    return self.parse_aggregate_call(&word);
-                }
-
-                self.inner.set_pos(self.inner.pos() + 1);
-                if self.inner.eat(&Token::LParen) {
-                    let mut args = Vec::new();
-                    if !self.inner.eat(&Token::RParen) {
-                        loop {
-                            args.push(self.parse_sql_expr()?);
-                            if self.inner.eat(&Token::Comma) {
-                                continue;
-                            }
-                            self.inner.expect(&Token::RParen)?;
-                            break;
-                        }
-                    }
-                    let func = ScalarFunc::from_name(&word)?;
-                    return Ok(SqlExpr::Call { func, args });
-                }
-                if self.inner.eat(&Token::Dot) {
-                    let col = self.inner.expect_ident_name()?;
-                    return Ok(SqlExpr::Scalar(Expr::Column(format!("{word}.{col}"))));
-                }
-                Ok(SqlExpr::Scalar(Expr::Column(word)))
-            }
-            _ => Err(SaciError::configuration(format!(
-                "unexpected token '{}' in SQL expression",
-                self.inner.peek_display()
-            ))),
-        }
-    }
-
-    fn parse_sql_case(&mut self) -> SaciResult<SqlExpr> {
-        let operand = if self.inner.peek_keyword("WHEN") {
-            None
-        } else {
-            Some(Box::new(self.parse_sql_expr()?))
-        };
-        let mut when_then = Vec::new();
-        while self.inner.eat_keyword("WHEN") {
-            let cond = self.parse_sql_expr()?;
-            self.inner.expect_keyword("THEN")?;
-            let val = self.parse_sql_expr()?;
-            when_then.push((cond, val));
-        }
-        if when_then.is_empty() {
-            return Err(SaciError::configuration("CASE requires at least one WHEN"));
-        }
-        let else_expr = if self.inner.eat_keyword("ELSE") {
-            Some(Box::new(self.parse_sql_expr()?))
-        } else {
-            None
-        };
-        self.inner.expect_keyword("END")?;
-        Ok(SqlExpr::Case {
-            operand,
-            when_then,
-            else_expr,
-        })
-    }
-
-    fn parse_aggregate_call(&mut self, name: &str) -> SaciResult<SqlExpr> {
-        let _ = self.inner.expect_ident_name()?;
-        self.inner.expect(&Token::LParen)?;
-        let upper = name.to_ascii_uppercase();
-
-        if upper == "COUNT" && self.inner.eat(&Token::Star) {
-            self.inner.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Aggregate {
-                op: AggregateOp::CountAll,
-                arg: None,
-            });
-        }
-
-        if upper == "COUNT" && self.inner.eat_keyword("DISTINCT") {
-            let arg = self.inner.parse_expr()?;
-            self.inner.expect(&Token::RParen)?;
-            return Ok(SqlExpr::Aggregate {
-                op: AggregateOp::CountDistinct,
-                arg: Some(Box::new(arg)),
-            });
-        }
-
-        let arg = self.inner.parse_expr()?;
-        let op = match upper.as_str() {
-            "COUNT" => AggregateOp::Count,
-            "SUM" => AggregateOp::Sum,
-            "MIN" => AggregateOp::Min,
-            "MAX" => AggregateOp::Max,
-            "AVG" | "MEAN" => AggregateOp::Mean,
-            "VAR" | "VARIANCE" => AggregateOp::Variance,
-            "STDDEV" | "STD" => AggregateOp::StdDev,
-            "FIRST" => AggregateOp::First,
-            "LAST" => AggregateOp::Last,
-            "LIST_AGG" | "ARRAY_AGG" => AggregateOp::ListAgg,
-            "APPROX_PERCENTILE" => {
-                self.inner.expect(&Token::Comma)?;
-                let q_expr = self.inner.parse_expr()?;
-                let q = match q_expr {
-                    Expr::Literal(ScalarValue::Float64(v)) => v,
-                    Expr::Literal(ScalarValue::Int64(v)) => v as f64,
-                    _ => {
-                        return Err(SaciError::configuration(
-                            "APPROX_PERCENTILE quantile must be a numeric literal",
-                        ));
-                    }
-                };
-                AggregateOp::ApproxPercentile(q)
-            }
-            "STRING_AGG" => {
-                let separator = if self.inner.eat(&Token::Comma) {
-                    match self.inner.parse_expr()? {
-                        Expr::Literal(ScalarValue::Utf8(s)) => s,
-                        _ => {
-                            return Err(SaciError::configuration(
-                                "STRING_AGG separator must be a string literal",
-                            ));
-                        }
-                    }
-                } else {
-                    ",".to_string()
-                };
-                AggregateOp::StringAgg { separator }
-            }
-            _ => unreachable!(),
-        };
-        self.inner.expect(&Token::RParen)?;
-        Ok(SqlExpr::Aggregate {
-            op,
-            arg: Some(Box::new(arg)),
-        })
-    }
+fn is_wildcard(item: &SqlSelectItem) -> bool {
+    matches!(item, SqlSelectItem::Wildcard { .. })
 }
 
 fn is_clause_keyword(s: &str) -> bool {
@@ -2010,28 +1525,6 @@ fn is_clause_keyword(s: &str) -> bool {
             | "ON"
             | "AND"
             | "OR"
-    )
-}
-
-fn is_aggregate_func_name(s: &str) -> bool {
-    matches!(
-        s.to_ascii_uppercase().as_str(),
-        "COUNT"
-            | "SUM"
-            | "MIN"
-            | "MAX"
-            | "AVG"
-            | "MEAN"
-            | "VAR"
-            | "VARIANCE"
-            | "STDDEV"
-            | "STD"
-            | "FIRST"
-            | "LAST"
-            | "APPROX_PERCENTILE"
-            | "STRING_AGG"
-            | "LIST_AGG"
-            | "ARRAY_AGG"
     )
 }
 
@@ -2261,5 +1754,346 @@ mod tests {
         assert_eq!(out.column(0).as_primitive::<Int64Type>().values(), &[1, 2]);
         assert_eq!(out.column(2).as_string::<i32>().value(0), "United States");
         assert!(out.column(2).is_null(1));
+    }
+}
+
+#[cfg(test)]
+mod semantics_tests {
+    use super::*;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Float64Array, Int64Array, StringArray};
+
+    fn table(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        let fields: Vec<Field> = cols
+            .iter()
+            .map(|(name, arr)| Field::new(*name, arr.data_type().clone(), true))
+            .collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            cols.into_iter().map(|(_, arr)| arr).collect(),
+        )
+        .unwrap()
+    }
+
+    fn ints(v: Vec<Option<i64>>) -> ArrayRef {
+        Arc::new(Int64Array::from(v))
+    }
+
+    fn strs(v: Vec<Option<&str>>) -> ArrayRef {
+        Arc::new(StringArray::from(v))
+    }
+
+    fn run(sql: &str, inputs: &[(&str, &RecordBatch)]) -> SaciResult<RecordBatch> {
+        let map: HashMap<&str, RecordBatch> =
+            inputs.iter().map(|(k, b)| (*k, (*b).clone())).collect();
+        SqlSystem::parse("out", sql)?.execute_batches(&map)
+    }
+
+    fn column_i64(b: &RecordBatch, idx: usize) -> Vec<Option<i64>> {
+        b.column(idx).as_primitive::<Int64Type>().iter().collect()
+    }
+
+    fn orders() -> RecordBatch {
+        table(vec![
+            ("id", ints(vec![Some(1), Some(2), Some(3)])),
+            ("total", ints(vec![Some(100), Some(50), Some(70)])),
+        ])
+    }
+
+    fn refunds() -> RecordBatch {
+        table(vec![
+            ("order_id", ints(vec![Some(1), Some(2)])),
+            ("status", strs(vec![Some("approved"), Some("pending")])),
+        ])
+    }
+
+    #[test]
+    fn left_join_null_extends_when_residual_fails() {
+        let out = run(
+            "SELECT o.id, r.status FROM orders o \
+             LEFT JOIN refunds r ON o.id = r.order_id AND r.status = 'approved' \
+             ORDER BY o.id",
+            &[("orders", &orders()), ("refunds", &refunds())],
+        )
+        .unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(1), Some(2), Some(3)]);
+        assert_eq!(
+            out.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("approved"), None, None]
+        );
+    }
+
+    #[test]
+    fn right_and_full_join_residual_null_extend_each_side() {
+        let sorted = |b: &RecordBatch| {
+            let mut rows: Vec<(Option<i64>, Option<i64>)> =
+                column_i64(b, 0).into_iter().zip(column_i64(b, 1)).collect();
+            rows.sort();
+            rows
+        };
+        let inputs = [("orders", &orders()), ("refunds", &refunds())];
+        let right = run(
+            "SELECT o.id, r.order_id FROM orders o \
+             RIGHT JOIN refunds r ON o.id = r.order_id AND r.status = 'approved'",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            sorted(&right),
+            [(None, Some(2)), (Some(1), Some(1))],
+            "every right row survives; the pending one is null-extended"
+        );
+        let full = run(
+            "SELECT o.id, r.order_id FROM orders o \
+             FULL JOIN refunds r ON o.id = r.order_id AND r.status = 'approved'",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            sorted(&full),
+            [
+                (None, Some(2)),
+                (Some(1), Some(1)),
+                (Some(2), None),
+                (Some(3), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn semi_and_anti_join_honour_residual() {
+        let payments = table(vec![
+            ("order_id", ints(vec![Some(1), Some(2)])),
+            ("amount", ints(vec![Some(40), Some(50)])),
+        ]);
+        let inputs = [("orders", &orders()), ("payments", &payments)];
+        let semi = run(
+            "SELECT o.id FROM orders o SEMI JOIN payments p \
+             ON o.id = p.order_id AND p.amount >= o.total",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(column_i64(&semi, 0), [Some(2)]);
+        let anti = run(
+            "SELECT o.id FROM orders o ANTI JOIN payments p \
+             ON o.id = p.order_id AND p.amount >= o.total",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(column_i64(&anti, 0), [Some(1), Some(3)]);
+    }
+
+    fn sales() -> RecordBatch {
+        table(vec![
+            ("order_id", ints(vec![Some(1), Some(2), Some(3), Some(4)])),
+            (
+                "region",
+                strs(vec![Some("us"), Some("eu"), Some("us"), Some("apac")]),
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from(vec![50.0, 80.0, 120.0, 25.0])) as ArrayRef,
+            ),
+        ])
+    }
+
+    #[test]
+    fn positional_order_and_group_by() {
+        let sales = sales();
+        let ordered = run(
+            "SELECT order_id, amount FROM sales ORDER BY 2 DESC LIMIT 2",
+            &[("sales", &sales)],
+        )
+        .unwrap();
+        assert_eq!(column_i64(&ordered, 0), [Some(3), Some(2)]);
+
+        let grouped = run(
+            "SELECT region, SUM(amount) AS s FROM sales GROUP BY 1 ORDER BY 2 DESC",
+            &[("sales", &sales)],
+        )
+        .unwrap();
+        assert_eq!(
+            grouped
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("us"), Some("eu"), Some("apac")]
+        );
+
+        for bad in [
+            "SELECT region FROM sales ORDER BY 0",
+            "SELECT region FROM sales ORDER BY 9",
+            "SELECT *, amount FROM sales ORDER BY 2",
+            "SELECT region, SUM(amount) FROM sales GROUP BY 2",
+        ] {
+            assert!(SqlQuery::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_order_by_fails_schema_inference() {
+        let sales = sales();
+        let schema = sales.schema();
+        for bad in [
+            "SELECT region FROM sales ORDER BY amout",
+            "SELECT DISTINCT region FROM sales ORDER BY amount",
+            "SELECT region FROM sales ORDER BY SUM(amount)",
+        ] {
+            let system = SqlSystem::parse("o", bad).unwrap();
+            assert!(
+                system.infer_output_schema(&[("sales", &schema)]).is_err(),
+                "{bad}"
+            );
+        }
+        SqlSystem::parse("o", "SELECT region FROM sales ORDER BY amount")
+            .unwrap()
+            .infer_output_schema(&[("sales", &schema)])
+            .unwrap();
+    }
+
+    #[test]
+    fn regex_operators_work_in_select_and_having() {
+        let codes = table(vec![(
+            "code",
+            strs(vec![Some("ORD-1"), Some("ord-2"), Some("misc")]),
+        )]);
+        let flagged = run(
+            "SELECT code ~ '^ORD' AS is_order FROM codes",
+            &[("codes", &codes)],
+        )
+        .unwrap();
+        assert_eq!(
+            flagged.column(0).as_boolean().iter().collect::<Vec<_>>(),
+            [Some(true), Some(false), Some(false)]
+        );
+        let having = run(
+            "SELECT code FROM codes GROUP BY code HAVING code ~* '^ord' ORDER BY code",
+            &[("codes", &codes)],
+        )
+        .unwrap();
+        assert_eq!(
+            having
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("ORD-1"), Some("ord-2")]
+        );
+    }
+
+    #[test]
+    fn duplicate_table_alias_is_rejected() {
+        assert!(SqlQuery::parse("SELECT * FROM a x JOIN b x ON x.id = x.id").is_err());
+        assert!(SqlQuery::parse("SELECT * FROM a JOIN a ON a.id = a.id").is_err());
+        SqlQuery::parse("SELECT * FROM a x JOIN a y ON x.id = y.id").unwrap();
+    }
+
+    #[test]
+    fn order_by_qualified_column_sorts_by_that_table() {
+        let o = table(vec![
+            ("id", ints(vec![Some(1), Some(2), Some(3)])),
+            ("cid", ints(vec![Some(3), Some(2), Some(1)])),
+        ]);
+        let c = table(vec![("id", ints(vec![Some(1), Some(2), Some(3)]))]);
+        let out = run(
+            "SELECT c.id AS cid, o.id FROM o JOIN c ON o.cid = c.id ORDER BY c.id",
+            &[("o", &o), ("c", &c)],
+        )
+        .unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(1), Some(2), Some(3)]);
+        assert_eq!(column_i64(&out, 1), [Some(3), Some(2), Some(1)]);
+    }
+
+    #[test]
+    fn plan_is_cached_per_schema() {
+        let system = SqlSystem::parse("out", "SELECT id FROM t").unwrap();
+        let inputs =
+            |b: &RecordBatch| -> HashMap<&str, RecordBatch> { HashMap::from([("t", b.clone())]) };
+        let first_input = table(vec![("id", ints(vec![Some(1)]))]);
+        system.execute_batches(&inputs(&first_input)).unwrap();
+        let first = system.cached_plan().unwrap();
+
+        // Same schema, new batch (and a new schema `Arc`): the plan is reused.
+        let same_schema = table(vec![("id", ints(vec![Some(7), Some(8)]))]);
+        let out = system.execute_batches(&inputs(&same_schema)).unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(7), Some(8)]);
+        assert!(Arc::ptr_eq(&first, &system.cached_plan().unwrap()));
+
+        // A different schema re-plans, and the output follows the new types.
+        let other_schema = table(vec![("id", strs(vec![Some("x")]))]);
+        let out = system.execute_batches(&inputs(&other_schema)).unwrap();
+        assert_eq!(out.column(0).as_string::<i32>().value(0), "x");
+        let replanned = system.cached_plan().unwrap();
+        assert!(!Arc::ptr_eq(&first, &replanned));
+
+        // Clones share the plan cache.
+        assert!(Arc::ptr_eq(
+            &replanned,
+            &system.clone().cached_plan().unwrap()
+        ));
+    }
+
+    #[test]
+    fn order_by_alias_expression_unprojected_column_and_distinct_output() {
+        let sales = sales();
+        let inputs = [("sales", &sales)];
+        let by_alias = run(
+            "SELECT order_id, amount AS a FROM sales ORDER BY a * -1 LIMIT 2",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(column_i64(&by_alias, 0), [Some(3), Some(2)]);
+        let unprojected = run(
+            "SELECT order_id FROM sales ORDER BY amount DESC LIMIT 2",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(column_i64(&unprojected, 0), [Some(3), Some(2)]);
+        let distinct = run(
+            "SELECT DISTINCT region FROM sales ORDER BY region DESC",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            distinct
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("us"), Some("eu"), Some("apac")]
+        );
+    }
+
+    #[test]
+    fn cross_join_pairs_every_row_and_aggregates_are_refused_outside_select() {
+        let a = table(vec![("id", ints(vec![Some(1), Some(2)]))]);
+        let b = table(vec![("id", ints(vec![Some(10), Some(20), Some(30)]))]);
+        let out = run(
+            "SELECT x.id AS xi, y.id AS yi FROM a x CROSS JOIN b y ORDER BY xi DESC, yi",
+            &[("a", &a), ("b", &b)],
+        )
+        .unwrap();
+        assert_eq!(
+            column_i64(&out, 0),
+            [Some(2), Some(2), Some(2), Some(1), Some(1), Some(1)]
+        );
+        assert_eq!(
+            column_i64(&out, 1),
+            [Some(10), Some(20), Some(30), Some(10), Some(20), Some(30)]
+        );
+
+        for bad in [
+            "SELECT id FROM a WHERE SUM(id) > 1",
+            "SELECT id FROM a GROUP BY SUM(id)",
+            "SELECT x.id FROM a x JOIN b y ON x.id = y.id AND COUNT(*) > 1",
+        ] {
+            let err = SqlQuery::parse(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("aggregate function"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

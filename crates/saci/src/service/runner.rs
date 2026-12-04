@@ -25,17 +25,19 @@
 //! parameter ([`PassLog`], the `stream` argument of the sink helpers) rather
 //! than through a second copy of the code.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arrow_array::RecordBatch;
 
 use crate::dataset::Dataset;
+use crate::error::SaciResult;
 use crate::inspector::Inspector;
 use crate::inspector_wire::{FlowDecision, FlowDecisionKind};
 use crate::io::{Sink, Source};
 use crate::metrics::{ProcessorMetrics, SinkMetrics, SourceMetrics};
-use crate::runtime::PipelineRuntime;
+use crate::runtime::{PipelineRuntime, RuntimeOutput};
 
 use super::builder::{BuiltEdge, BuiltNode, BuiltNodeKind};
 use super::dlq::DeadLetterQueue;
@@ -61,6 +63,110 @@ impl NodeRunKind {
             NodeRunKind::Sink => "sink",
         }
     }
+}
+
+/// The state one processor node carries from batch to batch.
+///
+/// A runtime that keeps its state live (`keeps_live_state`) holds it itself:
+/// batches run against it with no encode, and it is turned into bytes only
+/// when something persists it ([`persistable`](Self::persistable)). Any other
+/// runtime hands its checkpoint blob back after each run, and this keeps it
+/// for the next call as `prior`.
+#[derive(Default)]
+pub(super) struct NodeState {
+    /// The blob of a bytes-path runtime; unused for a live one.
+    blob: Option<Vec<u8>>,
+}
+
+impl NodeState {
+    /// Starts the node from a persisted `blob` (or cold with `None`).
+    ///
+    /// # Errors
+    ///
+    /// A live runtime refuses a blob it cannot decode.
+    pub(super) fn seed(
+        &mut self,
+        runtime: &dyn PipelineRuntime,
+        blob: Option<Vec<u8>>,
+    ) -> SaciResult<()> {
+        if runtime.keeps_live_state() {
+            runtime.restore_live_state(blob.as_deref())
+        } else {
+            self.blob = blob;
+            Ok(())
+        }
+    }
+
+    /// Runs one batch. With `carry` the state of the previous batch is the
+    /// starting point; without it every batch starts cold. A failed run leaves
+    /// a bytes-path node's blob as it was.
+    ///
+    /// # Errors
+    ///
+    /// The runtime's own error.
+    pub(super) async fn run(
+        &mut self,
+        runtime: &dyn PipelineRuntime,
+        data: &mut Dataset,
+        carry: bool,
+    ) -> SaciResult<RuntimeOutput> {
+        if runtime.keeps_live_state() {
+            if !carry {
+                runtime.restore_live_state(None)?;
+            }
+            return runtime.run_live(data).await;
+        }
+        let prior = if carry { self.blob.as_deref() } else { None };
+        let mut out = runtime.run_batch(data, prior).await?;
+        if carry {
+            self.blob = out.state.take();
+        }
+        Ok(out)
+    }
+
+    /// The bytes to persist for this node: the live state encoded now, or the
+    /// blob the last run returned.
+    ///
+    /// # Errors
+    ///
+    /// A live state that was lost or does not encode.
+    pub(super) fn persistable(
+        &self,
+        runtime: &dyn PipelineRuntime,
+    ) -> SaciResult<Option<Cow<'_, [u8]>>> {
+        if runtime.keeps_live_state() {
+            Ok(runtime.encode_live_state()?.map(Cow::Owned))
+        } else {
+            Ok(self.blob.as_deref().map(Cow::Borrowed))
+        }
+    }
+}
+
+/// The persistable blob of every processor in `indices` whose state `carry`
+/// says is carried; every other slot is `None`. Encodes live state, so a
+/// caller asks only when it is about to write the checkpoint.
+///
+/// # Errors
+///
+/// A node's state that was lost or does not encode.
+pub(super) fn carried_blobs(
+    states: &[NodeState],
+    runtimes: &[Option<Box<dyn PipelineRuntime>>],
+    indices: &[usize],
+    carry: &[bool],
+) -> SaciResult<Vec<Option<Vec<u8>>>> {
+    let mut blobs = vec![None; states.len()];
+    for &i in indices {
+        if !carry[i] {
+            continue;
+        }
+        if let Some(runtime) = runtimes[i].as_deref() {
+            blobs[i] = states[i]
+                .persistable(runtime)?
+                .map(std::borrow::Cow::into_owned);
+        }
+    }
+    Ok(blobs)
 }
 
 /// A workflow's nodes as parallel per-node vectors, in declaration
@@ -623,9 +729,9 @@ pub(super) async fn write_staged(
     }
 }
 
-/// Finalise one sink. `stream` selects the stream runner's wording of the
-/// failure, `stream sink finish error`, over the batch runner's
-/// `sink finish error`.
+/// Finalise one sink and return whether it finished. `stream` selects the
+/// stream runner's wording of the failure, `stream sink finish error`, over
+/// the batch runner's `sink finish error`.
 pub(super) async fn finish_sink(
     sink: &mut dyn Sink,
     id: &str,
@@ -633,7 +739,7 @@ pub(super) async fn finish_sink(
     node_stat: &mut NodeStats,
     stats: &mut WorkflowStats,
     stream: bool,
-) {
+) -> bool {
     if let Err(_e) = sink.finish().await {
         #[cfg(feature = "tracing")]
         {
@@ -657,7 +763,9 @@ pub(super) async fn finish_sink(
         let _ = (id, workflow_id, stream);
         stats.iteration_errors += 1;
         node_stat.errors += 1;
+        return false;
     }
+    true
 }
 
 /// Finalise every sink, in node order. Writes nothing: the runner has already
@@ -685,7 +793,8 @@ pub(super) async fn finish_all_sinks(
     }
 }
 
-/// Write and finalise every sink's staged output. Used both for a normal
+/// Write and finalise every sink's staged output, and return whether every
+/// sink finished. Used both for a normal
 /// final iteration and for a cancellation that lands mid-pass, before the
 /// main loop reaches every sink node on its own. Batch runner only: the stream
 /// runner writes each item as it goes and drops what a mid-item cancellation
@@ -704,7 +813,8 @@ pub(super) async fn flush_and_finish_all(
     node_stats: &mut [NodeStats],
     stats: &mut WorkflowStats,
     mut dlq: Option<&mut DeadLetterQueue>,
-) {
+) -> bool {
+    let mut all_finished = true;
     for i in 0..sinks.len() {
         let (Some(sink), Some(metrics)) = (sinks[i].as_mut(), sink_metrics[i].as_ref()) else {
             continue;
@@ -722,7 +832,7 @@ pub(super) async fn flush_and_finish_all(
             None,
         )
         .await;
-        finish_sink(
+        all_finished &= finish_sink(
             sink.as_mut(),
             &ids[i],
             workflow_id,
@@ -732,6 +842,7 @@ pub(super) async fn flush_and_finish_all(
         )
         .await;
     }
+    all_finished
 }
 
 /// Publish each sink's own backlog under its own id, and return the largest.
@@ -1221,5 +1332,74 @@ mod tests {
             recorded[1].reason, "sink backlog growing: 40 rows pending",
             "each episode keeps the numbers of the pass that opened it"
         );
+    }
+
+    /// A runtime that keeps its state live: it counts the encodes asked of it.
+    struct LiveRuntime {
+        runs: std::sync::atomic::AtomicUsize,
+        encodes: std::sync::atomic::AtomicUsize,
+        restores: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl PipelineRuntime for LiveRuntime {
+        fn name(&self) -> &str {
+            "live"
+        }
+        async fn run_batch(
+            &self,
+            _data: &mut Dataset,
+            _prior: Option<&[u8]>,
+        ) -> crate::SaciResult<RuntimeOutput> {
+            Ok(RuntimeOutput::default())
+        }
+        fn template_dataset(&self) -> Dataset {
+            Dataset::new()
+        }
+        fn keeps_live_state(&self) -> bool {
+            true
+        }
+        fn restore_live_state(&self, _blob: Option<&[u8]>) -> crate::SaciResult<()> {
+            self.restores
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn run_live(&self, _data: &mut Dataset) -> crate::SaciResult<RuntimeOutput> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(RuntimeOutput::default())
+        }
+        fn encode_live_state(&self) -> crate::SaciResult<Option<Vec<u8>>> {
+            self.encodes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(vec![7]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_node_encodes_only_when_asked() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let runtime = LiveRuntime {
+            runs: Default::default(),
+            encodes: Default::default(),
+            restores: Default::default(),
+        };
+        let mut node = NodeState::default();
+        let mut data = Dataset::new();
+        for _ in 0..5 {
+            node.run(&runtime, &mut data, true).await.unwrap();
+        }
+        assert_eq!(runtime.runs.load(SeqCst), 5);
+        assert_eq!(runtime.encodes.load(SeqCst), 0, "running never encodes");
+        assert_eq!(runtime.restores.load(SeqCst), 0, "carrying never resets");
+
+        let blob = node.persistable(&runtime).unwrap();
+        assert_eq!(blob.as_deref(), Some(&[7u8][..]));
+        assert_eq!(runtime.encodes.load(SeqCst), 1);
+
+        // Without carry each batch starts cold, still with no encode.
+        node.run(&runtime, &mut data, false).await.unwrap();
+        assert_eq!(runtime.restores.load(SeqCst), 1);
+        assert_eq!(runtime.encodes.load(SeqCst), 1);
     }
 }

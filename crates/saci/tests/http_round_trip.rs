@@ -37,10 +37,11 @@ use saci::codec::parquet::ParquetCodec;
 use saci::connector::SchemaFrom;
 use saci::connector::http::{
     BatchWindow, ContentEncoding, HttpListenConfig, HttpListenSource, HttpSink, HttpSinkConfig,
-    HttpSource, HttpSourceConfig, HttpVersion, Pagination, ReadMode, ServerTls, TlsFiles,
+    HttpSource, HttpSourceConfig, HttpVersion, Pagination, ReadMode, TlsFiles,
 };
 use saci::io::Sink;
 use saci::io::Source;
+use saci::tls::ServerTlsConfig;
 
 // ── the hand-rolled HTTP/1.1 test server ────────────────────────────────────
 
@@ -2994,7 +2995,7 @@ async fn tls_needs_the_ca_file_to_trust_a_private_certificate() {
     let certificate = certificate();
     let mut source = HttpListenSource::new(
         HttpListenConfig {
-            tls: Some(ServerTls {
+            tls: Some(ServerTlsConfig {
                 cert_file: certificate.cert.clone(),
                 key_file: certificate.key.clone(),
                 client_ca_file: None,
@@ -3042,7 +3043,7 @@ async fn a_client_identity_is_accepted_at_build_and_used() {
     let certificate = certificate();
     let mut source = HttpListenSource::new(
         HttpListenConfig {
-            tls: Some(ServerTls {
+            tls: Some(ServerTlsConfig {
                 cert_file: certificate.cert.clone(),
                 key_file: certificate.key.clone(),
                 client_ca_file: None,
@@ -3259,7 +3260,7 @@ async fn an_http3_sink_posts_to_the_listen_sources_quic_endpoint() {
     let certificate = certificate();
     let mut source = HttpListenSource::new(
         HttpListenConfig {
-            tls: Some(ServerTls {
+            tls: Some(ServerTlsConfig {
                 cert_file: certificate.cert.clone(),
                 key_file: certificate.key.clone(),
                 client_ca_file: None,
@@ -3321,7 +3322,7 @@ async fn the_quic_endpoint_refuses_a_wrong_path_and_an_oversized_body() {
     let certificate = certificate();
     let mut source = HttpListenSource::new(
         HttpListenConfig {
-            tls: Some(ServerTls {
+            tls: Some(ServerTlsConfig {
                 cert_file: certificate.cert.clone(),
                 key_file: certificate.key.clone(),
                 client_ca_file: None,

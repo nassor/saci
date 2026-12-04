@@ -35,6 +35,8 @@ mod backfill;
 #[cfg(feature = "service")]
 mod builder;
 #[cfg(feature = "service")]
+mod checkpoint;
+#[cfg(feature = "service")]
 pub mod cli;
 #[cfg(feature = "service")]
 mod operator_builder;
@@ -124,15 +126,15 @@ pub use builder::{
     ServiceBuilder, WorkflowFactory, rebuild_blocker,
 };
 #[cfg(feature = "service-cluster")]
-pub use cluster::{ClusterStats, run_cluster};
+pub use cluster::{ClusterController, ClusterStats, run_cluster, run_cluster_workflows};
 #[cfg(feature = "service")]
 pub use config::{
     ClusterConfig, CodecEncryptionConfig, CodecSpec, CorruptRecordPolicy, CronSchedule,
     CronTimezone, DlqBlock, DlqConfig, DlqReplayPoint, FlowControlConfig, HealConfig, HttpConfig,
-    KeySpec, LinkSpec, LogFormat, NodeConfig, NodeCryptoConfig, ObservabilityConfig, PeerSpec,
-    PluginSpec, RetryConfig, RunMode, SchemaEvolutionConfig, SchemaSpec, ServiceConfig,
-    ServiceEncryptionConfig, ServiceMode, SinkSpec, SourceSpec, StandaloneConfig, StoreConfig,
-    WasmSpec, WindowConfig, WorkflowSpec,
+    KeySpec, LinkSpec, LogFormat, NodeConfig, NodeCryptoConfig, ObservabilityConfig,
+    PartitionBySpec, PeerSpec, PluginSpec, RetryConfig, RunMode, SchemaEvolutionConfig, SchemaSpec,
+    ServiceConfig, ServiceEncryptionConfig, ServiceMode, SinkSpec, SourceSpec, StandaloneConfig,
+    StoreConfig, WasmSpec, WindowConfig, WorkflowSpec,
 };
 #[cfg(feature = "service")]
 pub use dlq::{DeadLetterQueue, DlqError, DlqRegistry, DlqShared, ReplayFilter};
@@ -149,7 +151,10 @@ pub use flow::{
 #[cfg(feature = "service")]
 pub use heal::{HealSettings, HealingSink, HealingSource};
 #[cfg(feature = "service")]
-pub use http::{ServiceModeLabel, ServiceState, build_router, serve_http, spawn_watchdog};
+pub use http::{
+    ClusterSlot, ServiceModeLabel, ServiceState, build_router, serve_http, serve_http_on,
+    spawn_watchdog,
+};
 #[cfg(feature = "service")]
 pub use lifecycle::{
     LIFECYCLE_ACK_BUDGET, LifecycleError, LifecycleRegistry, LifecycleRegistryBuilder, PauseGate,

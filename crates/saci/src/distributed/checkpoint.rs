@@ -5,6 +5,7 @@
 //! lease expiry.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::SaciResult;
@@ -44,6 +45,21 @@ pub struct Checkpoint {
     pub created_at: u64,
 }
 
+/// The rebalanced window accumulator shard a runner loaded before a save.
+///
+/// A rebalance writes one shard per partition ordinal under
+/// [`partition_accumulator_claim_id`](crate::distributed::accumulator_store::partition_accumulator_claim_id).
+/// The save that follows names the shard and the `created_at` it read, so the
+/// store removes that shard only if no later rebalance has rewritten it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedShard {
+    /// Partition ordinal of the shard.
+    pub ordinal: u32,
+    /// `created_at` of the shard checkpoint the runner loaded, or `None` when
+    /// no shard existed for `ordinal` when the runner looked.
+    pub created_at: Option<u64>,
+}
+
 /// Persistent storage for Arrow-IPC pipeline checkpoints.
 ///
 /// In multi-node mode each mutation is committed through Raft before
@@ -75,6 +91,33 @@ pub trait CheckpointStore: Send + Sync {
         stage_idx: u32,
     ) -> SaciResult<Option<Checkpoint>>;
 
+    /// Save a window accumulator checkpoint for `claim_id` under
+    /// [`ACCUMULATOR_STAGE_SENTINEL`].
+    ///
+    /// `supersedes` is the claim whose accumulator checkpoint this save
+    /// replaces, and `consumed_shard` the rebalanced shard the caller loaded. A
+    /// store that writes all three changes atomically, as
+    /// [`RedbSharedStore`](crate::distributed::RedbSharedStore) does, overrides
+    /// this; the default ignores both and calls
+    /// [`save_checkpoint`](Self::save_checkpoint).
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever the underlying write returns. `RedbSharedStore` also
+    /// refuses a claim taken before a partition rebalance re-sharded the state.
+    async fn save_accumulator_checkpoint(
+        &self,
+        claim_id: Uuid,
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+        supersedes: Option<Uuid>,
+        consumed_shard: Option<ConsumedShard>,
+    ) -> SaciResult<()> {
+        let _ = (supersedes, consumed_shard);
+        self.save_checkpoint(claim_id, ACCUMULATOR_STAGE_SENTINEL, ipc_bytes, schema_id)
+            .await
+    }
+
     /// Largest `ipc_bytes` this store accepts per checkpoint.
     ///
     /// The trait default is [`MAX_LOG_ENTRY_BYTES`](crate::distributed::partition::MAX_LOG_ENTRY_BYTES),
@@ -93,6 +136,18 @@ pub trait CheckpointStore: Send + Sync {
     /// Used at startup to refuse a redeployed pipeline whose schema
     /// fingerprint does not match the state it would resume against.
     async fn persisted_schema_id(&self) -> SaciResult<Option<u32>> {
+        Ok(None)
+    }
+
+    /// Claim id of the newest accumulator checkpoint saved by a runner with
+    /// `instance_id`, so a restarted runner resumes its chain. The default
+    /// answers `Ok(None)`: the runner then starts from its rebalanced shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read.
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let _ = instance_id;
         Ok(None)
     }
 }

@@ -12,10 +12,11 @@ use std::collections::VecDeque;
 use std::io;
 #[cfg(feature = "distributed-raft")]
 use std::io::Cursor;
+use std::sync::Arc;
+#[cfg(feature = "distributed-raft")]
+use std::sync::LazyLock;
 #[cfg(feature = "distributed-raft")]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "distributed-raft")]
-use std::sync::{Arc, LazyLock};
 #[cfg(feature = "distributed-raft")]
 use std::time::{Duration, Instant};
 
@@ -39,14 +40,19 @@ use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse, 
 use crate::{SaciError, SaciResult};
 
 #[cfg(feature = "distributed-raft")]
-use super::wire::{read_frame, write_frame};
+use super::wire::{ClusterMembershipWire, read_frame, write_frame};
 #[cfg(feature = "distributed-raft")]
 use super::{
-    CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES,
-    POOL_CAPACITY, POOL_MAX_IDLE, PROPOSAL_FORWARD_READ_TIMEOUT, RPC_READ_TIMEOUT,
-    RPC_WRITE_TIMEOUT, RpcEnvelope, RpcResponse, SNAPSHOT_CHUNK_BYTES, SnapshotChunkMsg,
+    CIRCUIT_OPEN_DURATION, CIRCUIT_OPEN_THRESHOLD, CONNECT_TIMEOUT, EXCHANGE_READ_TIMEOUT,
+    EXCHANGE_WRITE_TIMEOUT, MAX_SNAPSHOT_CHUNK_BYTES, POOL_CAPACITY, POOL_MAX_IDLE,
+    PROPOSAL_FORWARD_READ_TIMEOUT, PROPOSAL_TIMEOUT_REFUSAL, RPC_READ_TIMEOUT, RPC_WRITE_TIMEOUT,
+    RpcEnvelope, RpcResponse, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_MAX_TRANSFER_BYTES, SnapshotChunkMsg,
     SnapshotFinalMsg, TransportError,
 };
+#[cfg(feature = "distributed-raft")]
+use crate::distributed::consensus::driver::MembershipError;
+#[cfg(feature = "distributed-raft")]
+use crate::distributed::exchange::ExchangeEnvelope;
 
 // ── Per-peer connection pool ───────────────────────────────────────────────────
 
@@ -296,9 +302,20 @@ impl TcpNetwork {
         Ok(resp)
     }
 
+    /// Refuse a snapshot body larger than the receiver's transfer cap.
+    fn snapshot_fits_transfer(total: usize) -> Result<(), TransportError> {
+        if total > SNAPSHOT_MAX_TRANSFER_BYTES {
+            return Err(TransportError::EncodeError(format!(
+                "snapshot of {total} bytes exceeds the {SNAPSHOT_MAX_TRANSFER_BYTES} byte transfer cap"
+            )));
+        }
+        Ok(())
+    }
+
     /// Send snapshot chunks and await the final `SnapshotDone` response.
     async fn send_snapshot_chunks(
         pool: &PeerPool,
+        target: u64,
         vote: VoteOf<SaciTypeConfig>,
         snapshot: SnapshotOf<SaciTypeConfig, Cursor<Vec<u8>>>,
         transfer_id: u64,
@@ -307,6 +324,19 @@ impl TcpNetwork {
         let body: Vec<u8> = snapshot.snapshot.into_inner();
         let total = body.len();
         let mut offset = 0usize;
+
+        if let Err(e) = Self::snapshot_fits_transfer(total) {
+            #[cfg(feature = "tracing")]
+            tracing::error!(
+                target: crate::distributed::CLUSTER_LOG_TARGET,
+                node = target,
+                bytes = total,
+                "snapshot exceeds the peer transfer cap; the node cannot catch up"
+            );
+            #[cfg(not(feature = "tracing"))]
+            let _ = target;
+            return Err(e.into_streaming_error());
+        }
 
         // A single stream is held for the whole transfer so the server can correlate
         // chunks by transfer_id.
@@ -410,17 +440,13 @@ impl RaftNetworkV2<SaciTypeConfig> for TcpNetwork {
         rpc: AppendEntriesRequest<SaciTypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<SaciTypeConfig>, RPCError<SaciTypeConfig>> {
-        // The wire carries `AppendEntriesResponse`, which names no log ids; the
-        // leader's result is rebuilt from the request it sent.
-        let prev_log_id = rpc.prev_log_id;
-        let last_log_id = rpc.last_log_id();
         let envelope = RpcEnvelope::AppendEntries(rpc);
         let resp = Self::send_envelope(&self.pool, &envelope)
             .await
             .map_err(|e| e.into_rpc_error())?;
 
         match resp {
-            RpcResponse::AppendEntries(r) => Ok(r.into_append_result(prev_log_id, last_log_id)),
+            RpcResponse::AppendEntries(reply) => Ok(reply.into()),
             RpcResponse::Error(msg) => Err(RPCError::Network(NetworkError::new(
                 &io::Error::other(format!("append_entries error: {msg}")),
             ))),
@@ -460,7 +486,8 @@ impl RaftNetworkV2<SaciTypeConfig> for TcpNetwork {
     ) -> Result<SnapshotResponse<SaciTypeConfig>, StreamingError<SaciTypeConfig>> {
         let transfer_id = TRANSFER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-        let send_fut = Self::send_snapshot_chunks(&self.pool, vote, snapshot, transfer_id);
+        let send_fut =
+            Self::send_snapshot_chunks(&self.pool, self.target, vote, snapshot, transfer_id);
 
         tokio::select! {
             result = send_fut => result,
@@ -493,9 +520,16 @@ impl RaftNetworkV2<SaciTypeConfig> for TcpNetwork {
 static FORWARD_PROPOSAL_POOLS: LazyLock<Mutex<HashMap<String, Arc<PeerPool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Pool cache for exchange batches, kept apart from proposal forwarding so a
+/// stream of large frames to a slow peer cannot open the circuit breaker that
+/// proposals and membership requests to the same address go through.
 #[cfg(feature = "distributed-raft")]
-async fn get_forward_pool(addr: &str) -> Arc<PeerPool> {
-    let mut guard = FORWARD_PROPOSAL_POOLS.lock().await;
+static EXCHANGE_POOLS: LazyLock<Mutex<HashMap<String, Arc<PeerPool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "distributed-raft")]
+async fn pool_for(pools: &Mutex<HashMap<String, Arc<PeerPool>>>, addr: &str) -> Arc<PeerPool> {
+    let mut guard = pools.lock().await;
     if let Some(p) = guard.get(addr) {
         return Arc::clone(p);
     }
@@ -504,12 +538,141 @@ async fn get_forward_pool(addr: &str) -> Arc<PeerPool> {
     pool
 }
 
-/// Forward a [`ConsensusCommand`] proposal to the Raft leader over TCP.
+#[cfg(feature = "distributed-raft")]
+async fn get_forward_pool(addr: &str) -> Arc<PeerPool> {
+    pool_for(&FORWARD_PROPOSAL_POOLS, addr).await
+}
+
+#[cfg(feature = "distributed-raft")]
+async fn get_exchange_pool(addr: &str) -> Arc<PeerPool> {
+    pool_for(&EXCHANGE_POOLS, addr).await
+}
+
+/// Why [`send_pooled_rpc`] failed: `unreached` when the peer cannot have
+/// handled the request (the connection or the frame write failed) or closed
+/// the connection without answering, the shape a stopped peer leaves.
+#[cfg(feature = "distributed-raft")]
+#[derive(Debug)]
+struct RpcError {
+    unreached: bool,
+    message: String,
+}
+
+#[cfg(feature = "distributed-raft")]
+impl RpcError {
+    fn unreached(message: String) -> Self {
+        Self {
+            unreached: true,
+            message,
+        }
+    }
+
+    fn failed(message: String) -> Self {
+        Self {
+            unreached: false,
+            message,
+        }
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(feature = "distributed-raft")]
+impl From<RpcError> for SaciError {
+    fn from(e: RpcError) -> Self {
+        SaciError::generic(e.message)
+    }
+}
+
+/// Send one request frame over a connection from `pool` and read the response.
 ///
-/// Called by a follower node when `client_write` returns `ForwardToLeader`.
-/// Resolves `addr` via DNS (same as [`PeerPool::acquire`]), sends a
-/// [`RpcEnvelope::ProposalForward`] frame via a pooled connection, and reads
-/// the [`RpcResponse::ProposalResult`] response.
+/// Uses [`CONNECT_TIMEOUT`] for the TCP connect, `write_timeout` for the
+/// frame write, and `read_timeout` for the response read.
+///
+/// # Errors
+///
+/// Returns an [`RpcError`] if the connection fails, the write or read times
+/// out, or the response does not decode.
+#[cfg(feature = "distributed-raft")]
+async fn send_pooled_rpc(
+    pool: Arc<PeerPool>,
+    addr: &str,
+    envelope: &RpcEnvelope,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    label: &str,
+) -> Result<RpcResponse, RpcError> {
+    let mut stream = pool
+        .acquire()
+        .await
+        .map_err(|e| RpcError::unreached(format!("{label}: connect to {addr}: {e:?}")))?;
+
+    let bytes = serde_json::to_vec(envelope)
+        .map_err(|e| RpcError::failed(format!("{label}: serialize envelope: {e}")))?;
+
+    let write_res = tokio::time::timeout(write_timeout, write_frame(&mut stream, &bytes)).await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            pool.record_failure().await;
+            return Err(RpcError::unreached(format!("{label}: write frame: {e}")));
+        }
+        Err(_) => {
+            pool.record_failure().await;
+            return Err(RpcError::unreached(format!(
+                "{label}: write timeout to {addr}"
+            )));
+        }
+    }
+
+    let read_res = tokio::time::timeout(read_timeout, read_frame(&mut stream)).await;
+    let raw = match read_res {
+        Ok(Ok(Some(raw))) => raw,
+        Ok(Ok(None)) => {
+            pool.record_failure().await;
+            return Err(RpcError::unreached(format!(
+                "{label}: connection reset by {addr}"
+            )));
+        }
+        Ok(Err(e)) => {
+            pool.record_failure().await;
+            let message = format!("{label}: read frame: {e}");
+            // A peer that reset the connection is as gone as one that closed
+            // it: nothing answered, so the caller may retry.
+            return Err(match e.kind() {
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe => RpcError::unreached(message),
+                _ => RpcError::failed(message),
+            });
+        }
+        Err(_) => {
+            pool.record_failure().await;
+            return Err(RpcError::failed(format!(
+                "{label}: read timeout from {addr}"
+            )));
+        }
+    };
+
+    match serde_json::from_slice(&raw) {
+        Ok(resp) => {
+            pool.record_success().await;
+            pool.release(stream).await;
+            Ok(resp)
+        }
+        Err(e) => {
+            pool.record_failure().await;
+            Err(RpcError::failed(format!("{label}: response decode: {e}")))
+        }
+    }
+}
+
+/// Forward a [`ConsensusCommand`] to the leader at `addr` (`"host:port"`).
 ///
 /// Uses [`CONNECT_TIMEOUT`] for the TCP connect, [`RPC_WRITE_TIMEOUT`] for
 /// the frame write, and [`PROPOSAL_FORWARD_READ_TIMEOUT`] for the response read.
@@ -517,46 +680,46 @@ async fn get_forward_pool(addr: &str) -> Arc<PeerPool> {
 /// # Errors
 ///
 /// Returns a [`SaciError`] if the connection fails, the write/read times out,
-/// or the leader returns an error response.
+/// or the leader returns an error response. A node that answers it is no
+/// longer the leader, and a leader that cannot be reached or closes the
+/// connection unanswered (it stopped, so an election follows), return
+/// [`SaciError::Distributed`], a retryable error.
 #[cfg(feature = "distributed-raft")]
 pub(crate) async fn forward_proposal(
     addr: &str,
     cmd: ConsensusCommand,
 ) -> SaciResult<ConsensusResponse> {
-    let pool = get_forward_pool(addr).await;
-
-    let mut stream = pool
-        .acquire()
-        .await
-        .map_err(|e| SaciError::generic(format!("forward_proposal: connect to {addr}: {e:?}")))?;
-
     let envelope = RpcEnvelope::ProposalForward { command: cmd };
-    let bytes = serde_json::to_vec(&envelope)
-        .map_err(|e| SaciError::generic(format!("forward_proposal: serialize envelope: {e}")))?;
-
-    tokio::time::timeout(RPC_WRITE_TIMEOUT, write_frame(&mut stream, &bytes))
-        .await
-        .map_err(|_| SaciError::generic(format!("forward_proposal: write timeout to {addr}")))?
-        .map_err(|e| SaciError::generic(format!("forward_proposal: write frame: {e}")))?;
-
-    let raw = tokio::time::timeout(PROPOSAL_FORWARD_READ_TIMEOUT, read_frame(&mut stream))
-        .await
-        .map_err(|_| SaciError::generic(format!("forward_proposal: read timeout from {addr}")))?
-        .map_err(|e| SaciError::generic(format!("forward_proposal: read frame: {e}")))?
-        .ok_or_else(|| {
-            SaciError::generic(format!("forward_proposal: connection reset by {addr}"))
-        })?;
-
-    // Return the stream to the pool on success path.
-    pool.release(stream).await;
-
-    let resp: RpcResponse = serde_json::from_slice(&raw)
-        .map_err(|e| SaciError::generic(format!("forward_proposal: response decode: {e}")))?;
-
-    match resp {
+    let answer = send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "forward_proposal",
+    )
+    .await
+    .map_err(|e| {
+        if e.unreached {
+            SaciError::distributed(format!("{e}; the leader is unreachable"))
+        } else {
+            SaciError::from(e)
+        }
+    })?;
+    match answer {
         RpcResponse::ProposalResult {
             ok: Some(result), ..
         } => Ok(result),
+        RpcResponse::ProposalResult { err: Some(msg), .. } if msg == "not leader" => {
+            Err(SaciError::distributed(
+                "forward_proposal: leadership moved while the proposal was forwarded",
+            ))
+        }
+        RpcResponse::ProposalResult { err: Some(msg), .. } if msg == PROPOSAL_TIMEOUT_REFUSAL => {
+            Err(SaciError::distributed(format!(
+                "forward_proposal: the leader did not commit the proposal in time: {msg}"
+            )))
+        }
         RpcResponse::ProposalResult { err: Some(msg), .. } => Err(SaciError::generic(format!(
             "forward_proposal: leader returned error: {msg}"
         ))),
@@ -572,7 +735,210 @@ pub(crate) async fn forward_proposal(
     }
 }
 
-/// Factory that creates [`TcpNetwork`] instances for each cluster peer.
+/// Send one peer-to-peer Arrow IPC exchange batch directly to `addr`.
+///
+/// One attempt, bounded by [`EXCHANGE_WRITE_TIMEOUT`] for the write and
+/// [`EXCHANGE_READ_TIMEOUT`] for the answer: the router's outbox keeps the
+/// batch and retries it with backoff. A retried envelope whose first copy
+/// landed is dropped; a membership change between a lost acknowledgement and
+/// its retry re-partitions the batch under a new sequence, so those rows can
+/// arrive twice.
+///
+/// # Errors
+///
+/// Returns an error when the connection, write or read fails, or the peer
+/// refuses the batch.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn send_exchange_batch(addr: &str, env: ExchangeEnvelope) -> SaciResult<u32> {
+    let envelope = RpcEnvelope::ExchangeBatch(env);
+    let resp = send_pooled_rpc(
+        get_exchange_pool(addr).await,
+        addr,
+        &envelope,
+        EXCHANGE_READ_TIMEOUT,
+        EXCHANGE_WRITE_TIMEOUT,
+        "send_exchange_batch",
+    )
+    .await?;
+    match resp {
+        RpcResponse::ExchangeAck {
+            rows_ingested,
+            err: None,
+        } => Ok(rows_ingested),
+        RpcResponse::ExchangeAck { err: Some(msg), .. } => Err(SaciError::generic(format!(
+            "send_exchange_batch: peer error: {msg}"
+        ))),
+        RpcResponse::Error(msg) => Err(SaciError::generic(format!(
+            "send_exchange_batch: server error: {msg}"
+        ))),
+        other => Err(SaciError::generic(format!(
+            "send_exchange_batch: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Map a `ClusterMembershipResult` (or anything else) from `addr` for a
+/// request about `node_id`.
+#[cfg(feature = "distributed-raft")]
+fn membership_result(
+    addr: &str,
+    node_id: u64,
+    label: &str,
+    resp: RpcResponse,
+) -> Result<ClusterMembershipWire, MembershipError> {
+    match resp {
+        RpcResponse::ClusterMembershipResult { ok: Some(wire), .. } => Ok(wire),
+        RpcResponse::ClusterMembershipResult { err: Some(err), .. } => {
+            Err(MembershipError::from_wire(err, node_id))
+        }
+        RpcResponse::Error(msg) => Err(MembershipError::Transport(format!(
+            "{label}: server error from {addr}: {msg}"
+        ))),
+        other => Err(MembershipError::Transport(format!(
+            "{label}: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Ask the node at `addr` to add `(node_id, peer_addr)` to Raft membership.
+///
+/// `forwarded` marks a request one node already passed on toward the leader;
+/// the receiver answers it itself rather than forwarding again.
+///
+/// # Errors
+///
+/// Returns [`MembershipError::Transport`] when `addr` cannot be reached, and
+/// the error the receiver reported otherwise.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn request_cluster_join(
+    addr: &str,
+    node_id: u64,
+    peer_addr: String,
+    voter: bool,
+    forwarded: bool,
+) -> Result<ClusterMembershipWire, MembershipError> {
+    let envelope = RpcEnvelope::ClusterJoin {
+        node_id,
+        addr: peer_addr,
+        voter,
+        forwarded,
+    };
+    let resp = send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "request_cluster_join",
+    )
+    .await
+    .map_err(|e| MembershipError::Transport(e.to_string()))?;
+    membership_result(addr, node_id, "request_cluster_join", resp)
+}
+
+/// Ask the node at `addr` to remove `node_id` from Raft membership.
+///
+/// # Errors
+///
+/// Same as [`request_cluster_join`].
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn request_cluster_leave(
+    addr: &str,
+    node_id: u64,
+    forwarded: bool,
+) -> Result<ClusterMembershipWire, MembershipError> {
+    let envelope = RpcEnvelope::ClusterLeave { node_id, forwarded };
+    let resp = send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &envelope,
+        PROPOSAL_FORWARD_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "request_cluster_leave",
+    )
+    .await
+    .map_err(|e| MembershipError::Transport(e.to_string()))?;
+    membership_result(addr, node_id, "request_cluster_leave", resp)
+}
+
+/// Tell the node at `addr` that it, `removed_node_id`, was removed, with the
+/// membership `wire` that no longer lists it. One attempt; the leader's
+/// notice task calls it again until it succeeds.
+///
+/// # Errors
+///
+/// Returns an error when `addr` cannot be reached or does not acknowledge.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn send_membership_notice(
+    addr: &str,
+    removed_node_id: u64,
+    wire: ClusterMembershipWire,
+) -> SaciResult<()> {
+    let envelope = RpcEnvelope::MembershipNotice {
+        wire,
+        removed_node_id,
+    };
+    match send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &envelope,
+        RPC_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "send_membership_notice",
+    )
+    .await?
+    {
+        RpcResponse::Ack => Ok(()),
+        other => Err(SaciError::generic(format!(
+            "send_membership_notice: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Ask the node at `addr` for its own view of the membership.
+///
+/// # Errors
+///
+/// Returns [`MembershipError::Transport`] when `addr` cannot be reached or
+/// answers with anything but a membership.
+#[cfg(all(feature = "distributed-raft", feature = "service"))]
+pub(crate) async fn request_membership(
+    addr: &str,
+) -> Result<ClusterMembershipWire, MembershipError> {
+    let resp = send_pooled_rpc(
+        get_forward_pool(addr).await,
+        addr,
+        &RpcEnvelope::MembershipQuery,
+        RPC_READ_TIMEOUT,
+        RPC_WRITE_TIMEOUT,
+        "request_membership",
+    )
+    .await
+    .map_err(|e| MembershipError::Transport(e.to_string()))?;
+    match resp {
+        RpcResponse::ClusterMembershipResult { ok: Some(wire), .. } => Ok(wire),
+        other => Err(MembershipError::Transport(format!(
+            "request_membership: unexpected response from {addr}: {other:?}"
+        ))),
+    }
+}
+
+/// Drop the pooled forwarding and exchange connections to `addr`, for an
+/// address no member uses any more.
+#[cfg(feature = "distributed-raft")]
+pub(crate) async fn forget_peer_pools(addr: &str) {
+    FORWARD_PROPOSAL_POOLS.lock().await.remove(addr);
+    EXCHANGE_POOLS.lock().await.remove(addr);
+}
+
+/// Whether a forwarding pool is held for `addr`.
+#[cfg(all(test, feature = "distributed-raft"))]
+pub(crate) async fn forward_pool_held(addr: &str) -> bool {
+    FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr)
+}
+
+/// Factory that creates [`TcpNetwork`] instances for each cluster peer, backed
+/// by a shared dynamic `node_id -> addr` lookup table.
 ///
 /// Peer addresses are stored as `"host:port"` strings and resolved via DNS lazily at
 /// connection time. Docker Compose service names such as `"node2:9002"` are therefore
@@ -580,7 +946,7 @@ pub(crate) async fn forward_proposal(
 #[cfg_attr(not(feature = "distributed-raft"), allow(dead_code))]
 pub struct TcpNetworkFactory {
     /// Peer addresses as `"host:port"` strings (may be hostnames or IPs).
-    peers: HashMap<u64, String>,
+    peers: Arc<std::sync::RwLock<HashMap<u64, String>>>,
     /// Per-RPC read-response timeout. Defaults to [`RPC_READ_TIMEOUT`].
     #[cfg(feature = "distributed-raft")]
     pub rpc_read_timeout: Duration,
@@ -588,11 +954,7 @@ pub struct TcpNetworkFactory {
 
 impl TcpNetworkFactory {
     pub fn new(peers: HashMap<u64, String>) -> Self {
-        Self {
-            peers,
-            #[cfg(feature = "distributed-raft")]
-            rpc_read_timeout: RPC_READ_TIMEOUT,
-        }
+        Self::with_shared_peers(Arc::new(std::sync::RwLock::new(peers)))
     }
 
     #[cfg(feature = "distributed-raft")]
@@ -601,8 +963,14 @@ impl TcpNetworkFactory {
             .iter()
             .map(|(id, node)| (*id, node.addr.clone()))
             .collect();
+        Self::new(peers)
+    }
+
+    /// Construct a network factory backed by a shared dynamic peer address map.
+    pub fn with_shared_peers(peers: Arc<std::sync::RwLock<HashMap<u64, String>>>) -> Self {
         Self {
             peers,
+            #[cfg(feature = "distributed-raft")]
             rpc_read_timeout: RPC_READ_TIMEOUT,
         }
     }
@@ -613,10 +981,12 @@ impl RaftNetworkFactory<SaciTypeConfig> for TcpNetworkFactory {
     type Network = TcpNetwork;
 
     async fn new_client(&mut self, target: u64, node: &BasicNode) -> TcpNetwork {
-        // Use the pre-stored address (from factory config) if available;
+        // Use the pre-stored address (from factory config / live join) if available;
         // fall back to the address advertised in the Raft BasicNode.
         let addr = self
             .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&target)
             .cloned()
             .unwrap_or_else(|| node.addr.clone());
@@ -627,6 +997,15 @@ impl RaftNetworkFactory<SaciTypeConfig> for TcpNetworkFactory {
 #[cfg(all(test, feature = "distributed-raft"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_over_the_transfer_cap_is_refused_before_connecting() {
+        assert!(TcpNetwork::snapshot_fits_transfer(SNAPSHOT_MAX_TRANSFER_BYTES).is_ok());
+        match TcpNetwork::snapshot_fits_transfer(SNAPSHOT_MAX_TRANSFER_BYTES + 1) {
+            Err(TransportError::EncodeError(m)) => assert!(m.contains("transfer cap"), "{m}"),
+            other => panic!("expected EncodeError, got {other:?}"),
+        }
+    }
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
@@ -824,7 +1203,7 @@ mod tests {
 
         let pool = PeerPool::new(listen_addr.to_string());
         let transfer_id = TRANSFER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let result = TcpNetwork::send_snapshot_chunks(&pool, vote, snapshot, transfer_id).await;
+        let result = TcpNetwork::send_snapshot_chunks(&pool, 2, vote, snapshot, transfer_id).await;
 
         assert!(
             result.is_ok(),
@@ -879,14 +1258,8 @@ mod tests {
         );
     }
 
-    /// `forward_proposal` returns an error when the leader returns
-    /// `ProposalResult { err }`.
-    #[tokio::test]
-    async fn test_forward_proposal_leader_error_response() {
-        use tokio::net::TcpListener;
-        use uuid::Uuid;
-
-        let addr = free_addr();
+    /// Spawn a TCP server answering every `ProposalForward` with `err`.
+    fn spawn_refusing_node(addr: SocketAddr, err: &'static str) {
         tokio::spawn(async move {
             let listener = TcpListener::bind(addr).await.unwrap();
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -894,7 +1267,7 @@ mod tests {
                     while let Ok(Some(_raw)) = read_frame(&mut stream).await {
                         let reply = RpcResponse::ProposalResult {
                             ok: None,
-                            err: Some("not leader".to_string()),
+                            err: Some(err.to_string()),
                         };
                         let bytes = serde_json::to_vec(&reply).unwrap();
                         let _ = write_frame(&mut stream, &bytes).await;
@@ -902,36 +1275,124 @@ mod tests {
                 });
             }
         });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let cmd = ConsensusCommand::AckClaim {
-            claim_id: Uuid::now_v7(),
-            instance_id: Uuid::now_v7(),
-        };
-        let result = forward_proposal(&addr.to_string(), cmd).await;
-        assert!(result.is_err(), "expected error from leader error response");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("not leader"),
-            "error message should contain 'not leader': {msg}"
-        );
     }
 
-    /// `forward_proposal` returns a connect error when the address is unreachable.
+    fn ack_claim() -> ConsensusCommand {
+        ConsensusCommand::AckClaim {
+            claim_id: uuid::Uuid::now_v7(),
+            instance_id: uuid::Uuid::now_v7(),
+        }
+    }
+
+    /// `forward_proposal` returns the leader's refusal when it answers
+    /// `ProposalResult { err }`.
+    #[tokio::test]
+    async fn test_forward_proposal_leader_error_response() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "state machine refused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Generic(msg)) => {
+                assert!(msg.contains("state machine refused"), "{msg}");
+            }
+            other => panic!("expected the leader's refusal, got {other:?}"),
+        }
+    }
+
+    /// A node that is no longer the leader answers `not leader`; the caller
+    /// sees a retryable distributed error, not a refusal of the command.
+    #[tokio::test]
+    async fn forward_proposal_to_a_follower_is_distributed() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "not leader");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("leadership moved"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader nothing answers for (it stopped) is a retryable distributed
+    /// error, so a runner retries its ack until the election settles.
     #[tokio::test]
     async fn test_forward_proposal_connect_failure() {
-        use uuid::Uuid;
-
         // Port 1 is never listening.
-        let cmd = ConsensusCommand::AckClaim {
-            claim_id: Uuid::now_v7(),
-            instance_id: Uuid::now_v7(),
-        };
-        let result = forward_proposal("127.0.0.1:1", cmd).await;
-        assert!(
-            result.is_err(),
-            "expected connection failure, got: {result:?}"
-        );
+        let result = forward_proposal("127.0.0.1:1", ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("unreachable"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader that closes the connection without answering is unreachable
+    /// too.
+    #[tokio::test]
+    async fn forward_proposal_closed_unanswered_is_distributed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame(&mut stream).await;
+                drop(stream);
+            }
+        });
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("connection reset"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader whose side resets the connection instead of closing it is
+    /// unreachable all the same: the runner retries through the election
+    /// rather than release and count the claim.
+    #[tokio::test]
+    async fn forward_proposal_reset_connection_is_distributed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame(&mut stream).await;
+                // Closing with a zero linger sends a reset, not a FIN.
+                let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+                drop(stream);
+            }
+        });
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("read frame"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
+    }
+
+    /// A leader that appended the entry but could not commit it in time
+    /// answers with its server-side timeout; the caller retries it as it
+    /// does a client-side one.
+    #[tokio::test]
+    async fn forward_proposal_server_side_timeout_is_distributed() {
+        let addr = free_addr();
+        spawn_refusing_node(addr, "server-side client_write timeout");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let result = forward_proposal(&addr.to_string(), ack_claim()).await;
+        match result {
+            Err(SaciError::Distributed(msg)) => {
+                assert!(msg.contains("timeout"), "{msg}");
+            }
+            other => panic!("expected a distributed error, got {other:?}"),
+        }
     }
 
     // ── Circuit breaker state machine tests ───────────────────────────────────
@@ -1051,6 +1512,62 @@ mod tests {
         assert_eq!(
             MAX_SNAPSHOT_CHUNK_BYTES, SNAPSHOT_CHUNK_BYTES,
             "client and server chunk caps must match"
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_peer_pools_drops_both_pools() {
+        let addr = "forget-peer-pools.invalid:1";
+        get_forward_pool(addr).await;
+        get_exchange_pool(addr).await;
+        assert!(FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr));
+        assert!(EXCHANGE_POOLS.lock().await.contains_key(addr));
+
+        forget_peer_pools(addr).await;
+        assert!(!FORWARD_PROPOSAL_POOLS.lock().await.contains_key(addr));
+        assert!(!EXCHANGE_POOLS.lock().await.contains_key(addr));
+    }
+
+    /// A response that does not decode counts against the peer's circuit and
+    /// its stream is dropped, never returned to the pool.
+    #[tokio::test]
+    async fn undecodable_response_counts_against_the_circuit_and_is_not_pooled() {
+        let addr = free_addr();
+        tokio::spawn(async move {
+            let listener = TcpListener::bind(addr).await.unwrap();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    while let Ok(Some(_)) = read_frame(&mut stream).await {
+                        if write_frame(&mut stream, b"not json").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let pool = Arc::new(PeerPool::new(addr.to_string()));
+        for i in 0..CIRCUIT_OPEN_THRESHOLD {
+            let err = send_pooled_rpc(
+                Arc::clone(&pool),
+                &addr.to_string(),
+                &RpcEnvelope::MembershipQuery,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                "probe",
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("response decode"), "{err}");
+            assert!(
+                pool.idle.lock().await.is_empty(),
+                "attempt {i} pooled its stream"
+            );
+        }
+        assert!(
+            pool.circuit.lock().await.is_open(),
+            "{CIRCUIT_OPEN_THRESHOLD} undecodable answers must open the circuit"
         );
     }
 }

@@ -20,7 +20,7 @@ fn default_true() -> bool {
 }
 
 /// One named 256-bit key source declared inside a top-level `encryption` block.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KeySpec {
     /// Key identifier (`1..=64` UTF-8 bytes) written into wire envelopes.
@@ -37,6 +37,19 @@ pub struct KeySpec {
     /// Inline base64-encoded 32-byte key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
+}
+
+/// Prints the key id and where the key comes from, never inline key material.
+impl std::fmt::Debug for KeySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeySpec")
+            .field("id", &self.id)
+            .field("env", &self.env)
+            .field("file", &self.file)
+            .field("hex", &self.hex.as_ref().map(|_| "[REDACTED]"))
+            .field("base64", &self.base64.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl KeySpec {
@@ -217,7 +230,7 @@ pub struct NodeCryptoConfig {
     /// Wire encoding: `"binary"` (default) or `"base64"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
-    /// Optional AEAD algorithm override.
+    /// Optional AEAD algorithm override (sink `encrypt` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<String>,
     /// Optional active key id override (sink `encrypt` only).
@@ -310,6 +323,10 @@ impl NodeCryptoConfig {
     }
 
     /// Validate all fields of this node encryption/decryption block.
+    ///
+    /// `allow_active_key` is `true` for a sink `encrypt` block, the only role
+    /// that chooses a key and an algorithm: a source `decrypt` block reads both
+    /// from each envelope, so it refuses `active_key` and `algorithm`.
     pub fn validate(&self, context: &str, allow_active_key: bool) -> SaciResult<()> {
         let mode = self.resolved_mode(context)?;
         if mode == "fields" {
@@ -321,6 +338,11 @@ impl NodeCryptoConfig {
         }
         self.resolved_encoding(context)?;
         if let Some(alg) = &self.algorithm {
+            if !allow_active_key {
+                return Err(SaciError::configuration(format!(
+                    "{context}: 'algorithm' is not allowed on source decrypt (decryption reads the algorithm from each envelope)"
+                )));
+            }
             validate_algorithm_name(context, alg)?;
         }
         if let Some(key) = &self.active_key {
@@ -439,4 +461,64 @@ pub(crate) fn resolve_cipher(
     };
 
     Ok(Arc::new(Cipher::new(provider, algorithm)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(algorithm: Option<&str>) -> NodeCryptoConfig {
+        NodeCryptoConfig {
+            mode: Some("payload".to_string()),
+            fields: None,
+            encoding: None,
+            algorithm: algorithm.map(str::to_string),
+            active_key: None,
+        }
+    }
+
+    #[test]
+    fn source_decrypt_refuses_an_algorithm_it_would_ignore() {
+        let err = node(Some("chacha20-poly1305"))
+            .validate("source 'in' decrypt", false)
+            .expect_err("decryption reads the algorithm from each envelope");
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.message()
+                .contains("'algorithm' is not allowed on source decrypt"),
+            "got: {err}"
+        );
+
+        node(Some("chacha20-poly1305"))
+            .validate("sink 'out' encrypt", true)
+            .expect("a sink picks its algorithm");
+        node(None)
+            .validate("source 'in' decrypt", false)
+            .expect("a source decrypt block without one is fine");
+    }
+
+    #[test]
+    fn debug_output_redacts_inline_key_material() {
+        let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let b64 = "ABEiM0RVZneImaq7zN3u/wARIjNEVWZ3iJmqu8zd7v8=";
+        let spec = KeySpec {
+            id: "k1".to_string(),
+            env: None,
+            file: None,
+            hex: Some(hex.to_string()),
+            base64: Some(b64.to_string()),
+        };
+        let cfg = ServiceEncryptionConfig {
+            algorithm: None,
+            active_key: "k1".to_string(),
+            keys: vec![spec.clone()],
+        };
+
+        for shown in [format!("{spec:?}"), format!("{cfg:?}")] {
+            assert!(!shown.contains(hex), "hex key leaked: {shown}");
+            assert!(!shown.contains(b64), "base64 key leaked: {shown}");
+            assert!(shown.contains("[REDACTED]"), "got: {shown}");
+            assert!(shown.contains("k1"), "the key id stays visible: {shown}");
+        }
+    }
 }

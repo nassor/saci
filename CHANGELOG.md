@@ -7,30 +7,412 @@
 
 ### Added
 
-- `crypto` feature (`saci::crypto`, included in `server`): AES-256-GCM and ChaCha20-Poly1305 AEAD data
-  encryption (`Cipher`, `KeyProvider`, `StaticKeyRing`), `EncryptedCodec` whole-payload stream and
-  message framing, selective field-level and full-batch column encryption (`encrypt_fields`,
-  `decrypt_fields`, `encrypt_batch_payload`, `decrypt_batch_payload`), and `EncryptingSink` /
-  `DecryptingSource` wrappers.
-- `tls` feature (`saci::tls`): shared rustls TLS and mTLS transport helpers (`TlsClientOptions`,
-  `TlsServerOptions`) adopted across `connector::peer`, `connector::tcp`, `connector::http`
+- `connector-udp`: the source's `multicast_interface` key names the local IPv4 address of the
+  interface to join `multicast_group` on, e.g. `"127.0.0.1"`; without it the OS picks the
+  interface of its multicast route, as before.
+- `crypto` feature (`saci::crypto`, included in `server`): AES-256-GCM and ChaCha20-Poly1305 data
+  encryption (`Cipher`, `KeyProvider`, `StaticKeyProvider`), `EncryptedCodec` whole-payload stream and
+  message framing, selective field-level and full-batch column encryption (`encrypt_batch` and
+  `decrypt_batch`, selected by `EncryptionMode::{Fields, Payload}`), `EncryptingSink` and
+  `DecryptingSource` wrappers, and `decrypt_stream`. `Cipher::sealer` and `Cipher::opener` return a
+  `Sealer` and an `Opener` that set their key up once for many seals or opens. Envelopes and streams
+  are format version 2 and a version 1 input is refused. Each stream, column and message batch is
+  sealed under its own derived key, and an encrypted file written by an appending sink holds several
+  streams that `decrypt_stream` reads in turn. `KeyMaterial` and the config's `KeySpec` print as
+  redacted. A retryable `KeyProvider` error, such as a key service outage, reaches the runner as
+  itself, so the batch is retried and its rows are not dropped as corrupt.
+- `tls` feature (`saci::tls`): shared rustls TLS and mTLS transport helpers (`ClientTlsConfig`,
+  `ServerTlsConfig`) adopted across `connector::peer`, `connector::tcp`, `connector::http`
   (`HttpListenSource`), and `connector::otlp`, plus `connector::postgresql` client certificate
-  authentication (`sslcert`, `sslkey`) and `connector::s3` server-side encryption (`sse="s3"|"kms"|"c"`).
+  authentication (`sslcert`, `sslkey`) and `connector::s3` server-side encryption
+  (`connection { encryption kind="sse_s3"|"sse_kms"|"sse_c" }`, with `kms_key_id` for KMS and
+  `customer_key_base64` or `customer_key_file` for SSE-C). A `tcp` sink gives up a TLS handshake
+  after 30 seconds.
 - `service`: declarative `encryption` keyring block (`ServiceEncryptionConfig`), `codec` `encryption`
   block (`CodecEncryptionConfig`), and `source` `decrypt` / `sink` `encrypt` blocks
-  (`NodeCryptoConfig`), with secret redaction in published topology details.
+  (`NodeCryptoConfig`), with key material redacted from `/topology`. A `decrypt` block reads the
+  algorithm from each envelope and refuses `algorithm` and `active_key`. A sink whose codec
+  encrypts refuses a local `heal` block and skips an inherited one, because it is sealed once at
+  finish and a rebuild would append a second, unfinished stream.
 - `operators` module (`saci::operators` and `saci::prelude`, Tokio-free and compatible with `wasm32-wasip3`):
   vectorized Arrow operators `FilterSystem`, `ProjectSystem`, `GroupBySystem`, `SortSystem`, `TopNSystem`,
   `UnnestSystem`, `JoinSystem` (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`), stateful event-time
   `IntervalJoinSystem`, stateful `LookupJoinSystem`, stateless and cross-batch `DeduplicateSystem` (with TTL
-  and key bounds), `Expr` parser and evaluator, and embedded `SqlQuery` / `SqlSystem`.
+  and key bounds), `Expr` parser and evaluator, and embedded `SqlQuery` / `SqlSystem`. A comparison
+  or arithmetic between a typed column and a literal follows one coercion table, so a string
+  literal against a date, timestamp, number or decimal is compared as that type, and a literal that
+  cannot be read as it is refused when the node is built. A key column of a `Timestamp` type with a
+  named time zone such as `"UTC"` hashes in `partition_by`, `exchange`, `group_by`, `join` and
+  `deduplicate`. `CONCAT` skips `NULL` arguments while `||`
+  returns `NULL`. `ORDER BY` and `GROUP BY` accept select-list positions, a qualified column name
+  matches only that qualifier, and an expression nested deeper than `MAX_EXPR_DEPTH` (256) is
+  refused. A non-equi `ON` condition applies to every join kind, `Left`, `Right`, `Full`, `Semi` and
+  `Anti` included.
+- `operators`: `RouteSystem` (`RouteMode::{Row, FirstRow, BatchAny, BatchAll}`, `BranchRule`,
+  `BranchPayloads`) sends rows, or whole batches, down labelled branches by SQL predicate.
+  `WindowAggregateSystem` (`WindowAggregateState`, `WindowColumns`, feature `windows`) aggregates
+  tumbling, sliding and session windows from one component into another across batches.
+- `operators`: `DataQualitySystem` (`QualityRule::{NotNull, NotEmpty, Regex, Range, InSet, Unique, Check}`,
+  `QualityFailureAction::{Quarantine, Drop, Fail}`, `DataQualityState`) sends passing rows to branch
+  `valid` and failing rows to `quarantine`, optionally into another component and with `__dq_rule`,
+  `__dq_column` and `__dq_reason` columns.
+- `pipeline`: `Pipeline::live_state::<C>()` declares a state component the host keeps in memory
+  between batches instead of decoding and encoding it around every run, and each stateful
+  operator's `state_id` names the state row it owns, so two operators of one kind in a pipeline keep
+  separate rows. `PipelineRuntime` gains the provided methods `keeps_live_state`,
+  `restore_live_state`, `run_live` and `encode_live_state`; a runtime that does not override them
+  runs as before. The service builds its operator nodes on live state and encodes it only to
+  persist it.
 - `windows`: `WindowFunction::count_distinct`, `variance`, `stddev`, `first`, `last`,
   `approx_percentile`, `string_agg`, `list_agg`, and `WindowFunction::multi(Vec<AggregateSpec>)`.
 - `dataset`: `Dataset::set_batch` and `Dataset::set_batch_named` for operators whose output row count
-  differs from the input dataset row count.
+  differs from the input dataset row count; rows already marked dead stay dead.
 - `service`: declarative `operator "<id>" kind="<kind>"` workflow nodes (`OperatorSpec`) executing
-  `sql`, `filter`, `project`, `group_by`, `sort`, `top_n`, `unnest`, `join`, `interval_join`,
-  `lookup_join`, and `deduplicate` natively inside a `saci-service` workflow DAG.
+  `sql`, `filter`, `project`, `group_by`, `window` (or a `group_by` carrying a `window` block),
+  `route`/`branch`, `quality`/`assert`, `sort`, `top_n`, `unnest`, `join`, `interval_join`,
+  `lookup_join` and `deduplicate` natively inside a `saci-service` workflow DAG. The build checks
+  column references against the input schema, refuses a `route` or `quality` output link whose
+  branch label is missing or not declared, refuses an out-of-range numeric option instead of
+  clamping it, and names the workflow and operator in every error.
+- `schema`: `EvolutionPolicy` (`strict`, `additive`, `widen`, `compatible`), `check_schema_compatibility`
+  and `evolve_batch`. `service`: `schema_evolution` on a `workflow`, `link`, `source` or `sink` lets a
+  batch whose schema differs from the receiving node's cross within that policy (default `strict`).
+- `service`: a source's `on_corrupt="fail"|"drop"|"dlq"` (default `fail`) isolates a record the
+  `ndjson`, `csv` or `avro` codec cannot decode: `drop` skips it, and `dlq` stores it in the
+  workflow's `dlq`, which it requires. `BatchReader` and `MessageDecoder` gain `set_skip_corrupt` and
+  `drain_corrupt` (`codec::CorruptRecord`).
+- `codec-avro`: Confluent, Apicurio and AWS Glue schema registries (`registry_url`, `registry_kind`,
+  `subject`, `auto_register`, `compatibility`, `apicurio_group`, `apicurio_id_kind`,
+  `apicurio_eight_byte_id`, `glue_registry_name`, `glue_schema_name`, `aws_region`,
+  `auth_basic_user`, `auth_basic_password`, `auth_bearer_token`; `SchemaRegistryConfig`,
+  `SchemaRegistryKind`, `CompatibilityMode`, `RegistryAuth`, `check_avro_compatibility`). A decoder
+  resolves the writer schema from the wire prefix and evolves the batch onto the declared schema; an
+  encoder registers the schema and checks compatibility. `apicurio_id_kind` (`global` or `content`)
+  names the id space an Apicurio prefix carries. A registry that cannot be reached is a retryable
+  error, not a corrupt record. A failed lookup is remembered for 5 seconds, and a connection
+  attempt gives up after 3 seconds.
+- `codec-csv`: options `delimiter` (one ASCII byte or `"tab"`), `quote`, `escape`, `comment`,
+  `null_value`, `null_regex` and `truncated_rows`; `CsvCodec::null_value` returns a `Result`. The
+  writer emits what the reader accepts under the same options: with `escape` it quotes a value that
+  holds the escape byte and doubles the byte, with `comment` it quotes every field, and an `escape`
+  equal to `quote` is refused.
+- `codec-parquet`: options `compression` (`uncompressed`, `snappy` default, `gzip`, `lz4`, `brotli`,
+  `zstd`), `compression_level`, `max_row_group_size`, `data_page_size_limit`, `dictionary_enabled`,
+  `bloom_filter_enabled`, `bloom_filter_fpp`, `bloom_filter_ndv`, `bloom_filter_columns` and
+  `statistics_enabled` (`none`, `chunk`, `page`). `bloom_filter_fpp` and `bloom_filter_ndv` apply to
+  the columns `bloom_filter_columns` lists.
+- `service`: `run "cron" expr="..." timezone="..."` (`RunMode::Cron`) re-runs a standalone workflow
+  on a 5- or 6-field cron expression or an `@yearly`, `@monthly`, `@weekly`, `@daily` or `@hourly`
+  macro (`schedule` is an alias of `expr`). The zone is UTC by default, a `+HH:MM` offset, or any
+  IANA zone from the tz database compiled into the binary, so Windows and hosts without tzdata
+  behave alike. A schedule fixed to one hour fires once at a DST fall-back, and an expression may
+  name a day of the month and a day of the week together. Fire times follow the system clock, so a
+  step back or a suspended host does not shift later fires. A pass that overruns its tick waits for
+  the next match.
+- `service`: a standalone `workflow` takes its own `run` node (`WorkflowSpec::run`), which overrides the
+  top-level `run`, so one process runs `stream` and `interval` or `cron` workflows side by side.
+  `mode "cluster"` refuses it.
+- `service`: `saci-service backfill <workflow>` (`--start`, `--end`, `--time-field`, `--param KEY=VALUE`,
+  `--reset-state`, `--url`, `--local`) and `POST /api/workflows/{id}/backfill` run one `once` pass of a
+  declared workflow beside the live one, listed under `backfill` in `GET /api/workflows`
+  (`WorkflowStatus::backfill`). They substitute `${start_date}`, `${end_date}` and every param, and
+  keep only rows whose time field falls in `[start, end]`. The backfill keeps its own processor
+  state, has no dead letter queue and emits no lineage events. A second request, or a node that
+  would share an exclusive resource with the live workflow, such as a `file` sink with the same
+  path, answers `409` (`LifecycleError::Conflict`).
+- `service`: live reload through `saci-service reload [--file]`, `POST /api/reload` (also
+  `POST /api/service/reload`) and `SIGHUP` on Unix. Every changed workflow is built before any running one
+  stops, so a bad config answers 400 and changes nothing and unchanged workflows keep running. A
+  changed workflow that holds an exclusive resource is stopped first and restarted from its previous
+  definition if the new one fails to build. A reload leaves a stopped workflow stopped, and
+  `/topology` shows the new definition of every reloaded workflow, a stopped-first one included.
+- `service`: `store "redb"` keeps up to 24 checkpoints of processor state and source positions in
+  `saci_checkpoints`, at most one every 5 minutes, so a saved cursor or prior costs no history row.
+  `saci-service cursor list|reset` (`--source`, `--to`, `--to-unix-ms`, `--items-processed`,
+  `--keep-priors`), `GET /api/workflows/{id}/cursors` and `POST /api/workflows/{id}/cursors/reset`
+  list them and restore the newest checkpoint at or before a time. The runner is stopped while the
+  reset applies and restarted after it. A reset reports one `seeks` entry per source
+  (`CursorResetReport::seeks`, `WorkflowCursorsReport::seeks`: `pending`, `rewound` or
+  `unsupported`).
+- `io`: `Source::seek` and `Source::position`, with `SeekTarget` and `SeekOutcome`. A source that
+  can move reports an opaque token from `position` at each checkpoint and re-delivers what followed
+  it after a reset; the default reports `Unsupported`. `kafka` (the group's committed offsets),
+  `nats` JetStream (a new consumer), `postgresql`, `mariadb` (`polling`, `cdc_trigger` and
+  `cdc_binlog`), `turso` and `clickhouse` polling sources (their stored cursor) and a `file` source
+  with `watch { state_path }` implement it.
+- `service`: a top-level `alerts` block sends `heal_exhausted`, `workflow_failed`, `dlq_recorded` and
+  `dlq_lost` events to `webhook`, `slack` and `pagerduty` targets. Each target filters by `events`;
+  `cooldown_ms` deduplicates per target, event, workflow and node (default 0, off); `timeout_ms` bounds
+  each delivery (default 5000). `workflow_failed` is sent with `http { control #false }` as well.
+  `AlertDispatcher::flush` delivers queued alerts for up to 5 seconds before the service exits. A
+  delivery error is logged by target id and never carries the target URL. A rejected reload keeps
+  the running alert targets.
+- `service`: a top-level `lineage` block (`enabled`, `endpoint`, `namespace`, `job_prefix`, `api_key`,
+  `emit_on "lifecycle"|"pass"`, `timeout_ms`) serves dataset and column lineage on `GET /api/lineage` and
+  `GET /api/workflows/{id}/lineage`. With `endpoint` set, it posts OpenLineage `RunEvent`s.
+- `connector-file`: the source reads `glob`, `compression` (`none`, `auto`, `gzip`, `zstd`, `br`),
+  `watch { poll_interval_ms settle_ms state_path stop_at_end }`, `hive_partitioning`,
+  `partition_filter` and `max_decompressed_bytes` (default 17179869184, so a compression bomb fails
+  instead of filling the disk). The sink writes `compression`, `partition_by`,
+  `include_partition_columns` and `rotate { max_rows max_bytes max_age_ms prefix suffix }`. A
+  partitioned or table sink without `rotate` rotates at 100000 rows, 128 MiB or 60 seconds, and an
+  idle partition is flushed by age on the next write. A compressed single-file sink needs
+  `truncate=#true`. A watch with `stop_at_end` waits for pending files to settle, and its state file
+  is written when the source finishes.
+- `connector-file`, `connector-s3`: `table_format { kind "delta"|"iceberg" }` reads and writes open
+  lakehouse tables, Parquet data files only. The source takes `version`, `timestamp_as_of` and
+  `schema_evolution`; the sink takes `write_mode "append"|"overwrite"|"merge"`, `merge_keys`,
+  `schema_evolution`, `compact_min_files`, `compact_target_bytes` (default 134217728, files at or
+  above it are left alone) and `max_commit_retries` (default 10). `delta` reads and writes
+  spec-conformant tables: checkpoints every 10 commits (`delta.checkpointInterval`), and on read
+  deletion vectors and column mapping. It refuses by name a reader feature outside `columnMapping`,
+  `deletionVectors`, `timestampNtz` and `vacuumProtocolCheck`, V2 checkpoints, a table with writer
+  version 3 to 6 or an unsupported writer feature, a write to a column-mapped table, and overwrite
+  or merge on an append-only table. `iceberg` reads and writes Apache Iceberg format version 2
+  file-system tables with copy-on-write commits, and reads position deletes; equality deletes and
+  catalog-managed tables are refused.
+- `connector-s3`: `connection { provider "s3"|"gcs"|"azure" }` with GCS (`service_account_path`,
+  `service_account_key`, `application_credentials`) and Azure (`account_name`, `access_key`,
+  `sas_token`, `client_id`, `client_secret`, `tenant_id`, `use_emulator`) credentials, plus the
+  `compression`, Hive partitioning, `partition_filter`, `max_decompressed_bytes` and `table_format`
+  keys of `file`. Secrets print as `<redacted>` in `Debug`.
+- `connector-otlp`: the `otlp-logs` (`OtlpLogsSource`, `OtlpLogsSink`, `/v1/logs`) and `otlp-traces`
+  (`OtlpTracesSource`, `OtlpTracesSink`, `/v1/traces`) connectors, with the push and pull modes of
+  `otlp-metrics`. A log's `body_type` column says whether `body` is text or the JSON of a structured
+  body, `flags` carries the trace flags of a log or span, and an instrumentation scope's
+  attributes travel under `otel.scope` in `attributes`, so all three survive a source to sink round
+  trip. A push `mode` block takes its signal's default path. The push receiver reads gzip request
+  bodies, answers `415` for another `content-encoding`, `413` past `max_body_bytes` and `400` for a
+  body it cannot read. A log whose `trace_id` or `span_id` has the wrong length reads as null, and
+  a span with one is left out and counted in `partial_success`.
+- `distributed::exchange`: `ExchangeRouter`, a peer-to-peer Arrow IPC shuffle between cluster
+  nodes that bypasses Raft, with a per-target outbox, receiver deduplication and byte-bounded
+  inboxes. It refuses a row over `MAX_EXCHANGE_IPC_BYTES` (about 12 MiB of Arrow IPC) at the
+  sender and drops that row's batch with an `exchange partition error` line.
+  `partition::PartitionMode` and `partition_batch` split a batch by hash, round-robin, broadcast
+  or gather. A `hash` exchange refuses a batch missing a key column, or an empty key list, at every
+  width and on empty batches; `TcpExchangeSender` and `ExchangeRouter::new` need `distributed-raft`.
+- `operators::ExchangeSystem` and the `operator kind="exchange"` node (aliases `repartition`,
+  `shuffle`). A peer batch is aligned to the local schema by column name; one with different
+  columns or types is dropped on its own and logged, and the stage keeps every other row. An
+  `exchange` operator whose `keys` names no column is refused, and one over the outbox high water
+  still drains its own inbox.
+- `service`: cluster DAG workflows (sources, operators, processors and sinks run on every voter)
+  and `link ... partition_by` (`PartitionBySpec`, exported from `saci::service` and
+  `saci::service::config`), which shuffles an edge's rows to the owning peer. A `partition_by`
+  link between two processors must carry exactly one component. A processor no link targets runs
+  on every pass. A cluster DAG polls no source while anything is queued for a peer; past 64 MiB
+  queued it also pauses the processors that feed the exchange. It sends in the background, so one
+  frozen peer does not stall its other rows. A workflow's `window`, `dlq` and `heal` blocks apply
+  to cluster DAG workflows as they do in standalone mode. A failed source poll counts in
+  `saci_workflow_pass_errors_total`. A stopping node runs its drain while a frozen peer holds a
+  send, and a processor run that already started is never cut short by shutdown. Sources stay
+  unfinished when a sink fails to finish at shutdown (`sink finish failed at shutdown; sources not
+  finished`), so the input is read again. Processor metrics are recorded once per run, a peer slice
+  of another component is not written to a sink, and a failed background exchange flush is logged
+  as `exchange flush task failed`.
+- `service`: `cluster { listen_addr auto_rebalance }`, dynamic membership through
+  `GET /api/cluster/members` and `POST /api/cluster/{join,leave,rebalance}` (the `POST` routes
+  mounted with `http { control #true }`, the default), and the
+  `saci-service cluster members|join|leave|rebalance` subcommands; `--removed-instance` takes a
+  UUID. A `join` or `leave` waits up to 25 seconds for a leader across an election; a change that
+  answers 504 completes in the background, and a failure after that is logged. `join` answers 409
+  for a known id at another address, an address another member holds (compared ignoring letter
+  case), a removed id, or a voter with `"voter": false`; a repeated `join` or `leave` that already
+  took effect answers 200. `rebalance` answers 409 when refused, 503 with no leader and 500
+  otherwise. The CLI reports an HTTP 408 like its own timeout: `no answer before the request timed
+  out; the change may have been applied, check 'cluster members'`. A voter `join` gives up after
+  `learner_catch_up_timeout` (10 minutes) and leaves the node a learner; a change refused while
+  another commits is `MembershipError::InProgress` (504); a voter `leave` that would leave half or
+  fewer voters reachable answers 409; `join` and `leave` bodies with unknown fields answer 422,
+  `rebalance` 400, and a `rebalance` without a JSON content type 415. A `rebalance` that has not
+  answered after 25 seconds answers 504. A `join` of a new node at an address that does not answer
+  the SACI peer protocol within 5 seconds answers 400, so no learner that never catches up is
+  committed.
+- `service` cluster: node ids are never reused. A `join` under a removed id answers 409, and a
+  removed node's `data_dir` refuses to start with a message saying so. A removed node hands its
+  queued exchange rows to the survivors before it exits. The leader notifies it for two minutes;
+  a voter or learner that restarts later asks the other voters and stops once more than half of
+  them answer and the answer at the highest term comes from a leader that no longer lists it.
+  A restarted node reads no source and claims no registered batch until the leader has replicated
+  to it once and more than half of the voters its own log lists have answered its own question,
+  one answer at the greatest term coming from a leader that lists it (or it leads with a quorum),
+  so a voter removed while it was down, even one a heartbeat sent before its removal reaches after the
+  restart, writes no sink before it is stopped: it asks as it starts, not after ten seconds
+  without a leader. A node whose own log already excludes it and that holds a
+  `bootstrap.lock` probes the voters and stops, and a node evicted as it stops writes `removed.lock`.
+- `service` cluster: a dynamic joiner that a seed admitted keeps asking every seed in turn until
+  it sees itself a voter, and a joiner stopped after its admission keeps its Raft files; one
+  admitted only as a learner asks for its promotion at its next start. A `409` from a seed ends
+  the join at once, and the start fails with `dynamic node {id} could not join through any seed`.
+  A manual rebalance takes its width from the leader's voter count, answering 503 when a
+  follower cannot read the leader's membership.
+- `service` cluster: auto-rebalance proposes when the voter count differs from the width of the
+  last rebalance, so once at startup on a cluster that has never rebalanced; a refused rebalance
+  is not retried until the voter count changes.
+- `PartitionSource::load_claimed_batch`, which hydrates a claimed row range, and
+  `CheckpointStore::save_accumulator_checkpoint`, which saves a window accumulator in one
+  fenced, atomic command on `RedbSharedStore`. A rebalance merges every accumulator chain head. An
+  accumulator save from a node whose replica has not applied a rebalance is refused and retried
+  from the new shard, a replayed save cannot bring back a checkpoint a later save superseded, and a
+  single-node rebalance does not overwrite an ack that committed while it ran.
+  `load_accumulator_shard` reports an existing empty shard.
+- `service`: `ClusterController::instance_id`, reported as `instance=` by `cluster members`, and
+  `ClusterStats::iteration_errors`.
+- `metrics`: `saci_exchange_outbox_entries` (exchange chunks queued for a peer and not yet
+  acknowledged), `saci_exchange_send_failures_total`, `saci_raft_voters` and
+  `saci_workflow_batches_poisoned_total`, for thirty-six series in all.
+- `service`: the `saci::cluster` log target, enabled at `warn` whatever `log_level` says and never
+  sampled. It carries refused exchange sends (at most once every 5 seconds per workflow and peer), dropped
+  batches, auto-rebalance refusals, poisoned batches, registered-batch run failures, state over
+  the checkpoint cap, membership changes that failed after their caller timed out, rows left
+  undelivered at shutdown, and a node's own removal. A failing cluster DAG source and a peer slice
+  that cannot be appended are logged there too.
+- `distributed`: `RunnerConfig::max_claim_releases` (default 8) and `PartitionSource::poison_batch`,
+  whose default reports that the source cannot poison. Every release counts toward the limit, a
+  processor error's and a stage checkpoint over the cap included, except processor state or an
+  accumulator over the checkpoint cap, a save refused after a rebalance, and a save still
+  leaderless when the lease runs out; a runner tracks consecutive releases for at most 1024
+  batches, and releases back off from 100 ms to 5 s. A poisoned batch is never claimed again, survives snapshots, cannot be registered
+  again under the same id, and is listed by `cluster members` and `GET /api/cluster/members`
+  (`poisoned_batches`).
+- `distributed-raft`: `ArrowRaftDriverConfig::membership_change_timeout` (default 25 s) and
+  `removal_notice_window` (default 120 s).
+- `distributed-raft`: `ConsensusCommand::{MemberRemoved, RebalancePartitions, SaveAccumulator}` and
+  `ConsensusResponse::{PartitionsRebalanced, MemberRemoved}`.
+- `service`: `serve_http_on(listener, state, cancel)` serves the HTTP control plane on a listener the
+  caller already bound, and `serve_http` binds its address and calls it. `ServeOptions::http_listener`
+  hands `serve` a bound listener to serve in place of `http.bind`. An `http.bind` on port 0 is bound
+  once and that socket is served, so no other process can take the announced port before the control
+  plane starts answering on it.
+
+### Changed
+
+- `mode "cluster"` accepts DAG workflows, several workflows beside at most one registered-batch
+  workflow, and `flow_control`, which paces cluster DAG sources. Its HTTP requests have a 35-second
+  timeout.
+- `service`: a workflow with `channel` sources or sinks, or with a `wasm`/`plugin` node whose runtime
+  came from `ServiceBuilder::runtime`, reports `restartable: true` and accepts `stop`, `start`,
+  `restart` and reload instead of answering 409. A `channel` consumer that restarts hands its
+  channel back, so a batch queued for it reaches the next source; a sink run that finishes before
+  any source starts leaves its batches for the source that starts later, and a producer waits once
+  `buffer` batches are queued with no source reading. Under a batch run mode a `channel` consumer
+  writes what it read when its pass ends; on a stop mid-pass, rows read straight into a sink are
+  written and rows read for a processor are dropped.
+- `service` cluster: the refusals of a `flow_control` or `heal` block, a processor `window`
+  block and a live source name the registered-batch workflow they apply to.
+- `distributed-raft` implies `windows`.
+- `distributed-raft`: requires `openraft` 0.10.2 and uses no deprecated openraft API. The peer
+  wire format carries the follower's full `AppendResult` (the accepted log id and the conflict
+  hint) in a SACI-owned `AppendReply` instead of openraft's v1 `AppendEntriesResponse`, and has no
+  compatibility across releases: stop every node to upgrade.
+- Dependencies: `regex`, `arrow-cast`, `arrow-arith`, `fnv` and `serde_bytes` are dependencies of every
+  build, and `arrow-array` enables `chrono-tz`. `parquet` builds with `brotli`, `flate2`, `lz4` and
+  `zstd`. `service` pulls `chrono`. `codec-avro` pulls `tls`, `reqwest`, `ring`, `hex`, `uuid` and
+  `chrono`. `connector-file` pulls `flate2`, `zstd`, `brotli`, `tempfile`, `chrono`, `roaring`,
+  `apache-avro` and `parquet`. `connector-s3` pulls `flate2`, `zstd`, `brotli`, `roaring`,
+  `apache-avro` and `parquet`, and enables `object_store`'s `gcp` and `azure` features. `crypto`
+  pulls `ring`, `zeroize`, `tempfile` and `base64`.
+
+### Fixed
+
+- `service` cluster: a node's registered-batch runner instance id is derived from `node.id`
+  (`53414349-4e4f-4445-` followed by the id as 16 hex digits) instead of a new UUID per start,
+  and a restarted runner resumes the accumulator chain it saved, so open windows survive a
+  restart instead of starting empty.
+- `distributed`: a registered-batch runner sweeps expired leases every 30 seconds even when its
+  caller re-enters `run` on every idle poll, so a crashed node's claimed batch returns to pending
+  once its lease expires.
+- `distributed`: a registered-batch runner retries a lease renewal, checkpoint, state or
+  accumulator save and ack that failed because the cluster has no leader, while its lease lasts,
+  so an election no longer costs a healthy batch, and a failed ack releases the claim instead of
+  leaving it held until its lease expires.
+- `distributed`: `saci_source_rows_total` no longer counts the window accumulator rows a claim
+  restores.
+- `distributed-raft`: a leader refuses to send a snapshot larger than the 256 MiB transfer cap
+  and logs `snapshot exceeds the peer transfer cap; the node cannot catch up` on
+  `saci::cluster`, instead of re-sending it on every retry for the receiver to refuse.
+- `distributed-raft`: stopping a `RaftTcpServer` also closes the connections it accepted, so a
+  node restarted on the same port inside one process is reached instead of its stopped
+  predecessor.
+- `distributed`: a registered-batch runner hands each batch the processor state its previous
+  batch returned, kept in memory. The chain survives the runner's idle pauses, and a follower
+  whose replica has not yet applied its own save no longer runs a batch on stale state.
+- `distributed-raft`: a proposal that reaches a leader whose quorum lease lapsed is retried for
+  up to 5 seconds instead of failing with an unexpected response, and so is one refused with no
+  leader named right after such a lapse, while the election that replaced the leader settles.
+- `service` cluster: a stopping node finishes and acks the registered batch it is running, for up
+  to 10 seconds, instead of leaving it to its lease.
+- `distributed-raft`: an `ArrowRaftDriver` task finishes only once `raft-log.redb` is closed, so
+  a cluster node stopped and started again inside one process no longer fails with `Database
+  already open`.
+- `distributed-raft`: a proposal whose caller gave up waiting is dropped instead of committing
+  once the cluster has a quorum again.
+- `distributed-raft`: a peer listed in `ArrowRaftDriverConfig::peers` (a cluster node's `peer`
+  table) keeps its configured address when the membership advertises another one, at
+  `initialize` and on every membership change, so Raft and exchange traffic keeps going through
+  the address this node was told to use (a proxy, a NAT or a split-horizon name).
+- `distributed-raft`: a proposal forwarded to a leader that stopped (the connection fails or
+  closes unanswered) fails with a retryable `SaciError::Distributed`, so a runner retries its
+  renewal or save until the new leader answers, within the claim's lease, and its ack for up to
+  30 s, instead of leaving the claim held until its lease runs out and the next sweep.
+- `windows`: `WindowedSystem` and `window::sliding_ids` no longer assign a row to a sliding window
+  that does not contain its timestamp, which happened when the size is not a multiple of the
+  slide. `window::tumbling_id` and `window::sliding_ids` saturate near the `i64` limits instead of
+  overflowing.
+- `windows`: a `TimestampMicrosecond` or `TimestampNanosecond` value before the epoch floors to the
+  earlier millisecond instead of truncating toward zero.
+- `windows`: a key that contains a NUL character no longer hashes like a different multi-column key,
+  and `-0.0` and `0.0` key values share one window.
+- `windows`: a `key_by` column of a `Timestamp` type with a named time zone such as `"UTC"` hashes
+  instead of failing every batch with `Invalid timezone`: `saci` now enables arrow's `chrono-tz`.
+
+### Breaking
+
+- `http`: `ServerTls` is removed. `HttpListenConfig::tls` takes `saci::tls::ServerTlsConfig`, which
+  also carries `client_ca_file` for mutual TLS.
+- `service`: `RunMode` gained `Cron { expr, timezone }` and is not `#[non_exhaustive]`, so an
+  exhaustive `match` on it needs the new arm.
+- `service`: `ServiceState` gained `cluster: ClusterSlot`, `cluster_control: bool` and `lineage`,
+  present in every build, so a `ServiceState` literal compiles whether or not another crate turns
+  on `service-cluster`. `WorkflowStatus` gained `backfill` and `LifecycleError` gained `Conflict`, so
+  a struct literal or an exhaustive `match` needs the new item.
+- New public fields: `ServiceConfig::{encryption, alerts, lineage}`, `ServeOptions::http_listener`,
+  `WorkflowSpec::{operator, run, schema_evolution}`, `SourceSpec::{decrypt, schema_evolution, on_corrupt}`,
+  `SinkSpec::{encrypt, schema_evolution}`, `LinkSpec::{partition_by, schema_evolution}`,
+  `CodecSpec::encryption`, `BuiltEdge::partition_by`, `ClusterStats::iteration_errors`,
+  `ClusterConfig::{listen_addr, auto_rebalance}`, `RunnerConfig::{dynamic_partition, max_claim_releases}`,
+  `ArrowRaftDriverConfig::{membership_change_timeout, removal_notice_window, learner_catch_up_timeout}`,
+  `TcpSourceConfig::tls`, `TcpSinkConfig::tls`, `PeerSourceConfig::tls`, `PeerSinkConfig::tls`,
+  `otlp::{PushMode, PullMode, OtlpMetricsSourceConfig, OtlpMetricsSinkConfig}::tls`,
+  `postgresql::ConnectionConfig::{sslcert, sslkey}`, `UdpSourceConfig::multicast_interface`,
+  `FileSourceConfig::{glob, compression, hive_partitioning, partition_filter, watch, table_format,
+  max_decompressed_bytes}`,
+  `FileSinkConfig::{compression, partition_by, include_partition_columns, rotate, table_format}`,
+  `S3SourceConfig::{compression, hive_partitioning, partition_filter, table_format,
+  max_decompressed_bytes}`, `S3SinkConfig::{compression, partition_by, include_partition_columns,
+  table_format}`, and the `s3::ConnectionConfig` provider, encryption and credential fields.
+  Struct literals naming these types need the new fields.
+- `distributed-raft`: a rolling upgrade from an earlier release is not supported; stop every node,
+  upgrade, then start. An older node cannot decode the `SaveAccumulator`, `RebalancePartitions` and
+  `MemberRemoved` log entries or a version 3 snapshot.
+- `distributed-raft`: `ConsensusCommand` and `ConsensusResponse` are not `#[non_exhaustive]` and
+  gained variants (commands `MemberRemoved`, `RebalancePartitions` and `SaveAccumulator`; responses
+  `PartitionsRebalanced` and `MemberRemoved`),
+  so an exhaustive `match` on either needs the new arms.
+- `distributed-raft`: snapshots are version 3 and refuse version 2. `dump_state` returns a fifth
+  element and `restore_state` takes it as a trailing parameter: the replicated metadata entries.
+- `service` cluster config: `validate` refuses a peer `addr` with leading or trailing whitespace,
+  two peers sharing one `addr`, a `listen_addr` equal to another peer's `addr`, a `listen_addr`
+  that differs from this node's own `ip:port` peer `addr`, a hostname as this node's own peer
+  `addr` without `listen_addr`, and an IPv6 host without brackets or with an unclosed or invalid
+  one.
+- `service` cluster config: `validate` also refuses a peer `addr` whose port has a sign or a
+  leading zero (`h:+9000`, `h:09000`), a non-IP host with characters other than ASCII letters,
+  digits, `.` and `-`, two peer `addr`s differing only in letter case, `heartbeat_interval_ms 0`,
+  an `election_timeout_ms` at or below `heartbeat_interval_ms` (previously refused only by
+  `serve`), an `election_timeout_ms` above `u64::MAX / 2`, and an enabled `http.bind` on this
+  node's Raft peer port.
 
 ## 0.3.1 - 2026-11-21
 

@@ -106,6 +106,7 @@ impl UdpSource {
         let UdpSourceConfig {
             bind,
             multicast_group,
+            multicast_interface,
             buffer,
         } = config;
         let socket = std::net::UdpSocket::bind(&bind).map_err(|e| {
@@ -119,7 +120,7 @@ impl UdpSource {
             .map_err(|e| SaciError::configuration(format!("UdpSource: local_addr failed: {e}")))?;
 
         if let Some(group) = multicast_group {
-            join_multicast(&socket, group, local_addr, &bind)?;
+            join_multicast(&socket, group, multicast_interface, local_addr, &bind)?;
         }
 
         let (tx, rx) = mpsc::channel(buffer);
@@ -171,7 +172,8 @@ impl UdpSource {
     }
 }
 
-/// Join `group` on the interface `bind` chose.
+/// Join `group` on `interface`, or on the interface of the OS's multicast
+/// route when it is `None`.
 ///
 /// One group per source. Several receivers on one host would need
 /// `SO_REUSEADDR`, which tokio's socket does not expose, so the answer there
@@ -179,6 +181,7 @@ impl UdpSource {
 fn join_multicast(
     socket: &std::net::UdpSocket,
     group: IpAddr,
+    interface: Option<Ipv4Addr>,
     local_addr: SocketAddr,
     bind: &str,
 ) -> Result<(), SaciError> {
@@ -188,7 +191,9 @@ fn join_multicast(
         )));
     }
     let joined = match (group, local_addr.ip()) {
-        (IpAddr::V4(g), IpAddr::V4(_)) => socket.join_multicast_v4(&g, &Ipv4Addr::UNSPECIFIED),
+        (IpAddr::V4(g), IpAddr::V4(_)) => {
+            socket.join_multicast_v4(&g, &interface.unwrap_or(Ipv4Addr::UNSPECIFIED))
+        }
         (IpAddr::V6(g), IpAddr::V6(_)) => socket.join_multicast_v6(&g, 0),
         _ => {
             return Err(SaciError::configuration(format!(
@@ -265,6 +270,19 @@ async fn receive(
                 let had_corrupt = !drained.is_empty();
                 if had_corrupt && let Ok(mut guard) = corrupt.lock() {
                     guard.extend(drained);
+                }
+                // The runner drains `corrupt` only after `next_batch` returns,
+                // so a datagram that yielded isolated records and no batch
+                // wakes it with an empty one, or they would pile up until the
+                // next valid datagram. Runners skip a batch of no rows.
+                if had_corrupt
+                    && !matches!(decoded, Ok(Some(_)))
+                    && tx
+                        .send(RecordBatch::new_empty(Arc::clone(&schema)))
+                        .await
+                        .is_err()
+                {
+                    return SaciError::generic("UdpSource: dropped");
                 }
                 let spent = match decoded {
                     Ok(Some(batch)) => {
@@ -452,6 +470,7 @@ mod tests {
         let config = UdpSourceConfig {
             bind: bind.to_string(),
             multicast_group,
+            multicast_interface: None,
             buffer,
         };
         UdpSource::new(config, test_schema(), codec)
@@ -612,13 +631,20 @@ mod tests {
         assert_eq!(values(&received), vec![9]);
     }
 
-    /// Multicast delivery depends on the host's interfaces and routing, so a
-    /// join that the OS refuses is an absence rather than a failure. A join
-    /// that succeeded and delivers nothing is a failure.
+    /// The group is joined and sent on the loopback interface, so no host
+    /// firewall filtering real interfaces sits between sender and receiver.
+    /// A join the OS refuses is an absence rather than a failure; a join that
+    /// succeeded and delivers nothing is a failure.
     #[tokio::test]
     async fn a_multicast_group_is_received() {
         let group: IpAddr = "239.255.0.1".parse().expect("parse group");
-        let mut source = match source_at("0.0.0.0:0", Some(group), 4, arrow_ipc()) {
+        let config = UdpSourceConfig {
+            multicast_group: Some(group),
+            multicast_interface: Some(Ipv4Addr::LOCALHOST),
+            buffer: 4,
+            ..UdpSourceConfig::new("0.0.0.0:0")
+        };
+        let mut source = match UdpSource::new(config, test_schema(), arrow_ipc()) {
             Ok(source) => source,
             Err(e) => {
                 println!("SKIP: multicast unavailable: {e}");
@@ -628,10 +654,17 @@ mod tests {
         let port = source.local_addr().port();
         let payloads = encode(&arrow_ipc(), &[4]);
 
-        let sender = UdpSocket::bind("0.0.0.0:0").await.expect("bind sender");
+        let sender = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("sender socket");
         sender
-            .send_to(&payloads[0], (group, port))
-            .await
+            .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+            .expect("send on loopback");
+        sender
+            .send_to(&payloads[0], &SocketAddr::new(group, port).into())
             .expect("send to the group");
 
         let received = tokio::time::timeout(Duration::from_secs(5), source.next_batch())
@@ -706,6 +739,33 @@ mod tests {
             .expect("receive")
             .expect("one batch");
         assert_eq!(values(&received), vec![6]);
+    }
+
+    /// The runner drains corrupt records only after `next_batch` returns, so a
+    /// datagram that isolates a record and yields no rows must still wake it,
+    /// with a batch of no rows, or the record waits for the next valid
+    /// datagram.
+    #[tokio::test]
+    async fn a_datagram_isolated_as_corrupt_wakes_the_runner_with_an_empty_batch() {
+        let mut source = source_at("127.0.0.1:0", None, 4, ndjson()).expect("bind");
+        source.set_skip_corrupt(true);
+        let addr = source.local_addr();
+
+        let sender = sender().await;
+        sender
+            .send_to(b"{not json}", addr)
+            .await
+            .expect("send a malformed datagram");
+
+        let woken = tokio::time::timeout(Duration::from_secs(5), source.next_batch())
+            .await
+            .expect("a corrupt-only datagram must wake next_batch")
+            .expect("receive")
+            .expect("a wake batch");
+        assert_eq!(woken.num_rows(), 0);
+        let corrupt = source.drain_corrupt();
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, b"{not json}");
     }
 
     /// One receive loop serves every producer: two sockets each sending once

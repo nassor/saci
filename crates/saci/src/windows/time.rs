@@ -10,8 +10,11 @@ use crate::error::SaciError;
 /// - `Int64`: passed through as-is (assumed to be milliseconds)
 /// - `TimestampMillisecond`: converted directly
 /// - `TimestampSecond`: multiplied by 1000
-/// - `TimestampMicrosecond`: divided by 1000 (truncates)
-/// - `TimestampNanosecond`: divided by 1_000_000 (truncates)
+/// - `TimestampMicrosecond`: divided by 1000, rounding toward negative
+///   infinity (a pre-epoch sub-millisecond value floors to the earlier
+///   millisecond)
+/// - `TimestampNanosecond`: divided by 1_000_000, rounding toward negative
+///   infinity
 pub fn to_ms_array(col: &ArrayRef) -> Result<Int64Array, SaciError> {
     crate::operators::time::to_ms_array(col)
 }

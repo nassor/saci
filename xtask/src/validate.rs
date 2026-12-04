@@ -18,9 +18,11 @@
 //! 1. Build the processor components it loads (wasm components, native
 //!    plugins; the quickstart build runs its own task). A config whose
 //!    toolchains are missing is recorded as failed and does not stop the rest.
-//! 2. Build `saci-service` once with `--all-features` and reuse that binary
-//!    for both Pass 1 and Pass 2 (Pass 1 exercises the example-selected features,
-//!    and `--all-features` includes every feature any example declares).
+//! 2. Build `saci-service` once and reuse that binary for both Pass 1 and
+//!    Pass 2. A full run uses `--all-features`, which includes every feature
+//!    any example declares. An `--only` run builds `server` plus the selected
+//!    entries' own `Example::features` for Pass 1, so a missing declaration
+//!    shows locally, then rebuilds with `--all-features` for Pass 2.
 //! 3. Write a temp copy with the entry's `variables` block and run
 //!    `saci-service validate --config <copy>`.
 //!
@@ -58,7 +60,7 @@
 use std::path::PathBuf;
 
 use crate::examples::{
-    EXAMPLES, Example, build_service_all_features, inject, inject_variables,
+    EXAMPLES, Example, build_service, build_service_all_features, inject, inject_variables,
     prebuild_all_artifacts, service_binary,
 };
 use crate::sh::{Ctx, Result};
@@ -210,8 +212,13 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
 
-    ctx.log("building saci-service (--all-features, shared across both passes)");
-    build_service_all_features(&ctx)?;
+    if only.is_some() {
+        ctx.log("building saci-service (server plus the selected examples' features)");
+        build_service(&ctx, &buildable)?;
+    } else {
+        ctx.log("building saci-service (--all-features, shared across both passes)");
+        build_service_all_features(&ctx)?;
+    }
     let binary = service_binary(&ctx);
 
     let tmp = std::env::temp_dir();
@@ -234,6 +241,12 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     let passed = buildable.len() - validate_failures.len();
+
+    if only.is_some() {
+        // Pass 2 covers every config file, so it needs every feature.
+        ctx.log("building saci-service (--all-features, for the config-only pass)");
+        build_service_all_features(&ctx)?;
+    }
 
     // Pass 2: config-only, every examples/configs/*.kdl file. Independent of
     // --only and of pass 1 above: it needs no processor artifact, so every

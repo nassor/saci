@@ -124,9 +124,10 @@ Reach for SACI when:
 - Schemas are wide, tens to hundreds of columns, and each step touches a few.
 - Recovery time is a design constraint.
 
-Look elsewhere when you want SQL ([DataFusion](https://datafusion.apache.org/) has a query
-planner; SACI has none), when you need exactly-once delivery (recovery is at-least-once, so a sink
-must tolerate a repeated batch), or when you have fewer than about 10k rows and a `Vec` would do.
+Look elsewhere when you want a SQL query planner ([DataFusion](https://datafusion.apache.org/) has
+one; SACI's embedded `SqlSystem` runs one `SELECT` as written and plans nothing), when you need
+exactly-once delivery (recovery is at-least-once, so a sink must tolerate a repeated batch), or
+when you have fewer than about 10k rows and a `Vec` would do.
 
 ## Why columns
 

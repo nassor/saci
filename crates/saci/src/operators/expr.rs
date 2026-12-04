@@ -1,28 +1,88 @@
 //! Vectorized expression AST, SQL-style expression parser, [`FilterSystem`], and [`ProjectSystem`].
+//!
+//! # Evaluation model
+//!
+//! [`Expr::evaluate`] returns one value per input row. Internally a constant
+//! (a literal, or an expression over literals only) stays a one-row
+//! scalar and meets arrays through Arrow's `Datum` kernels, so
+//! `price > 100` never builds a column of `100`s. [`Expr::data_type`] runs the
+//! same evaluator over a zero-row batch, so a planned schema cannot disagree
+//! with the evaluated one.
+//!
+//! # Typing rules
+//!
+//! * A literal adapts to the other operand: `x_i32 + 5` is `Int32`, and
+//!   `price > 100` against a decimal column compares exactly.
+//! * A text literal compared with a number, boolean, date, timestamp or
+//!   decimal is parsed as that type (`amount > '100'`). A text literal that does
+//!   not parse, or that would lose digits (a time part on a date, more
+//!   fractional-second digits than the unit holds), is a configuration error
+//!   that names the literal. The decision depends on the literal and the other
+//!   operand's type only, so it holds for zero-row batches too.
+//! * Two columns of different types meet at one common type (integers widen,
+//!   decimals take the wider scale, timestamps the finer unit); text against a
+//!   decimal needs an explicit `CAST`.
+//! * Integer arithmetic is checked: overflow and division by zero are errors.
+//! * `CONCAT(...)` skips `NULL` arguments; `a || b` is `NULL` when either side
+//!   is.
+//! * An expression is at most [`MAX_EXPR_DEPTH`] levels tall and nests
+//!   parentheses, calls and `CASE` at most 64 levels deep, so a hostile
+//!   expression cannot exhaust the stack in the parser, `Clone`, `Drop` or the
+//!   evaluator.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use arrow_arith::boolean::{and_kleene, is_not_null, is_null, not, or_kleene};
 use arrow_arith::numeric::{add, div, mul, neg, rem, sub};
+use arrow_array::builder::StringBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Date32Type, Float64Type, Int64Type};
+use arrow_array::types::{Decimal128Type, Float32Type, Float64Type, Int64Type, UInt32Type};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
-    new_null_array,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray, Datum, Decimal128Array,
+    Float32Array, Float64Array, Int64Array, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    Scalar, StringArray, TimestampMillisecondArray, UInt32Array, new_null_array,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use arrow_select::filter::filter_record_batch;
+use arrow_select::concat::concat;
+use arrow_select::filter::{filter, filter_record_batch, prep_null_mask_filter};
+use arrow_select::take::take;
 use arrow_select::zip::zip;
 use async_trait::async_trait;
+use fnv::FnvHashSet;
 
 use crate::dataset::{Dataset, intern_component_name};
 use crate::error::{SaciError, SaciResult};
 use crate::system::{System, SystemMeta};
+
+use super::aggregate::{AggregateOp, AggregateSpec};
+
+/// The tallest an expression may be: the longest path from its root to a
+/// leaf, counting operators, parentheses, function calls, `CASE`/`CAST` and
+/// aggregate arguments. A left-associative chain `a + b + c ...` is as tall as
+/// it has operands.
+///
+/// Parsing fails past this height, so an expression held by the engine is
+/// always safe to evaluate, clone and drop recursively.
+pub const MAX_EXPR_DEPTH: usize = 256;
+
+/// The deepest the parser itself recurses: parentheses, call arguments, `IN`
+/// items, `CASE` parts, `CAST` and aggregate arguments inside one another.
+/// Each level costs the parser a dozen frames, about 12 KiB of stack in an
+/// unoptimized build, so this stays well inside a 1 MiB stack. Operator
+/// chains are parsed by loops and are bounded by [`MAX_EXPR_DEPTH`] alone.
+const MAX_PARSE_NESTING: usize = 64;
+
+fn nested_too_deep() -> SaciError {
+    SaciError::configuration(format!(
+        "expression is nested deeper than {MAX_EXPR_DEPTH} levels"
+    ))
+}
 
 /// A typed literal scalar value inside an [`Expr`].
 #[derive(Debug, Clone, PartialEq)]
@@ -62,12 +122,6 @@ impl ScalarValue {
             Self::Float64(v) => Arc::new(Float64Array::from(vec![*v; len])),
             Self::Utf8(s) => Arc::new(StringArray::from(vec![Some(s.as_str()); len])),
         }
-    }
-
-    /// Returns a 1-row scalar `Datum` array suitable for Arrow scalar kernels.
-    #[must_use]
-    pub fn to_scalar_array(&self) -> ArrayRef {
-        self.to_array(1)
     }
 }
 
@@ -116,7 +170,7 @@ pub enum BinaryOp {
     And,
     /// `OR`
     Or,
-    /// `||` string concatenation
+    /// `||` string concatenation (`NULL` when either side is `NULL`)
     Concat,
     /// `LIKE` (case-sensitive SQL pattern match)
     Like,
@@ -134,30 +188,6 @@ pub enum BinaryOp {
     NotRegexMatch,
     /// `!~*` (negated case-insensitive regex match)
     NotRegexIMatch,
-}
-
-impl BinaryOp {
-    fn is_comparison(self) -> bool {
-        matches!(
-            self,
-            Self::Eq
-                | Self::Ne
-                | Self::Lt
-                | Self::Le
-                | Self::Gt
-                | Self::Ge
-                | Self::IsDistinctFrom
-                | Self::IsNotDistinctFrom
-                | Self::Like
-                | Self::ILike
-                | Self::NotLike
-                | Self::NotILike
-                | Self::RegexMatch
-                | Self::RegexIMatch
-                | Self::NotRegexMatch
-                | Self::NotRegexIMatch
-        )
-    }
 }
 
 /// Unary operators supported by [`Expr`].
@@ -184,11 +214,14 @@ pub enum ScalarFunc {
     Trim,
     /// `LENGTH(s)` / `CHAR_LENGTH(s)`
     Length,
-    /// `SUBSTRING(s, start[, len])` (1-based SQL indexing)
+    /// `SUBSTRING(s, start[, len])`: the characters at 1-based positions
+    /// `[start, start + len)`; positions before 1 are dropped, so
+    /// `SUBSTRING('abcdef', 0, 3)` is `'ab'`.
     Substring,
-    /// `CONCAT(a, b, ...)`
+    /// `CONCAT(a, b, ...)`: joins its arguments and skips `NULL` ones (unlike
+    /// `||`, which is `NULL` when either side is).
     Concat,
-    /// `REPLACE(s, from, to)`
+    /// `REPLACE(s, from, to)`: an empty `from` leaves `s` unchanged.
     Replace,
     /// `CONTAINS(s, needle)`
     Contains,
@@ -196,7 +229,8 @@ pub enum ScalarFunc {
     StartsWith,
     /// `ENDS_WITH(s, suffix)`
     EndsWith,
-    /// `ABS(x)`
+    /// `ABS(x)`: exact for integers and decimals; `ABS` of the minimum signed
+    /// integer is an error.
     Abs,
     /// `CEIL(x)`
     Ceil,
@@ -218,7 +252,9 @@ pub enum ScalarFunc {
     EpochMs,
     /// `DATE_TRUNC(unit, ts)` — truncates timestamp/epoch-ms to `'second'|'minute'|'hour'|'day'`.
     DateTrunc,
-    /// `REGEXP_LIKE(s, pattern[, flags])` / `REGEXP_MATCH(s, pattern[, flags])`
+    /// `REGEXP_LIKE(s, pattern[, flags])` / `REGEXP_MATCH(s, pattern[, flags])`;
+    /// `flags` is any of `i` (ignore case), `c` (case-sensitive), `m`
+    /// (multi-line), `s` (dot matches newline).
     RegexpLike,
 }
 
@@ -252,6 +288,78 @@ impl ScalarFunc {
                 "unknown scalar function '{name}'"
             ))),
         }
+    }
+
+    /// The SQL name used in error messages.
+    fn sql_name(self) -> &'static str {
+        match self {
+            Self::Lower => "LOWER",
+            Self::Upper => "UPPER",
+            Self::Trim => "TRIM",
+            Self::Length => "LENGTH",
+            Self::Substring => "SUBSTRING",
+            Self::Concat => "CONCAT",
+            Self::Replace => "REPLACE",
+            Self::Contains => "CONTAINS",
+            Self::StartsWith => "STARTS_WITH",
+            Self::EndsWith => "ENDS_WITH",
+            Self::Abs => "ABS",
+            Self::Ceil => "CEIL",
+            Self::Floor => "FLOOR",
+            Self::Round => "ROUND",
+            Self::Sqrt => "SQRT",
+            Self::Power => "POWER",
+            Self::Coalesce => "COALESCE",
+            Self::IfNull => "IFNULL",
+            Self::NullIf => "NULLIF",
+            Self::EpochMs => "EPOCH_MS",
+            Self::DateTrunc => "DATE_TRUNC",
+            Self::RegexpLike => "REGEXP_LIKE",
+        }
+    }
+
+    /// Accepted argument counts: `(minimum, maximum)`, `None` for no maximum.
+    pub(crate) fn arity(self) -> (usize, Option<usize>) {
+        match self {
+            Self::Lower
+            | Self::Upper
+            | Self::Trim
+            | Self::Length
+            | Self::Abs
+            | Self::Ceil
+            | Self::Floor
+            | Self::Sqrt
+            | Self::EpochMs => (1, Some(1)),
+            Self::Contains
+            | Self::StartsWith
+            | Self::EndsWith
+            | Self::Power
+            | Self::NullIf
+            | Self::IfNull
+            | Self::DateTrunc => (2, Some(2)),
+            Self::Replace => (3, Some(3)),
+            Self::Substring | Self::RegexpLike => (2, Some(3)),
+            Self::Round => (1, Some(2)),
+            Self::Coalesce => (1, None),
+            Self::Concat => (0, None),
+        }
+    }
+
+    /// Refuses a call with `got` arguments the function does not accept.
+    pub(crate) fn check_arity(self, got: usize) -> SaciResult<()> {
+        let (min, max) = self.arity();
+        if got >= min && max.is_none_or(|m| got <= m) {
+            return Ok(());
+        }
+        let expected = match max {
+            Some(m) if m == min => format!("{min}"),
+            Some(m) => format!("{min} to {m}"),
+            None => format!("at least {min}"),
+        };
+        Err(SaciError::configuration(format!(
+            "{} expects {expected} argument(s), got {got}",
+            self.sql_name()
+        )))
     }
 }
 
@@ -321,6 +429,15 @@ pub enum Expr {
         /// Positional arguments.
         args: Vec<Expr>,
     },
+    /// Aggregate call such as `SUM(amount)` or `COUNT(*)`. Only
+    /// [`SqlQuery`](super::SqlQuery) parses and plans these; every other
+    /// parser refuses them, and evaluating one directly is an error.
+    Aggregate {
+        /// Aggregate operation.
+        op: AggregateOp,
+        /// Input expression (`None` only for `COUNT(*)`).
+        arg: Option<Box<Expr>>,
+    },
 }
 
 impl Expr {
@@ -372,9 +489,14 @@ impl Expr {
 
     /// Parses a SQL-style scalar expression string into an [`Expr`].
     ///
+    /// Aggregate functions are refused: they only make sense in a
+    /// [`SqlQuery`](super::SqlQuery).
+    ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] on syntax errors or trailing tokens.
+    /// Returns [`SaciError::Configuration`] on syntax errors, a function called
+    /// with the wrong number of arguments, an aggregate call, an expression
+    /// nested deeper than [`MAX_EXPR_DEPTH`], or trailing tokens.
     pub fn parse(input: &str) -> SaciResult<Self> {
         let tokens = tokenize(input)?;
         if tokens.is_empty() {
@@ -406,6 +528,12 @@ impl Expr {
                     fn_name
                 }
             }
+            Self::Aggregate { op, arg } => {
+                let col = arg
+                    .as_ref()
+                    .map_or_else(|| "all".to_string(), |e| e.default_alias());
+                AggregateSpec::new(col, op.clone()).output_name()
+            }
             _ => "expr".to_string(),
         }
     }
@@ -419,157 +547,159 @@ impl Expr {
     }
 
     fn collect_columns(&self, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+        if let Self::Column(name) = self {
+            if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+            return;
+        }
+        self.for_each_child(&mut |child| child.collect_columns(out, seen));
+    }
+
+    /// Calls `f` on every direct child expression, in evaluation order.
+    pub(crate) fn for_each_child(&self, f: &mut dyn FnMut(&Expr)) {
         match self {
-            Self::Column(name) => {
-                if seen.insert(name.clone()) {
-                    out.push(name.clone());
-                }
-            }
-            Self::Literal(_) => {}
+            Self::Column(_) | Self::Literal(_) => {}
             Self::Binary { left, right, .. } => {
-                left.collect_columns(out, seen);
-                right.collect_columns(out, seen);
+                f(left);
+                f(right);
             }
-            Self::Unary { expr, .. } | Self::Cast { expr, .. } => {
-                expr.collect_columns(out, seen);
-            }
+            Self::Unary { expr, .. } | Self::Cast { expr, .. } => f(expr),
             Self::Case {
                 operand,
                 when_then,
                 else_expr,
             } => {
                 if let Some(op) = operand {
-                    op.collect_columns(out, seen);
+                    f(op);
                 }
-                for (w, t) in when_then {
-                    w.collect_columns(out, seen);
-                    t.collect_columns(out, seen);
+                for (when, then) in when_then {
+                    f(when);
+                    f(then);
                 }
-                if let Some(e) = else_expr {
-                    e.collect_columns(out, seen);
+                if let Some(el) = else_expr {
+                    f(el);
                 }
             }
             Self::InList { expr, list, .. } => {
-                expr.collect_columns(out, seen);
+                f(expr);
                 for item in list {
-                    item.collect_columns(out, seen);
+                    f(item);
                 }
             }
             Self::Between {
                 expr, low, high, ..
             } => {
-                expr.collect_columns(out, seen);
-                low.collect_columns(out, seen);
-                high.collect_columns(out, seen);
+                f(expr);
+                f(low);
+                f(high);
             }
             Self::Call { args, .. } => {
                 for a in args {
-                    a.collect_columns(out, seen);
+                    f(a);
+                }
+            }
+            Self::Aggregate { arg, .. } => {
+                if let Some(a) = arg {
+                    f(a);
                 }
             }
         }
     }
 
+    /// Rebuilds this node with every direct child replaced by `f(child)`.
+    pub(crate) fn try_map_children(
+        &self,
+        f: &mut dyn FnMut(&Expr) -> SaciResult<Expr>,
+    ) -> SaciResult<Expr> {
+        let mut boxed = |e: &Expr| -> SaciResult<Box<Expr>> { Ok(Box::new(f(e)?)) };
+        Ok(match self {
+            Self::Column(_) | Self::Literal(_) => self.clone(),
+            Self::Binary { left, op, right } => Self::Binary {
+                left: boxed(left)?,
+                op: *op,
+                right: boxed(right)?,
+            },
+            Self::Unary { op, expr } => Self::Unary {
+                op: *op,
+                expr: boxed(expr)?,
+            },
+            Self::Cast { expr, data_type } => Self::Cast {
+                expr: boxed(expr)?,
+                data_type: data_type.clone(),
+            },
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => Self::Case {
+                operand: operand.as_deref().map(&mut boxed).transpose()?,
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| Ok((*boxed(w)?, *boxed(t)?)))
+                    .collect::<SaciResult<_>>()?,
+                else_expr: else_expr.as_deref().map(&mut boxed).transpose()?,
+            },
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => Self::InList {
+                expr: boxed(expr)?,
+                list: list
+                    .iter()
+                    .map(|e| Ok(*boxed(e)?))
+                    .collect::<SaciResult<_>>()?,
+                negated: *negated,
+            },
+            Self::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Self::Between {
+                expr: boxed(expr)?,
+                low: boxed(low)?,
+                high: boxed(high)?,
+                negated: *negated,
+            },
+            Self::Call { func, args } => Self::Call {
+                func: *func,
+                args: args
+                    .iter()
+                    .map(|e| Ok(*boxed(e)?))
+                    .collect::<SaciResult<_>>()?,
+            },
+            Self::Aggregate { op, arg } => Self::Aggregate {
+                op: op.clone(),
+                arg: arg.as_deref().map(&mut boxed).transpose()?,
+            },
+        })
+    }
+
+    /// True when an aggregate call appears anywhere in this expression.
+    pub(crate) fn contains_aggregate(&self) -> bool {
+        if matches!(self, Self::Aggregate { .. }) {
+            return true;
+        }
+        let mut found = false;
+        self.for_each_child(&mut |child| found = found || child.contains_aggregate());
+        found
+    }
+
     /// Infers the output Arrow [`DataType`] of this expression against `schema`.
+    ///
+    /// Evaluates the expression over a zero-row batch, so the answer is the
+    /// type [`Self::evaluate`] produces, and a type error (a text literal that
+    /// cannot be compared with its column, for one) surfaces here too.
     ///
     /// # Errors
     ///
     /// Returns [`SaciError::FieldNotFound`] for unknown columns or
     /// [`SaciError::Configuration`] on incompatible operands.
     pub fn data_type(&self, schema: &Schema) -> SaciResult<DataType> {
-        match self {
-            Self::Column(name) => {
-                let idx = resolve_column_index(schema, name)?;
-                Ok(schema.field(idx).data_type().clone())
-            }
-            Self::Literal(v) => Ok(v.data_type()),
-            Self::Cast { data_type, .. } => Ok(data_type.clone()),
-            Self::Unary { op, expr } => match op {
-                UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull => Ok(DataType::Boolean),
-                UnaryOp::Neg => expr.data_type(schema),
-            },
-            Self::Binary { left, op, right } => {
-                if op.is_comparison() || matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    Ok(DataType::Boolean)
-                } else if *op == BinaryOp::Concat {
-                    Ok(DataType::Utf8)
-                } else if *op == BinaryOp::Div {
-                    let lt = left.data_type(schema)?;
-                    let rt = right.data_type(schema)?;
-                    if matches!(lt, DataType::Float64 | DataType::Float32)
-                        || matches!(rt, DataType::Float64 | DataType::Float32)
-                    {
-                        Ok(DataType::Float64)
-                    } else {
-                        coerce_arithmetic_type(&lt, &rt)
-                    }
-                } else {
-                    let lt = left.data_type(schema)?;
-                    let rt = right.data_type(schema)?;
-                    coerce_arithmetic_type(&lt, &rt)
-                }
-            }
-            Self::InList { .. } | Self::Between { .. } => Ok(DataType::Boolean),
-            Self::Case {
-                when_then,
-                else_expr,
-                ..
-            } => {
-                let mut candidates = Vec::with_capacity(when_then.len() + 1);
-                for (_, then_expr) in when_then {
-                    let dt = then_expr.data_type(schema)?;
-                    if dt != DataType::Null {
-                        candidates.push(dt);
-                    }
-                }
-                if let Some(el) = else_expr {
-                    let dt = el.data_type(schema)?;
-                    if dt != DataType::Null {
-                        candidates.push(dt);
-                    }
-                }
-                infer_common_type(&candidates)
-            }
-            Self::Call { func, args } => match func {
-                ScalarFunc::Lower
-                | ScalarFunc::Upper
-                | ScalarFunc::Trim
-                | ScalarFunc::Substring
-                | ScalarFunc::Concat
-                | ScalarFunc::Replace => Ok(DataType::Utf8),
-                ScalarFunc::Length => Ok(DataType::Int64),
-                ScalarFunc::Contains
-                | ScalarFunc::StartsWith
-                | ScalarFunc::EndsWith
-                | ScalarFunc::RegexpLike => Ok(DataType::Boolean),
-                ScalarFunc::Abs => {
-                    let dt = args.first().map(|a| a.data_type(schema)).transpose()?;
-                    Ok(dt.unwrap_or(DataType::Float64))
-                }
-                ScalarFunc::Ceil
-                | ScalarFunc::Floor
-                | ScalarFunc::Round
-                | ScalarFunc::Sqrt
-                | ScalarFunc::Power => Ok(DataType::Float64),
-                ScalarFunc::EpochMs => Ok(DataType::Int64),
-                ScalarFunc::DateTrunc => Ok(DataType::Timestamp(TimeUnit::Millisecond, None)),
-                ScalarFunc::NullIf => args
-                    .first()
-                    .map(|a| a.data_type(schema))
-                    .transpose()
-                    .map(|opt| opt.unwrap_or(DataType::Null)),
-                ScalarFunc::Coalesce | ScalarFunc::IfNull => {
-                    let mut candidates = Vec::with_capacity(args.len());
-                    for a in args {
-                        let dt = a.data_type(schema)?;
-                        if dt != DataType::Null {
-                            candidates.push(dt);
-                        }
-                    }
-                    infer_common_type(&candidates)
-                }
-            },
-        }
+        let empty = RecordBatch::new_empty(Arc::new(schema.clone()));
+        Ok(self.eval(&empty)?.data_type().clone())
     }
 
     /// Evaluates this expression over `batch`, returning an [`ArrayRef`] of length
@@ -580,21 +710,32 @@ impl Expr {
     /// Returns [`SaciError`] if any referenced column is missing or a type cast /
     /// kernel execution fails.
     pub fn evaluate(&self, batch: &RecordBatch) -> SaciResult<ArrayRef> {
+        self.eval(batch)?.into_array(batch.num_rows())
+    }
+
+    /// Evaluates this expression as a boolean predicate suitable for
+    /// `arrow_select::filter::filter_record_batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError`] if evaluation fails or the expression does not
+    /// yield a boolean array.
+    pub fn evaluate_predicate(&self, batch: &RecordBatch) -> SaciResult<BooleanArray> {
+        let arr = self.eval(batch)?.into_array(batch.num_rows())?;
+        as_bool_or_cast(&arr)
+    }
+
+    /// The evaluator: a constant stays a [`Value::Scalar`].
+    pub(crate) fn eval(&self, batch: &RecordBatch) -> SaciResult<Value> {
         let len = batch.num_rows();
         match self {
             Self::Column(name) => {
                 let idx = resolve_column_index(batch.schema_ref(), name)?;
-                Ok(batch.column(idx).clone())
+                Ok(Value::Array(batch.column(idx).clone()))
             }
-            Self::Literal(val) => Ok(val.to_array(len)),
-            Self::Cast { expr, data_type } => {
-                let arr = expr.evaluate(batch)?;
-                if arr.data_type() == data_type {
-                    return Ok(arr);
-                }
-                cast_array(&arr, data_type)
-            }
-            Self::Unary { op, expr } => eval_unary(*op, expr, batch),
+            Self::Literal(val) => Ok(Value::constant(val.to_array(1), len)),
+            Self::Cast { expr, data_type } => expr.eval(batch)?.map(|a| cast_array(a, data_type)),
+            Self::Unary { op, expr } => eval_unary(*op, &expr.eval(batch)?),
             Self::Binary { left, op, right } => eval_binary(*op, left, right, batch),
             Self::Case {
                 operand,
@@ -613,29 +754,18 @@ impl Expr {
                 negated,
             } => eval_between(expr, low, high, *negated, batch),
             Self::Call { func, args } => eval_call(*func, args, batch),
+            Self::Aggregate { op, .. } => Err(SaciError::configuration(format!(
+                "aggregate function '{op:?}' cannot be evaluated outside a SQL query"
+            ))),
         }
     }
+}
 
-    /// Evaluates this expression as a boolean predicate suitable for
-    /// `arrow_select::filter::filter_record_batch`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SaciError`] if evaluation fails or the expression does not
-    /// yield a boolean array.
-    pub fn evaluate_predicate(&self, batch: &RecordBatch) -> SaciResult<BooleanArray> {
-        let arr = self.evaluate(batch)?;
-        if let Some(b) = arr.as_any().downcast_ref::<BooleanArray>() {
-            return Ok(b.clone());
-        }
-        if matches!(arr.data_type(), DataType::Null) {
-            return Ok(BooleanArray::from(vec![None; arr.len()]));
-        }
-        let cast = cast_array(&arr, &DataType::Boolean)?;
-        cast.as_any()
-            .downcast_ref::<BooleanArray>()
-            .cloned()
-            .ok_or_else(|| SaciError::generic("predicate did not evaluate to BooleanArray"))
+/// The literal an expression is, when it is one.
+fn literal_of(expr: &Expr) -> Option<&ScalarValue> {
+    match expr {
+        Expr::Literal(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -643,29 +773,138 @@ pub(crate) fn resolve_column_index(schema: &Schema, name: &str) -> SaciResult<us
     if let Ok(idx) = schema.index_of(name) {
         return Ok(idx);
     }
-    if let Some((_prefix, bare)) = name.split_once('.') {
-        if let Ok(idx) = schema.index_of(bare) {
-            return Ok(idx);
-        }
-    } else {
+    if !name.contains('.') {
         let suffix = format!(".{name}");
-        let matches: Vec<usize> = schema
+        let mut matches = schema
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, f)| f.name().ends_with(&suffix))
-            .map(|(i, _)| i)
-            .collect();
-        if matches.len() == 1 {
-            return Ok(matches[0]);
-        }
-        if matches.len() > 1 {
-            return Err(SaciError::configuration(format!(
-                "ambiguous column reference '{name}'"
-            )));
+            .map(|(i, _)| i);
+        if let Some(first) = matches.next() {
+            if matches.next().is_some() {
+                return Err(SaciError::configuration(format!(
+                    "ambiguous column reference '{name}'"
+                )));
+            }
+            return Ok(first);
         }
     }
     Err(SaciError::field_not_found("Expr", name))
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+/// An evaluated expression: a column of rows, or a constant held as one row.
+///
+/// A [`Self::Scalar`] meets arrays through Arrow's `Datum` kernels, so a
+/// constant operand is never expanded into a column. [`Self::constant`] builds
+/// a scalar only for a non-empty batch: a zero-row batch gets a zero-row
+/// [`Self::Array`], so dead `CASE` branches and schema inference never fold
+/// constants (`1 / 0` in an unmatched branch stays harmless).
+#[derive(Debug, Clone)]
+pub(crate) enum Value {
+    /// One element per input row.
+    Array(ArrayRef),
+    /// A single element standing for every row.
+    Scalar(ArrayRef),
+}
+
+impl Datum for Value {
+    fn get(&self) -> (&dyn Array, bool) {
+        match self {
+            Self::Array(a) => (a.as_ref(), false),
+            Self::Scalar(a) => (a.as_ref(), true),
+        }
+    }
+}
+
+impl Value {
+    /// The constant `one` (a one-row array) over a batch of `len` rows.
+    pub(crate) fn constant(one: ArrayRef, len: usize) -> Self {
+        if len == 0 {
+            Self::Array(one.slice(0, 0))
+        } else {
+            Self::Scalar(one)
+        }
+    }
+
+    fn from_shape(arr: ArrayRef, scalar: bool) -> Self {
+        if scalar {
+            Self::Scalar(arr)
+        } else {
+            Self::Array(arr)
+        }
+    }
+
+    /// The underlying array: every row, or the single scalar row.
+    pub(crate) fn array(&self) -> &ArrayRef {
+        match self {
+            Self::Array(a) | Self::Scalar(a) => a,
+        }
+    }
+
+    pub(crate) fn data_type(&self) -> &DataType {
+        self.array().data_type()
+    }
+
+    pub(crate) fn is_scalar(&self) -> bool {
+        matches!(self, Self::Scalar(_))
+    }
+
+    /// Applies an element-wise `f`, keeping the scalar-ness.
+    pub(crate) fn map(
+        &self,
+        f: impl FnOnce(&ArrayRef) -> SaciResult<ArrayRef>,
+    ) -> SaciResult<Self> {
+        Ok(Self::from_shape(f(self.array())?, self.is_scalar()))
+    }
+
+    /// This value's shape over `one`, a one-row array standing in for a
+    /// literal operand.
+    fn with_array(&self, one: ArrayRef) -> Self {
+        match self {
+            Self::Scalar(_) => Self::Scalar(one),
+            Self::Array(_) => Self::Array(one.slice(0, 0)),
+        }
+    }
+
+    /// The rows `rows` of this value (a scalar is unchanged).
+    fn take_rows(&self, rows: &UInt32Array) -> SaciResult<Self> {
+        match self {
+            Self::Scalar(_) => Ok(self.clone()),
+            Self::Array(a) if a.len() == rows.len() => Ok(self.clone()),
+            Self::Array(a) => {
+                Ok(Self::Array(take(a.as_ref(), rows, None).map_err(|e| {
+                    SaciError::generic(format!("take rows: {e}"))
+                })?))
+            }
+        }
+    }
+
+    /// Materializes `len` rows.
+    pub(crate) fn into_array(self, len: usize) -> SaciResult<ArrayRef> {
+        match self {
+            Self::Array(a) => Ok(a),
+            Self::Scalar(a) if len == 1 => Ok(a),
+            Self::Scalar(a) => take(a.as_ref(), &UInt32Array::from_value(0, len), None)
+                .map_err(|e| SaciError::generic(format!("expand constant: {e}"))),
+        }
+    }
+}
+
+/// The shape of a result computed from `args`: one row when every argument is
+/// a scalar, `len` rows otherwise (and always `len` for no arguments).
+fn shape(args: &[&Value], len: usize) -> (usize, bool) {
+    let scalar = !args.is_empty() && args.iter().all(|a| a.is_scalar());
+    (if scalar { 1 } else { len }, scalar)
+}
+
+/// The shape of a kernel's result over two operands.
+fn wrap(l: &Value, r: &Value, out: ArrayRef) -> Value {
+    Value::from_shape(out, l.is_scalar() && r.is_scalar())
 }
 
 fn cast_array(arr: &ArrayRef, target: &DataType) -> SaciResult<ArrayRef> {
@@ -683,201 +922,35 @@ fn cast_array(arr: &ArrayRef, target: &DataType) -> SaciResult<ArrayRef> {
         .map_err(|e| SaciError::generic(format!("cast {:?} to {:?}: {e}", arr.data_type(), target)))
 }
 
-pub(crate) fn coerce_arithmetic_type(left: &DataType, right: &DataType) -> SaciResult<DataType> {
-    if *left == DataType::Null {
-        return Ok(right.clone());
-    }
-    if *right == DataType::Null {
-        return Ok(left.clone());
-    }
-    if left == right {
-        return Ok(left.clone());
-    }
-    match (left, right) {
-        (DataType::Float64, _) | (_, DataType::Float64) => Ok(DataType::Float64),
-        (DataType::Float32, _) | (_, DataType::Float32) => {
-            if matches!(left, DataType::Int64 | DataType::UInt64)
-                || matches!(right, DataType::Int64 | DataType::UInt64)
-            {
-                Ok(DataType::Float64)
-            } else {
-                Ok(DataType::Float32)
+/// Casts to `target`, first refusing text a date or timestamp cast would
+/// silently truncate.
+fn cast_checked(arr: &ArrayRef, target: &DataType) -> SaciResult<ArrayRef> {
+    if is_text(&normalize(arr.data_type())) && is_temporal(target) {
+        let texts = to_utf8_array(arr)?;
+        for text in texts.as_string::<i32>().iter().flatten() {
+            if let Some(problem) = text_cast_problem(text, target) {
+                return Err(SaciError::generic(format!(
+                    "cannot cast '{text}' to {target}: {problem}"
+                )));
             }
         }
-        (a, b) if a.is_integer() && b.is_integer() => {
-            if a.is_signed_integer() || b.is_signed_integer() {
-                Ok(DataType::Int64)
-            } else {
-                Ok(DataType::UInt64)
-            }
-        }
-        _ => Err(SaciError::configuration(format!(
-            "cannot coerce arithmetic types {left:?} and {right:?}"
-        ))),
     }
+    cast_array(arr, target)
 }
 
-fn infer_common_type(types: &[DataType]) -> SaciResult<DataType> {
-    let mut acc: Option<DataType> = None;
-    for dt in types {
-        if *dt == DataType::Null {
-            continue;
-        }
-        acc = Some(match acc {
-            None => dt.clone(),
-            Some(prev) if prev == *dt => prev,
-            Some(prev) if prev.is_numeric() && dt.is_numeric() => {
-                coerce_arithmetic_type(&prev, dt)?
-            }
-            Some(DataType::LargeUtf8) | Some(DataType::Utf8)
-                if matches!(dt, DataType::Utf8 | DataType::LargeUtf8) =>
-            {
-                DataType::Utf8
-            }
-            Some(_) => DataType::Utf8,
-        });
+fn cast_value(v: Value, target: &DataType) -> SaciResult<Value> {
+    if v.data_type() == target {
+        return Ok(v);
     }
-    Ok(acc.unwrap_or(DataType::Null))
+    v.map(|a| cast_checked(a, target))
 }
 
-fn coerce_comparison_pair(left: ArrayRef, right: ArrayRef) -> SaciResult<(ArrayRef, ArrayRef)> {
-    let lt = left.data_type().clone();
-    let rt = right.data_type().clone();
-    if lt == rt {
-        return Ok((left, right));
-    }
-    if matches!(lt, DataType::Null) {
-        return Ok((new_null_array(&rt, left.len()), right));
-    }
-    if matches!(rt, DataType::Null) {
-        return Ok((left, new_null_array(&lt, right.len())));
-    }
-    if lt.is_numeric() && rt.is_numeric() {
-        let target = coerce_arithmetic_type(&lt, &rt)?;
-        return Ok((cast_array(&left, &target)?, cast_array(&right, &target)?));
-    }
-    if matches!(lt, DataType::Timestamp(_, _) | DataType::Date32) && rt.is_integer() {
-        return Ok((left.clone(), cast_array(&right, &lt)?));
-    }
-    if matches!(rt, DataType::Timestamp(_, _) | DataType::Date32) && lt.is_integer() {
-        return Ok((cast_array(&left, &rt)?, right.clone()));
-    }
-    let target = infer_common_type(&[lt, rt])?;
-    Ok((cast_array(&left, &target)?, cast_array(&right, &target)?))
-}
-
-fn eval_unary(op: UnaryOp, inner: &Expr, batch: &RecordBatch) -> SaciResult<ArrayRef> {
-    let arr = inner.evaluate(batch)?;
-    match op {
-        UnaryOp::Not => {
-            let b = if let Some(b) = arr.as_any().downcast_ref::<BooleanArray>() {
-                b.clone()
-            } else if matches!(arr.data_type(), DataType::Null) {
-                BooleanArray::from(vec![None; arr.len()])
-            } else {
-                let c = cast_array(&arr, &DataType::Boolean)?;
-                c.as_boolean().clone()
-            };
-            let out = not(&b).map_err(|e| SaciError::generic(format!("NOT kernel: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        UnaryOp::Neg => {
-            if matches!(arr.data_type(), DataType::Null) {
-                return Ok(arr);
-            }
-            neg(&arr).map_err(|e| SaciError::generic(format!("NEG kernel: {e}")))
-        }
-        UnaryOp::IsNull => {
-            let out = is_null(&arr).map_err(|e| SaciError::generic(format!("IS NULL: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        UnaryOp::IsNotNull => {
-            let out =
-                is_not_null(&arr).map_err(|e| SaciError::generic(format!("IS NOT NULL: {e}")))?;
-            Ok(Arc::new(out))
-        }
-    }
-}
-
-fn eval_binary(
-    op: BinaryOp,
-    left: &Expr,
-    right: &Expr,
-    batch: &RecordBatch,
-) -> SaciResult<ArrayRef> {
-    let l_arr = left.evaluate(batch)?;
-    let r_arr = right.evaluate(batch)?;
-    let len = batch.num_rows();
-
-    match op {
-        BinaryOp::And | BinaryOp::Or => {
-            let lb = as_bool_or_cast(&l_arr)?;
-            let rb = as_bool_or_cast(&r_arr)?;
-            let res = if op == BinaryOp::And {
-                and_kleene(&lb, &rb)
-            } else {
-                or_kleene(&lb, &rb)
-            }
-            .map_err(|e| SaciError::generic(format!("boolean kernel: {e}")))?;
-            Ok(Arc::new(res))
-        }
-        BinaryOp::Concat => eval_concat(&[l_arr, r_arr], len),
-        BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike => {
-            let case_insensitive = matches!(op, BinaryOp::ILike | BinaryOp::NotILike);
-            let negated = matches!(op, BinaryOp::NotLike | BinaryOp::NotILike);
-            eval_like(&l_arr, &r_arr, case_insensitive, negated)
-        }
-        BinaryOp::RegexMatch
-        | BinaryOp::RegexIMatch
-        | BinaryOp::NotRegexMatch
-        | BinaryOp::NotRegexIMatch => {
-            let case_insensitive = matches!(op, BinaryOp::RegexIMatch | BinaryOp::NotRegexIMatch);
-            let negated = matches!(op, BinaryOp::NotRegexMatch | BinaryOp::NotRegexIMatch);
-            eval_regex(&l_arr, &r_arr, case_insensitive, negated)
-        }
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            if matches!(l_arr.data_type(), DataType::Null)
-                || matches!(r_arr.data_type(), DataType::Null)
-            {
-                let target = coerce_arithmetic_type(l_arr.data_type(), r_arr.data_type())?;
-                return Ok(new_null_array(&target, len));
-            }
-            let target = coerce_arithmetic_type(l_arr.data_type(), r_arr.data_type())?;
-            let lc = cast_array(&l_arr, &target)?;
-            let rc = cast_array(&r_arr, &target)?;
-            match op {
-                BinaryOp::Add => add(&lc, &rc),
-                BinaryOp::Sub => sub(&lc, &rc),
-                BinaryOp::Mul => mul(&lc, &rc),
-                BinaryOp::Div => div(&lc, &rc),
-                BinaryOp::Mod => rem(&lc, &rc),
-                _ => unreachable!(),
-            }
-            .map_err(|e| SaciError::generic(format!("arithmetic kernel {op:?}: {e}")))
-        }
-        BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge
-        | BinaryOp::IsDistinctFrom
-        | BinaryOp::IsNotDistinctFrom => {
-            let (lc, rc) = coerce_comparison_pair(l_arr, r_arr)?;
-            let res = match op {
-                BinaryOp::Eq => eq(&lc, &rc),
-                BinaryOp::Ne => neq(&lc, &rc),
-                BinaryOp::Lt => lt(&lc, &rc),
-                BinaryOp::Le => lt_eq(&lc, &rc),
-                BinaryOp::Gt => gt(&lc, &rc),
-                BinaryOp::Ge => gt_eq(&lc, &rc),
-                BinaryOp::IsDistinctFrom => distinct(&lc, &rc),
-                BinaryOp::IsNotDistinctFrom => not_distinct(&lc, &rc),
-                _ => unreachable!(),
-            }
-            .map_err(|e| SaciError::generic(format!("comparison kernel {op:?}: {e}")))?;
-            Ok(Arc::new(res))
-        }
+/// `mask` with each NULL turned into `false`.
+pub(crate) fn null_as_false(mask: &BooleanArray) -> BooleanArray {
+    if mask.null_count() == 0 {
+        mask.clone()
+    } else {
+        prep_null_mask_filter(mask)
     }
 }
 
@@ -886,10 +959,684 @@ fn as_bool_or_cast(arr: &ArrayRef) -> SaciResult<BooleanArray> {
         return Ok(b.clone());
     }
     if matches!(arr.data_type(), DataType::Null) {
-        return Ok(BooleanArray::from(vec![None; arr.len()]));
+        return Ok(BooleanArray::new_null(arr.len()));
     }
     let c = cast_array(arr, &DataType::Boolean)?;
     Ok(c.as_boolean().clone())
+}
+
+// ---------------------------------------------------------------------------
+// Type coercion
+// ---------------------------------------------------------------------------
+
+/// Maps the types the coercion table treats alike onto one: dictionaries to
+/// their value type, `Float16` to `Float32`, `Decimal32`/`Decimal64` to
+/// `Decimal128`.
+fn normalize(dt: &DataType) -> DataType {
+    match dt {
+        DataType::Dictionary(_, value) => normalize(value),
+        DataType::Float16 => DataType::Float32,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => DataType::Decimal128(*p, *s),
+        other => other.clone(),
+    }
+}
+
+fn is_text(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_float(dt: &DataType) -> bool {
+    matches!(dt, DataType::Float32 | DataType::Float64)
+}
+
+fn is_temporal(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
+    )
+}
+
+fn decimal_parts(dt: &DataType) -> Option<(u8, i8)> {
+    match dt {
+        DataType::Decimal128(p, s) => Some((*p, *s)),
+        _ => None,
+    }
+}
+
+/// Decimal digits an integer type can hold.
+fn int_digits(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Int8 | DataType::UInt8 => Some(3),
+        DataType::Int16 | DataType::UInt16 => Some(5),
+        DataType::Int32 | DataType::UInt32 => Some(10),
+        DataType::Int64 => Some(19),
+        DataType::UInt64 => Some(20),
+        _ => None,
+    }
+}
+
+fn int_bits(dt: &DataType) -> u8 {
+    match dt {
+        DataType::Int8 | DataType::UInt8 => 8,
+        DataType::Int16 | DataType::UInt16 => 16,
+        DataType::Int32 | DataType::UInt32 => 32,
+        _ => 64,
+    }
+}
+
+fn decimal_union(p1: u8, s1: i8, p2: u8, s2: i8) -> SaciResult<DataType> {
+    let whole = (i16::from(p1) - i16::from(s1)).max(i16::from(p2) - i16::from(s2));
+    let scale = i16::from(s1).max(i16::from(s2));
+    let precision = (whole + scale).max(1);
+    match (u8::try_from(precision), i8::try_from(scale)) {
+        (Ok(p), Ok(s)) if p <= 38 => Ok(DataType::Decimal128(p, s)),
+        _ => Err(SaciError::configuration(format!(
+            "decimal({p1},{s1}) and decimal({p2},{s2}) need {precision} digits to compare; the limit is 38"
+        ))),
+    }
+}
+
+fn timestamp_union(left: &DataType, right: &DataType) -> DataType {
+    let unit = |dt: &DataType| match dt {
+        DataType::Timestamp(unit, _) => *unit,
+        _ => TimeUnit::Millisecond,
+    };
+    let rank = |u: TimeUnit| match u {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    };
+    let (lu, ru) = (unit(left), unit(right));
+    let finer = if rank(ru) > rank(lu) { ru } else { lu };
+    let zone = match (left, right) {
+        (DataType::Timestamp(_, Some(tz)), _) | (_, DataType::Timestamp(_, Some(tz))) => {
+            Some(tz.clone())
+        }
+        _ => None,
+    };
+    DataType::Timestamp(finer, zone)
+}
+
+/// The type two operands of different types are compared (and joined) at.
+///
+/// Equal types stay as they are; `Null` yields the other side; integers widen
+/// (a signed/unsigned mix that includes `UInt64` becomes `Decimal128(20,0)`,
+/// any other mix `Int64`); an integer meets a float at `Float32` only for a
+/// `Float32` against 8/16-bit integers, else `Float64`; decimals meet at the
+/// smallest decimal holding both; text meets a boolean, number, date or
+/// timestamp at the non-text type (text against a decimal needs an explicit
+/// `CAST`); two timestamps or dates meet at the finer unit, in the zoned
+/// side's time zone (the left's when both are zoned); a date or timestamp
+/// meets an integer at the temporal type. Anything else is an error.
+///
+/// # Errors
+///
+/// Returns [`SaciError::Configuration`] for a pair with no common type.
+pub(crate) fn common_type(left: &DataType, right: &DataType) -> SaciResult<DataType> {
+    let (l, r) = (normalize(left), normalize(right));
+    if l == r {
+        return Ok(l);
+    }
+    let refuse = || SaciError::configuration(format!("cannot compare {left} with {right}"));
+    if l == DataType::Null {
+        return Ok(r);
+    }
+    if r == DataType::Null {
+        return Ok(l);
+    }
+    if l.is_integer() && r.is_integer() {
+        return Ok(if l.is_signed_integer() == r.is_signed_integer() {
+            if int_bits(&l) >= int_bits(&r) { l } else { r }
+        } else if l == DataType::UInt64 || r == DataType::UInt64 {
+            DataType::Decimal128(20, 0)
+        } else {
+            DataType::Int64
+        });
+    }
+    if is_float(&l) || is_float(&r) {
+        let (float, other) = if is_float(&l) { (&l, &r) } else { (&r, &l) };
+        return if is_float(other) || decimal_parts(other).is_some() {
+            Ok(DataType::Float64)
+        } else if other.is_integer() {
+            Ok(if *float == DataType::Float32 && int_bits(other) <= 16 {
+                DataType::Float32
+            } else {
+                DataType::Float64
+            })
+        } else if is_text(other) || *other == DataType::Boolean || is_temporal(other) {
+            if is_temporal(other) {
+                Err(refuse())
+            } else if is_text(other) {
+                Ok(float.clone())
+            } else {
+                Err(refuse())
+            }
+        } else {
+            Err(refuse())
+        };
+    }
+    match (decimal_parts(&l), decimal_parts(&r)) {
+        (Some((p1, s1)), Some((p2, s2))) => return decimal_union(p1, s1, p2, s2),
+        (Some((p, s)), None) => {
+            if let Some(d) = int_digits(&r) {
+                return decimal_union(p, s, d, 0);
+            }
+        }
+        (None, Some((p, s))) => {
+            if let Some(d) = int_digits(&l) {
+                return decimal_union(p, s, d, 0);
+            }
+        }
+        (None, None) => {}
+    }
+    if is_text(&l) || is_text(&r) {
+        let (text, other) = if is_text(&l) { (&l, &r) } else { (&r, &l) };
+        return if is_text(other) {
+            Ok(DataType::Utf8)
+        } else if *other == DataType::Boolean || other.is_integer() || is_temporal(other) {
+            Ok(other.clone())
+        } else if decimal_parts(other).is_some() {
+            Err(SaciError::configuration(format!(
+                "cannot compare {text} with {other}: CAST one side explicitly"
+            )))
+        } else {
+            Err(refuse())
+        };
+    }
+    if is_temporal(&l) && is_temporal(&r) {
+        return Ok(timestamp_union(&l, &r));
+    }
+    if is_temporal(&l) && r.is_integer() {
+        return Ok(l);
+    }
+    if is_temporal(&r) && l.is_integer() {
+        return Ok(r);
+    }
+    Err(refuse())
+}
+
+/// The type a `CASE`, `COALESCE` or `IFNULL` result takes: `Null` is skipped;
+/// numeric and temporal pairs use [`common_type`]; every other mix is `Utf8`.
+fn unify_types(types: &[DataType]) -> SaciResult<DataType> {
+    let is_number = |dt: &DataType| dt.is_integer() || is_float(dt) || decimal_parts(dt).is_some();
+    let mut acc: Option<DataType> = None;
+    for dt in types {
+        let dt = normalize(dt);
+        if dt == DataType::Null {
+            continue;
+        }
+        acc = Some(match acc {
+            None => dt,
+            Some(prev) if prev == dt => prev,
+            Some(prev) => {
+                let numeric = is_number(&prev) && is_number(&dt);
+                let temporal = (is_temporal(&prev) && (is_temporal(&dt) || dt.is_integer()))
+                    || (is_temporal(&dt) && prev.is_integer());
+                if numeric || temporal {
+                    common_type(&prev, &dt)?
+                } else {
+                    DataType::Utf8
+                }
+            }
+        });
+    }
+    Ok(acc.unwrap_or(DataType::Null))
+}
+
+/// Whether a comparison or an arithmetic operator is being coerced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairKind {
+    Compare,
+    Arith,
+}
+
+fn one_row_cast(one: &ArrayRef, target: &DataType) -> Option<ArrayRef> {
+    let opts = CastOptions {
+        safe: true,
+        format_options: FormatOptions::default(),
+    };
+    cast_with_options(one, target, &opts)
+        .ok()
+        .filter(|a| !a.is_null(0))
+}
+
+/// `one` cast to `target`, when casting back gives the same value.
+fn round_trip(one: &ArrayRef, target: &DataType) -> Option<ArrayRef> {
+    let cast = one_row_cast(one, target)?;
+    let back = one_row_cast(&cast, one.data_type())?;
+    let same = not_distinct(one, &back).ok()?;
+    same.value(0).then_some(cast)
+}
+
+fn narrow_int(v: i64, target: &DataType, kind: PairKind) -> Option<ArrayRef> {
+    let one: ArrayRef = Arc::new(Int64Array::from(vec![v]));
+    match target {
+        t if t.is_integer() => one_row_cast(&one, t),
+        DataType::Float32 => (v.unsigned_abs() <= 1 << 24)
+            .then(|| Arc::new(Float32Array::from(vec![v as f32])) as ArrayRef),
+        DataType::Float64 => (v.unsigned_abs() <= 1 << 53)
+            .then(|| Arc::new(Float64Array::from(vec![v as f64])) as ArrayRef),
+        _ if kind == PairKind::Arith => None,
+        DataType::Decimal128(..)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => round_trip(&one, target),
+        _ => None,
+    }
+}
+
+fn narrow_float(v: f64, target: &DataType) -> Option<ArrayRef> {
+    let one: ArrayRef = Arc::new(Float64Array::from(vec![v]));
+    match target {
+        DataType::Float32 => {
+            let narrow = v as f32;
+            (f64::from(narrow) == v).then(|| Arc::new(Float32Array::from(vec![narrow])) as ArrayRef)
+        }
+        t if t.is_integer() || decimal_parts(t).is_some() => round_trip(&one, t),
+        _ => None,
+    }
+}
+
+/// `v` as a one-row array of `target`, when that loses nothing.
+///
+/// `Int64` and `Float64` literals narrow into numeric targets (`Int64` also
+/// into dates and timestamps), `Utf8` into a text target, and `Null` into
+/// anything; a boolean never narrows, and a text target takes no non-text
+/// literal. Arithmetic narrows only `Int64` into integer, `Float32` and
+/// `Float64` targets, so a result type never depends on a float literal's
+/// digits.
+fn narrow_literal(v: &ScalarValue, target: &DataType, kind: PairKind) -> Option<ArrayRef> {
+    let target = normalize(target);
+    if v.data_type() == target {
+        return Some(v.to_array(1));
+    }
+    match v {
+        ScalarValue::Null => Some(new_null_array(&target, 1)),
+        ScalarValue::Bool(_) => None,
+        ScalarValue::Utf8(_) if kind == PairKind::Compare && is_text(&target) => {
+            one_row_cast(&v.to_array(1), &target)
+        }
+        ScalarValue::Utf8(_) => None,
+        ScalarValue::Int64(i) => narrow_int(*i, &target, kind),
+        ScalarValue::Float64(f) if kind == PairKind::Compare => narrow_float(*f, &target),
+        ScalarValue::Float64(_) => None,
+    }
+}
+
+/// Parses `[+-]digits[.digits]` exactly into `(unscaled, precision, scale)`.
+///
+/// Arrow's own text-to-decimal cast rounds; a comparison against a literal
+/// must not.
+fn exact_decimal_literal(text: &str) -> Option<(i128, u8, i8)> {
+    let t = text.trim();
+    let (negative, digits) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let all = || whole.bytes().chain(fraction.bytes());
+    if whole.is_empty() && fraction.is_empty() || !all().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = whole.len() + fraction.len();
+    if count > 38 {
+        return None;
+    }
+    let mut raw: i128 = 0;
+    for b in all() {
+        raw = raw * 10 + i128::from(b - b'0');
+    }
+    Some((
+        if negative { -raw } else { raw },
+        u8::try_from(count.max(1)).ok()?,
+        i8::try_from(fraction.len()).ok()?,
+    ))
+}
+
+/// Why casting `text` to the date or timestamp type `target` would not keep
+/// it whole, if so: arrow drops a date's time part and truncates fractional
+/// seconds beyond the unit.
+fn text_cast_problem(text: &str, target: &DataType) -> Option<String> {
+    match target {
+        DataType::Date32 | DataType::Date64 => (text.trim().chars().count() > 10)
+            .then(|| "a date is YYYY-MM-DD with no time part".to_string()),
+        DataType::Timestamp(unit, _) => {
+            let allowed = match unit {
+                TimeUnit::Second => 0,
+                TimeUnit::Millisecond => 3,
+                TimeUnit::Microsecond => 6,
+                TimeUnit::Nanosecond => 9,
+            };
+            let from_time = &text[text.find(':')?..];
+            let before_zone = from_time
+                .find(['+', '-', 'Z', 'z'])
+                .map_or(from_time, |cut| &from_time[..cut]);
+            let fraction = &before_zone[before_zone.find('.')? + 1..];
+            let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
+            (digits.trim_end_matches('0').len() > allowed)
+                .then(|| format!("fractional seconds beyond the {unit:?} unit would be truncated"))
+        }
+        _ => None,
+    }
+}
+
+/// The text literal `text` as a one-row array comparable with `other`: the
+/// exact decimal for a decimal column, otherwise `other`'s own type.
+fn text_literal_array(text: &str, other: &DataType) -> SaciResult<ArrayRef> {
+    let other = normalize(other);
+    let fail = |why: String| {
+        SaciError::configuration(format!(
+            "literal '{text}' cannot be compared with {other}: {why}"
+        ))
+    };
+    if decimal_parts(&other).is_some() {
+        let (raw, precision, scale) = exact_decimal_literal(text)
+            .ok_or_else(|| fail("not an exact decimal number".to_string()))?;
+        let arr = Decimal128Array::from(vec![raw])
+            .with_precision_and_scale(precision, scale)
+            .map_err(|e| fail(e.to_string()))?;
+        return Ok(Arc::new(arr));
+    }
+    if !(other == DataType::Boolean
+        || other.is_integer()
+        || is_float(&other)
+        || is_temporal(&other))
+    {
+        return Err(fail("the column's type has no text form".to_string()));
+    }
+    if let Some(problem) = text_cast_problem(text, &other) {
+        return Err(fail(problem));
+    }
+    let one: ArrayRef = Arc::new(StringArray::from(vec![text]));
+    cast_array(&one, &other).map_err(|e| fail(e.to_string()))
+}
+
+/// Coerces a text literal against a non-text `other`; returns `(other, literal)`.
+fn apply_text_literal(other: Value, lit: &Value, text: &str) -> SaciResult<(Value, Value)> {
+    let lit = lit.with_array(text_literal_array(text, other.data_type())?);
+    if lit.data_type() == other.data_type() {
+        return Ok((other, lit));
+    }
+    let target = common_type(other.data_type(), lit.data_type())?;
+    Ok((cast_value(other, &target)?, cast_value(lit, &target)?))
+}
+
+fn check_arith_operand(dt: &DataType) -> SaciResult<()> {
+    let n = normalize(dt);
+    if n == DataType::Null || n.is_integer() || is_float(&n) || decimal_parts(&n).is_some() {
+        Ok(())
+    } else {
+        Err(SaciError::configuration(format!(
+            "arithmetic is not supported on {dt}"
+        )))
+    }
+}
+
+/// Coerces two arithmetic operands: a decimal meets an integer by widening
+/// the integer to `Decimal128(d,0)` (the kernel works out the result scale),
+/// two decimals meet as they are, anything else at [`common_type`].
+fn arith_pair(l: Value, r: Value) -> SaciResult<(Value, Value)> {
+    let (lt, rt) = (normalize(l.data_type()), normalize(r.data_type()));
+    let (l, r) = (cast_value(l, &lt)?, cast_value(r, &rt)?);
+    match (decimal_parts(&lt), decimal_parts(&rt)) {
+        (Some(_), Some(_)) => return Ok((l, r)),
+        (Some(_), None) => {
+            if let Some(d) = int_digits(&rt) {
+                return Ok((l, cast_value(r, &DataType::Decimal128(d, 0))?));
+            }
+        }
+        (None, Some(_)) => {
+            if let Some(d) = int_digits(&lt) {
+                return Ok((cast_value(l, &DataType::Decimal128(d, 0))?, r));
+            }
+        }
+        (None, None) => {}
+    }
+    let target = common_type(&lt, &rt)?;
+    Ok((cast_value(l, &target)?, cast_value(r, &target)?))
+}
+
+/// Brings the two operands of a comparison or arithmetic operator to types
+/// the Arrow kernels accept.
+///
+/// Order: equal types; `Null` (cast to the other side's type); the literal
+/// rules (narrow a literal into the other operand's type, then parse a text
+/// literal as the other operand's type); finally the table in
+/// [`common_type`]. `ll` and `rl` are the operands' literals, if they are
+/// literals: the decision never depends on the batch, so a zero-row batch
+/// takes the same branch as a full one.
+pub(crate) fn coerce_pair(
+    l: Value,
+    ll: Option<&ScalarValue>,
+    r: Value,
+    rl: Option<&ScalarValue>,
+    kind: PairKind,
+) -> SaciResult<(Value, Value)> {
+    let (lt, rt) = (l.data_type().clone(), r.data_type().clone());
+    if kind == PairKind::Arith {
+        check_arith_operand(&lt)?;
+        check_arith_operand(&rt)?;
+    }
+    if lt == rt {
+        return Ok((l, r));
+    }
+    if lt == DataType::Null {
+        return Ok((l.map(|a| cast_array(a, &rt))?, r));
+    }
+    if rt == DataType::Null {
+        return Ok((l, r.map(|a| cast_array(a, &lt))?));
+    }
+    if let Some(one) = ll.and_then(|lit| narrow_literal(lit, &rt, kind)) {
+        return Ok((l.with_array(one), r));
+    }
+    if let Some(one) = rl.and_then(|lit| narrow_literal(lit, &lt, kind)) {
+        return Ok((l, r.with_array(one)));
+    }
+    if kind == PairKind::Compare {
+        if let Some(ScalarValue::Utf8(text)) = rl
+            && !is_text(&normalize(&lt))
+        {
+            return apply_text_literal(l, &r, text);
+        }
+        if let Some(ScalarValue::Utf8(text)) = ll
+            && !is_text(&normalize(&rt))
+        {
+            let (other, lit) = apply_text_literal(r, &l, text)?;
+            return Ok((lit, other));
+        }
+    }
+    match kind {
+        PairKind::Arith => arith_pair(l, r),
+        PairKind::Compare => {
+            let target = common_type(&lt, &rt)?;
+            Ok((cast_value(l, &target)?, cast_value(r, &target)?))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+fn eval_unary(op: UnaryOp, v: &Value) -> SaciResult<Value> {
+    match op {
+        UnaryOp::Not => v.map(|a| {
+            let b = as_bool_or_cast(a)?;
+            let out = not(&b).map_err(|e| SaciError::generic(format!("NOT kernel: {e}")))?;
+            Ok(Arc::new(out) as ArrayRef)
+        }),
+        UnaryOp::Neg => v.map(|a| {
+            if matches!(a.data_type(), DataType::Null) {
+                return Ok(a.clone());
+            }
+            neg(a.as_ref()).map_err(|e| SaciError::generic(format!("NEG kernel: {e}")))
+        }),
+        UnaryOp::IsNull => v.map(|a| {
+            let out =
+                is_null(a.as_ref()).map_err(|e| SaciError::generic(format!("IS NULL: {e}")))?;
+            Ok(Arc::new(out) as ArrayRef)
+        }),
+        UnaryOp::IsNotNull => v.map(|a| {
+            let out = is_not_null(a.as_ref())
+                .map_err(|e| SaciError::generic(format!("IS NOT NULL: {e}")))?;
+            Ok(Arc::new(out) as ArrayRef)
+        }),
+    }
+}
+
+fn eval_logic(op: BinaryOp, l: &Value, r: &Value, len: usize) -> SaciResult<Value> {
+    let (n, scalar) = shape(&[l, r], len);
+    let lb = as_bool_or_cast(&l.clone().into_array(n)?)?;
+    let rb = as_bool_or_cast(&r.clone().into_array(n)?)?;
+    let out = if op == BinaryOp::And {
+        and_kleene(&lb, &rb)
+    } else {
+        or_kleene(&lb, &rb)
+    }
+    .map_err(|e| SaciError::generic(format!("boolean kernel: {e}")))?;
+    Ok(Value::from_shape(Arc::new(out), scalar))
+}
+
+/// Compares two operands already at one type.
+fn compare_values(op: BinaryOp, l: &Value, r: &Value) -> SaciResult<Value> {
+    if matches!(l.data_type(), DataType::Null) && matches!(r.data_type(), DataType::Null) {
+        let n = l.array().len().max(r.array().len());
+        let out = match op {
+            BinaryOp::IsDistinctFrom => BooleanArray::from(vec![false; n]),
+            BinaryOp::IsNotDistinctFrom => BooleanArray::from(vec![true; n]),
+            _ => BooleanArray::new_null(n),
+        };
+        return Ok(wrap(l, r, Arc::new(out)));
+    }
+    let out = match op {
+        BinaryOp::Eq => eq(l, r),
+        BinaryOp::Ne => neq(l, r),
+        BinaryOp::Lt => lt(l, r),
+        BinaryOp::Le => lt_eq(l, r),
+        BinaryOp::Gt => gt(l, r),
+        BinaryOp::Ge => gt_eq(l, r),
+        BinaryOp::IsDistinctFrom => distinct(l, r),
+        _ => not_distinct(l, r),
+    }
+    .map_err(|e| SaciError::generic(format!("comparison kernel {op:?}: {e}")))?;
+    Ok(wrap(l, r, Arc::new(out)))
+}
+
+fn eval_compare(
+    op: BinaryOp,
+    l: Value,
+    ll: Option<&ScalarValue>,
+    r: Value,
+    rl: Option<&ScalarValue>,
+) -> SaciResult<Value> {
+    let (l, r) = coerce_pair(l, ll, r, rl, PairKind::Compare)?;
+    compare_values(op, &l, &r)
+}
+
+fn eval_arith(
+    op: BinaryOp,
+    l: Value,
+    ll: Option<&ScalarValue>,
+    r: Value,
+    rl: Option<&ScalarValue>,
+) -> SaciResult<Value> {
+    if matches!(l.data_type(), DataType::Null) && matches!(r.data_type(), DataType::Null) {
+        let n = l.array().len().max(r.array().len());
+        return Ok(wrap(&l, &r, new_null_array(&DataType::Null, n)));
+    }
+    let (l, r) = coerce_pair(l, ll, r, rl, PairKind::Arith)?;
+    let out = match op {
+        BinaryOp::Add => add(&l, &r),
+        BinaryOp::Sub => sub(&l, &r),
+        BinaryOp::Mul => mul(&l, &r),
+        BinaryOp::Div => div(&l, &r),
+        _ => rem(&l, &r),
+    }
+    .map_err(|e| SaciError::generic(format!("arithmetic kernel {op:?}: {e}")))?;
+    Ok(wrap(&l, &r, out))
+}
+
+fn eval_binary(op: BinaryOp, left: &Expr, right: &Expr, batch: &RecordBatch) -> SaciResult<Value> {
+    let l = left.eval(batch)?;
+    let r = right.eval(batch)?;
+    let len = batch.num_rows();
+    let (ll, rl) = (literal_of(left), literal_of(right));
+
+    match op {
+        BinaryOp::And | BinaryOp::Or => eval_logic(op, &l, &r, len),
+        BinaryOp::Concat => eval_concat(&[&l, &r], len, false),
+        BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike => {
+            let flags = RegexFlags {
+                case_insensitive: matches!(op, BinaryOp::ILike | BinaryOp::NotILike),
+                ..RegexFlags::default()
+            };
+            let negated = matches!(op, BinaryOp::NotLike | BinaryOp::NotILike);
+            eval_pattern(&l, &r, None, PatternKind::Like, flags, negated, len)
+        }
+        BinaryOp::RegexMatch
+        | BinaryOp::RegexIMatch
+        | BinaryOp::NotRegexMatch
+        | BinaryOp::NotRegexIMatch => {
+            let flags = RegexFlags {
+                case_insensitive: matches!(op, BinaryOp::RegexIMatch | BinaryOp::NotRegexIMatch),
+                ..RegexFlags::default()
+            };
+            let negated = matches!(op, BinaryOp::NotRegexMatch | BinaryOp::NotRegexIMatch);
+            eval_pattern(&l, &r, None, PatternKind::Regex, flags, negated, len)
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            eval_arith(op, l, ll, r, rl)
+        }
+        BinaryOp::Eq
+        | BinaryOp::Ne
+        | BinaryOp::Lt
+        | BinaryOp::Le
+        | BinaryOp::Gt
+        | BinaryOp::Ge
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => eval_compare(op, l, ll, r, rl),
+    }
+}
+
+/// The columns of `batch` that `exprs` read, at the `rows` ordinals.
+///
+/// Keeps the original field names, so each expression resolves its columns
+/// exactly as it would on the full batch. The row count survives even when
+/// no column is read.
+fn sub_batch(batch: &RecordBatch, rows: &UInt32Array, exprs: &[&Expr]) -> SaciResult<RecordBatch> {
+    if rows.len() == batch.num_rows() {
+        return Ok(batch.clone());
+    }
+    let schema = batch.schema_ref();
+    let mut indices: Vec<usize> = Vec::new();
+    for expr in exprs {
+        for name in expr.referenced_columns() {
+            let idx = resolve_column_index(schema, &name)?;
+            if !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+    }
+    let mut fields = Vec::with_capacity(indices.len());
+    let mut cols = Vec::with_capacity(indices.len());
+    for &idx in &indices {
+        fields.push(schema.field(idx).clone());
+        cols.push(
+            take(batch.column(idx).as_ref(), rows, None)
+                .map_err(|e| SaciError::generic(format!("CASE rows: {e}")))?,
+        );
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        cols,
+        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+    )
+    .map_err(|e| SaciError::generic(format!("CASE sub-batch: {e}")))
 }
 
 fn eval_case(
@@ -897,117 +1644,105 @@ fn eval_case(
     when_then: &[(Expr, Expr)],
     else_expr: Option<&Expr>,
     batch: &RecordBatch,
-) -> SaciResult<ArrayRef> {
+) -> SaciResult<Value> {
     let len = batch.num_rows();
-    let op_arr = operand.map(|o| o.evaluate(batch)).transpose()?;
+    let operand_value = operand.map(|o| o.eval(batch)).transpose()?;
+    let operand_literal = operand.and_then(literal_of);
+    let ordinals = u32::try_from(len)
+        .map_err(|_| SaciError::generic("CASE input has more than u32::MAX rows"))?;
+    // Rows no WHEN has claimed yet; each later WHEN sees only these.
+    let mut pending = UInt32Array::from_iter_values(0..ordinals);
+    let mut branches: Vec<(UInt32Array, Value)> = Vec::with_capacity(when_then.len() + 1);
 
-    if len == 0 {
-        let mut types = Vec::with_capacity(when_then.len() + 1);
-        for (_, then_expr) in when_then {
-            types.push(then_expr.evaluate(batch)?.data_type().clone());
-        }
-        if let Some(el) = else_expr {
-            types.push(el.evaluate(batch)?.data_type().clone());
-        }
-        let target_dt = infer_common_type(&types)?;
-        return Ok(new_null_array(&target_dt, 0));
-    }
-
-    let empty_batch = batch.slice(0, 0);
-    let mut remaining = vec![true; len];
-    let mut branch_results: Vec<(Vec<usize>, ArrayRef)> = Vec::with_capacity(when_then.len() + 1);
-    let mut result_types = Vec::with_capacity(when_then.len() + 1);
-
-    let eval_masked =
-        |target_expr: &Expr, indices: &[usize], mask: &BooleanArray| -> SaciResult<ArrayRef> {
-            if indices.is_empty() {
-                target_expr.evaluate(&empty_batch)
-            } else if indices.len() == len {
-                target_expr.evaluate(batch)
-            } else {
-                let sub_batch = filter_record_batch(batch, mask)
-                    .map_err(|e| SaciError::generic(format!("CASE filter batch: {e}")))?;
-                target_expr.evaluate(&sub_batch)
+    for (when, then) in when_then {
+        let sub = sub_batch(batch, &pending, &[when])?;
+        let cond = match &operand_value {
+            Some(op) => {
+                let (a, b) = coerce_pair(
+                    op.take_rows(&pending)?,
+                    operand_literal,
+                    when.eval(&sub)?,
+                    literal_of(when),
+                    PairKind::Compare,
+                )?;
+                compare_values(BinaryOp::Eq, &a, &b)?
             }
+            None => when.eval(&sub)?,
         };
-
-    for (when_expr, then_expr) in when_then {
-        let cond = if let Some(ref lhs) = op_arr {
-            let rhs = when_expr.evaluate(batch)?;
-            let (lc, rc) = coerce_comparison_pair(lhs.clone(), rhs)?;
-            eq(&lc, &rc).map_err(|e| SaciError::generic(format!("CASE equality: {e}")))?
-        } else {
-            when_expr.evaluate_predicate(batch)?
-        };
-        let mut active_indices = Vec::new();
-        let active_mask: BooleanArray = (0..len)
-            .map(|i| {
-                let take_row = remaining[i] && cond.is_valid(i) && cond.value(i);
-                if take_row {
-                    remaining[i] = false;
-                    active_indices.push(i);
-                }
-                take_row
-            })
-            .collect();
-
-        let arr = eval_masked(then_expr, &active_indices, &active_mask)?;
-        result_types.push(arr.data_type().clone());
-        branch_results.push((active_indices, arr));
+        let cond = as_bool_or_cast(&cond.into_array(pending.len())?)?;
+        let hit = null_as_false(&cond);
+        let matched = filter(&pending, &hit)
+            .map_err(|e| SaciError::generic(format!("CASE rows: {e}")))?
+            .as_primitive::<UInt32Type>()
+            .clone();
+        let miss = not(&hit).map_err(|e| SaciError::generic(format!("CASE rows: {e}")))?;
+        pending = filter(&pending, &miss)
+            .map_err(|e| SaciError::generic(format!("CASE rows: {e}")))?
+            .as_primitive::<UInt32Type>()
+            .clone();
+        let then_batch = sub_batch(batch, &matched, &[then])?;
+        let value = then.eval(&then_batch)?;
+        branches.push((matched, value));
     }
-
     if let Some(el) = else_expr {
-        let mut else_indices = Vec::new();
-        let else_mask: BooleanArray = (0..len)
-            .map(|i| {
-                if remaining[i] {
-                    else_indices.push(i);
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect();
-        let arr = eval_masked(el, &else_indices, &else_mask)?;
-        result_types.push(arr.data_type().clone());
-        branch_results.push((else_indices, arr));
+        let else_batch = sub_batch(batch, &pending, &[el])?;
+        let value = el.eval(&else_batch)?;
+        branches.push((pending.clone(), value));
     }
 
-    let target_dt = infer_common_type(&result_types)?;
-    if let Some((_, sole_arr)) = branch_results
+    let types: Vec<DataType> = branches
         .iter()
-        .find(|(indices, _)| indices.len() == len)
-    {
-        return cast_array(sole_arr, &target_dt);
+        .map(|(_, v)| v.data_type().clone())
+        .collect();
+    let target = unify_types(&types)?;
+    if let Some((_, value)) = branches.iter().find(|(rows, _)| rows.len() == len) {
+        return value.map(|a| cast_array(a, &target));
     }
 
-    let mut chunks: Vec<ArrayRef> = Vec::with_capacity(branch_results.len() + 1);
-    chunks.push(new_null_array(&target_dt, 1));
+    // Pool slot 0 is NULL; every branch's values follow, and one `take` scatters
+    // them to their rows. A scalar branch occupies a single slot.
+    let mut pool: Vec<ArrayRef> = vec![new_null_array(&target, 1)];
     let mut scatter = vec![0u32; len];
     let mut offset = 1u32;
-
-    for (indices, arr) in branch_results {
-        if indices.is_empty() {
+    for (rows, value) in &branches {
+        if rows.is_empty() {
             continue;
         }
-        let casted = cast_array(&arr, &target_dt)?;
-        for (local_idx, row_idx) in indices.into_iter().enumerate() {
-            scatter[row_idx] = offset + local_idx as u32;
+        let cast = cast_array(value.array(), &target)?;
+        if value.is_scalar() {
+            for &row in rows.values() {
+                scatter[row as usize] = offset;
+            }
+            offset += 1;
+        } else {
+            for (k, &row) in rows.values().iter().enumerate() {
+                scatter[row as usize] = offset + k as u32;
+            }
+            offset += cast.len() as u32;
         }
-        offset += casted.len() as u32;
-        chunks.push(casted);
+        pool.push(cast);
     }
-
-    if chunks.len() == 1 {
-        return Ok(new_null_array(&target_dt, len));
+    if pool.len() == 1 {
+        return Ok(Value::Array(new_null_array(&target, len)));
     }
+    let refs: Vec<&dyn Array> = pool.iter().map(ArrayRef::as_ref).collect();
+    let pool = concat(&refs).map_err(|e| SaciError::generic(format!("CASE concat: {e}")))?;
+    let out = take(pool.as_ref(), &UInt32Array::from(scatter), None)
+        .map_err(|e| SaciError::generic(format!("CASE scatter take: {e}")))?;
+    Ok(Value::Array(out))
+}
 
-    let refs: Vec<&dyn Array> = chunks.iter().map(ArrayRef::as_ref).collect();
-    let pool = arrow_select::concat::concat(&refs)
-        .map_err(|e| SaciError::generic(format!("CASE concat: {e}")))?;
-    let take_idx = UInt32Array::from(scatter);
-    arrow_select::take::take(pool.as_ref(), &take_idx, None)
-        .map_err(|e| SaciError::generic(format!("CASE scatter take: {e}")))
+fn or_all(parts: Vec<BooleanArray>) -> SaciResult<Option<BooleanArray>> {
+    let mut acc: Option<BooleanArray> = None;
+    for part in parts {
+        acc = Some(match acc {
+            None => part,
+            Some(prev) => {
+                or_kleene(&prev, &part).map_err(|e| SaciError::generic(format!("IN or: {e}")))?
+            }
+        });
+    }
+    Ok(acc)
 }
 
 fn eval_in_list(
@@ -1015,23 +1750,112 @@ fn eval_in_list(
     list: &[Expr],
     negated: bool,
     batch: &RecordBatch,
-) -> SaciResult<ArrayRef> {
+) -> SaciResult<Value> {
     let len = batch.num_rows();
     if list.is_empty() {
-        return Ok(Arc::new(BooleanArray::from(vec![Some(negated); len])));
+        return Ok(Value::constant(
+            Arc::new(BooleanArray::from(vec![negated])),
+            len,
+        ));
     }
-    let lhs = expr.evaluate(batch)?;
-    let mut acc = BooleanArray::from(vec![Some(false); len]);
-    for item in list {
-        let rhs = item.evaluate(batch)?;
-        let (lc, rc) = coerce_comparison_pair(lhs.clone(), rhs)?;
-        let eq_arr = eq(&lc, &rc).map_err(|e| SaciError::generic(format!("IN compare: {e}")))?;
-        acc = or_kleene(&acc, &eq_arr).map_err(|e| SaciError::generic(format!("IN or: {e}")))?;
+    let lhs = expr.eval(batch)?;
+    if matches!(lhs.data_type(), DataType::Null) {
+        return lhs.map(|a| Ok(Arc::new(BooleanArray::new_null(a.len())) as ArrayRef));
     }
-    if negated {
-        acc = not(&acc).map_err(|e| SaciError::generic(format!("NOT IN: {e}")))?;
-    }
-    Ok(Arc::new(acc))
+    let lits: Option<Vec<&ScalarValue>> = list.iter().map(literal_of).collect();
+
+    let hits = if let Some(lits) = &lits {
+        if is_text(&normalize(lhs.data_type()))
+            && lits
+                .iter()
+                .all(|l| matches!(l, ScalarValue::Utf8(_) | ScalarValue::Null))
+        {
+            // Text probe against text literals: one hash set for the batch.
+            let probe = to_utf8_array(lhs.array())?;
+            let set: FnvHashSet<&str> = lits
+                .iter()
+                .filter_map(|l| match l {
+                    ScalarValue::Utf8(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let has_null = lits.iter().any(|l| matches!(l, ScalarValue::Null));
+            let out: BooleanArray = probe
+                .as_string::<i32>()
+                .iter()
+                .map(|v| {
+                    v.and_then(|s| {
+                        if set.contains(s) {
+                            Some(true)
+                        } else if has_null {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    })
+                })
+                .collect();
+            Some(out)
+        } else {
+            let narrowed: Option<Vec<ArrayRef>> = lits
+                .iter()
+                .map(|l| narrow_literal(l, lhs.data_type(), PairKind::Compare))
+                .collect();
+            match narrowed {
+                Some(items) => {
+                    let mut parts = Vec::with_capacity(items.len());
+                    for item in items {
+                        parts.push(
+                            eq(&lhs, &Scalar::new(item))
+                                .map_err(|e| SaciError::generic(format!("IN compare: {e}")))?,
+                        );
+                    }
+                    or_all(parts)?
+                }
+                None => None,
+            }
+        }
+    } else {
+        None
+    };
+
+    let (hits, scalar) = match hits {
+        Some(h) => (h, lhs.is_scalar()),
+        None => {
+            // Items that are not all literals narrowable to the probe: compare
+            // each one with the literal rules.
+            let mut values = Vec::with_capacity(list.len());
+            for item in list {
+                values.push((item.eval(batch)?, literal_of(item)));
+            }
+            let all: Vec<&Value> = std::iter::once(&lhs)
+                .chain(values.iter().map(|(v, _)| v))
+                .collect();
+            let (n, scalar) = shape(&all, len);
+            let mut parts = Vec::with_capacity(values.len());
+            for (value, literal) in values {
+                let (a, b) = coerce_pair(
+                    lhs.clone(),
+                    literal_of(expr),
+                    value,
+                    literal,
+                    PairKind::Compare,
+                )?;
+                let cmp = compare_values(BinaryOp::Eq, &a, &b)?;
+                parts.push(as_bool_or_cast(&cmp.into_array(n)?)?);
+            }
+            (
+                or_all(parts)?.unwrap_or_else(|| BooleanArray::from(vec![false; n])),
+                scalar,
+            )
+        }
+    };
+    let out = if negated {
+        not(&hits).map_err(|e| SaciError::generic(format!("NOT IN: {e}")))?
+    } else {
+        hits
+    };
+    Ok(Value::from_shape(Arc::new(out), scalar))
 }
 
 fn eval_between(
@@ -1040,332 +1864,36 @@ fn eval_between(
     high: &Expr,
     negated: bool,
     batch: &RecordBatch,
-) -> SaciResult<ArrayRef> {
-    let val = expr.evaluate(batch)?;
-    let low_arr = low.evaluate(batch)?;
-    let high_arr = high.evaluate(batch)?;
-    let (v1, l1) = coerce_comparison_pair(val.clone(), low_arr)?;
-    let (v2, h2) = coerce_comparison_pair(val, high_arr)?;
-    let ge_low = gt_eq(&v1, &l1).map_err(|e| SaciError::generic(format!("BETWEEN low: {e}")))?;
-    let le_high = lt_eq(&v2, &h2).map_err(|e| SaciError::generic(format!("BETWEEN high: {e}")))?;
-    let mut inside = and_kleene(&ge_low, &le_high)
-        .map_err(|e| SaciError::generic(format!("BETWEEN and: {e}")))?;
+) -> SaciResult<Value> {
+    let len = batch.num_rows();
+    let v = expr.eval(batch)?;
+    let lo = low.eval(batch)?;
+    let hi = high.eval(batch)?;
+    let (n, scalar) = shape(&[&v, &lo, &hi], len);
+    let (v1, l1) = coerce_pair(
+        v.clone(),
+        literal_of(expr),
+        lo,
+        literal_of(low),
+        PairKind::Compare,
+    )?;
+    let (v2, h2) = coerce_pair(v, literal_of(expr), hi, literal_of(high), PairKind::Compare)?;
+    let ge = compare_values(BinaryOp::Ge, &v1, &l1)?;
+    let le = compare_values(BinaryOp::Le, &v2, &h2)?;
+    let mut inside = and_kleene(
+        &as_bool_or_cast(&ge.into_array(n)?)?,
+        &as_bool_or_cast(&le.into_array(n)?)?,
+    )
+    .map_err(|e| SaciError::generic(format!("BETWEEN and: {e}")))?;
     if negated {
         inside = not(&inside).map_err(|e| SaciError::generic(format!("NOT BETWEEN: {e}")))?;
     }
-    Ok(Arc::new(inside))
+    Ok(Value::from_shape(Arc::new(inside), scalar))
 }
 
-fn eval_call(func: ScalarFunc, args: &[Expr], batch: &RecordBatch) -> SaciResult<ArrayRef> {
-    let len = batch.num_rows();
-    match func {
-        ScalarFunc::Lower | ScalarFunc::Upper | ScalarFunc::Trim => {
-            expect_arity(func, args, 1)?;
-            let arr = args[0].evaluate(batch)?;
-            let utf8 = to_utf8_array(&arr)?;
-            let sa = utf8.as_string::<i32>();
-            let out: StringArray = sa
-                .iter()
-                .map(|opt| {
-                    opt.map(|s| match func {
-                        ScalarFunc::Lower => s.to_lowercase(),
-                        ScalarFunc::Upper => s.to_uppercase(),
-                        ScalarFunc::Trim => s.trim().to_string(),
-                        _ => unreachable!(),
-                    })
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Length => {
-            expect_arity(func, args, 1)?;
-            let arr = args[0].evaluate(batch)?;
-            let utf8 = to_utf8_array(&arr)?;
-            let sa = utf8.as_string::<i32>();
-            let out: Int64Array = sa
-                .iter()
-                .map(|opt| opt.map(|s| s.chars().count() as i64))
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Substring => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(SaciError::configuration(
-                    "SUBSTRING expects 2 or 3 arguments",
-                ));
-            }
-            let str_arr = to_utf8_array(&args[0].evaluate(batch)?)?;
-            let start_arr = cast_array(&args[1].evaluate(batch)?, &DataType::Int64)?;
-            let len_arr = if args.len() == 3 {
-                Some(cast_array(&args[2].evaluate(batch)?, &DataType::Int64)?)
-            } else {
-                None
-            };
-            let sa = str_arr.as_string::<i32>();
-            let starts = start_arr.as_primitive::<Int64Type>();
-            let lens = len_arr.as_ref().map(|a| a.as_primitive::<Int64Type>());
-            let mut builder: Vec<Option<String>> = Vec::with_capacity(len);
-            for i in 0..len {
-                if sa.is_null(i) || starts.is_null(i) || lens.as_ref().is_some_and(|l| l.is_null(i))
-                {
-                    builder.push(None);
-                    continue;
-                }
-                let s = sa.value(i);
-                let start_1 = starts.value(i);
-                let skip = if start_1 <= 1 {
-                    0
-                } else {
-                    (start_1 - 1) as usize
-                };
-                let slice = match lens {
-                    None => s.chars().skip(skip).collect::<String>(),
-                    Some(l) => {
-                        let take_n = l.value(i).max(0) as usize;
-                        s.chars().skip(skip).take(take_n).collect::<String>()
-                    }
-                };
-                builder.push(Some(slice));
-            }
-            Ok(Arc::new(StringArray::from(builder)))
-        }
-        ScalarFunc::Concat => {
-            let mut evaluated = Vec::with_capacity(args.len());
-            for arg in args {
-                evaluated.push(arg.evaluate(batch)?);
-            }
-            eval_concat(&evaluated, len)
-        }
-        ScalarFunc::Replace => {
-            expect_arity(func, args, 3)?;
-            let src = to_utf8_array(&args[0].evaluate(batch)?)?;
-            let from = to_utf8_array(&args[1].evaluate(batch)?)?;
-            let to = to_utf8_array(&args[2].evaluate(batch)?)?;
-            let s_arr = src.as_string::<i32>();
-            let f_arr = from.as_string::<i32>();
-            let t_arr = to.as_string::<i32>();
-            let out: StringArray = (0..len)
-                .map(|i| {
-                    if s_arr.is_null(i) || f_arr.is_null(i) || t_arr.is_null(i) {
-                        None
-                    } else {
-                        Some(s_arr.value(i).replace(f_arr.value(i), t_arr.value(i)))
-                    }
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Contains | ScalarFunc::StartsWith | ScalarFunc::EndsWith => {
-            expect_arity(func, args, 2)?;
-            let src = to_utf8_array(&args[0].evaluate(batch)?)?;
-            let pat = to_utf8_array(&args[1].evaluate(batch)?)?;
-            let s_arr = src.as_string::<i32>();
-            let p_arr = pat.as_string::<i32>();
-            let out: BooleanArray = (0..len)
-                .map(|i| {
-                    if s_arr.is_null(i) || p_arr.is_null(i) {
-                        None
-                    } else {
-                        let s = s_arr.value(i);
-                        let p = p_arr.value(i);
-                        Some(match func {
-                            ScalarFunc::Contains => s.contains(p),
-                            ScalarFunc::StartsWith => s.starts_with(p),
-                            ScalarFunc::EndsWith => s.ends_with(p),
-                            _ => unreachable!(),
-                        })
-                    }
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::RegexpLike => {
-            if args.len() != 2 && args.len() != 3 {
-                return Err(SaciError::configuration(format!(
-                    "REGEXP_LIKE expects 2 or 3 arguments, got {}",
-                    args.len()
-                )));
-            }
-            let src = args[0].evaluate(batch)?;
-            let pat = args[1].evaluate(batch)?;
-            let ci = if args.len() == 3 {
-                let flags = to_utf8_array(&args[2].evaluate(batch)?)?;
-                let f_arr = flags.as_string::<i32>();
-                (0..len).any(|i| !f_arr.is_null(i) && f_arr.value(i).contains('i'))
-            } else {
-                false
-            };
-            eval_regex(&src, &pat, ci, false)
-        }
-        ScalarFunc::Abs => {
-            expect_arity(func, args, 1)?;
-            let arr = args[0].evaluate(batch)?;
-            if matches!(arr.data_type(), DataType::Null) {
-                return Ok(arr);
-            }
-            if arr.data_type().is_integer() && arr.data_type().is_signed_integer() {
-                let i_arr = cast_array(&arr, &DataType::Int64)?;
-                let vals = i_arr.as_primitive::<Int64Type>();
-                let out: Int64Array = vals.iter().map(|v| v.map(i64::wrapping_abs)).collect();
-                cast_array(&(Arc::new(out) as ArrayRef), arr.data_type())
-            } else {
-                let f_arr = cast_array(&arr, &DataType::Float64)?;
-                let vals = f_arr.as_primitive::<Float64Type>();
-                let out: Float64Array = vals.iter().map(|v| v.map(f64::abs)).collect();
-                cast_array(&(Arc::new(out) as ArrayRef), arr.data_type())
-            }
-        }
-        ScalarFunc::Ceil | ScalarFunc::Floor | ScalarFunc::Sqrt => {
-            expect_arity(func, args, 1)?;
-            let arr = cast_array(&args[0].evaluate(batch)?, &DataType::Float64)?;
-            let vals = arr.as_primitive::<Float64Type>();
-            let out: Float64Array = vals
-                .iter()
-                .map(|v| {
-                    v.map(|x| match func {
-                        ScalarFunc::Ceil => x.ceil(),
-                        ScalarFunc::Floor => x.floor(),
-                        ScalarFunc::Sqrt => x.sqrt(),
-                        _ => unreachable!(),
-                    })
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Round => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(SaciError::configuration("ROUND expects 1 or 2 arguments"));
-            }
-            let arr = cast_array(&args[0].evaluate(batch)?, &DataType::Float64)?;
-            let scale_arr = if args.len() == 2 {
-                Some(cast_array(&args[1].evaluate(batch)?, &DataType::Int64)?)
-            } else {
-                None
-            };
-            let vals = arr.as_primitive::<Float64Type>();
-            let scales = scale_arr.as_ref().map(|a| a.as_primitive::<Int64Type>());
-            let out: Float64Array = (0..len)
-                .map(|i| {
-                    if vals.is_null(i) || scales.as_ref().is_some_and(|s| s.is_null(i)) {
-                        None
-                    } else {
-                        let x = vals.value(i);
-                        let places = scales.map_or(0, |s| s.value(i));
-                        if places == 0 {
-                            Some(x.round())
-                        } else {
-                            let factor = 10f64.powi(places.clamp(-15, 15) as i32);
-                            Some((x * factor).round() / factor)
-                        }
-                    }
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Power => {
-            expect_arity(func, args, 2)?;
-            let base = cast_array(&args[0].evaluate(batch)?, &DataType::Float64)?;
-            let exp = cast_array(&args[1].evaluate(batch)?, &DataType::Float64)?;
-            let b = base.as_primitive::<Float64Type>();
-            let e = exp.as_primitive::<Float64Type>();
-            let out: Float64Array = (0..len)
-                .map(|i| {
-                    if b.is_null(i) || e.is_null(i) {
-                        None
-                    } else {
-                        Some(b.value(i).powf(e.value(i)))
-                    }
-                })
-                .collect();
-            Ok(Arc::new(out))
-        }
-        ScalarFunc::Coalesce | ScalarFunc::IfNull => {
-            if args.is_empty() {
-                return Err(SaciError::configuration(
-                    "COALESCE/IFNULL expects at least 1 argument",
-                ));
-            }
-            if func == ScalarFunc::IfNull && args.len() != 2 {
-                return Err(SaciError::configuration("IFNULL expects 2 arguments"));
-            }
-            let mut evals = Vec::with_capacity(args.len());
-            let mut dts = Vec::with_capacity(args.len());
-            for a in args {
-                let arr = a.evaluate(batch)?;
-                dts.push(arr.data_type().clone());
-                evals.push(arr);
-            }
-            let target_dt = infer_common_type(&dts)?;
-            if target_dt == DataType::Null {
-                return Ok(new_null_array(&DataType::Null, len));
-            }
-            let mut iter = evals.into_iter().rev();
-            let mut acc = cast_array(&iter.next().unwrap(), &target_dt)?;
-            for prev in iter {
-                let prev_cast = cast_array(&prev, &target_dt)?;
-                let present = is_not_null(&prev_cast)
-                    .map_err(|e| SaciError::generic(format!("COALESCE is_not_null: {e}")))?;
-                acc = zip(&present, &prev_cast, &acc)
-                    .map_err(|e| SaciError::generic(format!("COALESCE zip: {e}")))?;
-            }
-            Ok(acc)
-        }
-        ScalarFunc::NullIf => {
-            expect_arity(func, args, 2)?;
-            let lhs = args[0].evaluate(batch)?;
-            let rhs = args[1].evaluate(batch)?;
-            let (lc, rc) = coerce_comparison_pair(lhs.clone(), rhs)?;
-            let equal = eq(&lc, &rc).map_err(|e| SaciError::generic(format!("NULLIF eq: {e}")))?;
-            let nulls = new_null_array(lhs.data_type(), len);
-            zip(&equal, &nulls, &lhs).map_err(|e| SaciError::generic(format!("NULLIF zip: {e}")))
-        }
-        ScalarFunc::EpochMs => {
-            expect_arity(func, args, 1)?;
-            let arr = args[0].evaluate(batch)?;
-            epoch_ms_array(&arr)
-        }
-        ScalarFunc::DateTrunc => {
-            expect_arity(func, args, 2)?;
-            let unit_arr = to_utf8_array(&args[0].evaluate(batch)?)?;
-            let ts_arr = args[1].evaluate(batch)?;
-            let ms_arr = epoch_ms_array(&ts_arr)?;
-            let u_sa = unit_arr.as_string::<i32>();
-            let ms_vals = ms_arr.as_primitive::<Int64Type>();
-            let mut out_ms: Vec<Option<i64>> = Vec::with_capacity(len);
-            for i in 0..len {
-                if u_sa.is_null(i) || ms_vals.is_null(i) {
-                    out_ms.push(None);
-                    continue;
-                }
-                let step = match u_sa.value(i).to_ascii_lowercase().as_str() {
-                    "millisecond" | "milliseconds" | "ms" => 1i64,
-                    "second" | "seconds" | "s" => 1_000,
-                    "minute" | "minutes" | "min" => 60_000,
-                    "hour" | "hours" | "h" => 3_600_000,
-                    "day" | "days" | "d" => 86_400_000,
-                    other => {
-                        return Err(SaciError::configuration(format!(
-                            "DATE_TRUNC unsupported unit '{other}' (expected second, minute, hour, or day)"
-                        )));
-                    }
-                };
-                out_ms.push(Some(ms_vals.value(i).div_euclid(step) * step));
-            }
-            let raw: ArrayRef = Arc::new(Int64Array::from(out_ms));
-            cast_array(&raw, &DataType::Timestamp(TimeUnit::Millisecond, None))
-        }
-    }
-}
-
-fn expect_arity(func: ScalarFunc, args: &[Expr], expected: usize) -> SaciResult<()> {
-    if args.len() != expected {
-        return Err(SaciError::configuration(format!(
-            "{func:?} expects {expected} argument(s), got {}",
-            args.len()
-        )));
-    }
-    Ok(())
-}
+// ---------------------------------------------------------------------------
+// Functions
+// ---------------------------------------------------------------------------
 
 fn to_utf8_array(arr: &ArrayRef) -> SaciResult<ArrayRef> {
     match arr.data_type() {
@@ -1389,145 +1917,630 @@ fn to_utf8_array(arr: &ArrayRef) -> SaciResult<ArrayRef> {
     }
 }
 
-fn eval_concat(arrays: &[ArrayRef], len: usize) -> SaciResult<ArrayRef> {
-    let mut utf8s = Vec::with_capacity(arrays.len());
-    for a in arrays {
-        utf8s.push(to_utf8_array(a)?);
-    }
-    let refs: Vec<&StringArray> = utf8s.iter().map(|a| a.as_string::<i32>()).collect();
-    let out: StringArray = (0..len)
-        .map(|i| {
-            if refs.iter().any(|r| r.is_null(i)) {
-                None
-            } else {
-                let mut s = String::new();
-                for r in &refs {
-                    s.push_str(r.value(i));
-                }
-                Some(s)
-            }
-        })
-        .collect();
-    Ok(Arc::new(out))
+/// A read-only view of a text column; a scalar repeats its single row.
+struct StrCol<'a> {
+    arr: &'a StringArray,
+    scalar: bool,
 }
 
-fn compile_regex_cached(pattern: &str, case_insensitive: bool) -> SaciResult<regex::Regex> {
-    thread_local! {
-        static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<(String, bool), regex::Regex>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+impl<'a> StrCol<'a> {
+    /// `arr` must be `Utf8` (see [`to_utf8_array`]).
+    fn new(arr: &'a ArrayRef, scalar: bool) -> Self {
+        Self {
+            arr: arr.as_string::<i32>(),
+            scalar,
+        }
     }
+
+    fn get(&self, i: usize) -> Option<&'a str> {
+        let arr = self.arr;
+        let i = if self.scalar { 0 } else { i };
+        (!arr.is_null(i)).then(|| arr.value(i))
+    }
+}
+
+/// A read-only view of a numeric column; a scalar repeats its single row.
+struct NumCol<'a, T: ArrowPrimitiveType> {
+    arr: &'a PrimitiveArray<T>,
+    scalar: bool,
+}
+
+impl<'a, T: ArrowPrimitiveType> NumCol<'a, T> {
+    fn new(arr: &'a ArrayRef, scalar: bool) -> Self {
+        Self {
+            arr: arr.as_primitive::<T>(),
+            scalar,
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<T::Native> {
+        let i = if self.scalar { 0 } else { i };
+        (!self.arr.is_null(i)).then(|| self.arr.value(i))
+    }
+}
+
+fn str_value(builder: &mut StringBuilder, scalar: bool) -> Value {
+    Value::from_shape(Arc::new(builder.finish()), scalar)
+}
+
+fn str_unary(arg: &Value, len: usize, mut f: impl FnMut(&str, &mut String)) -> SaciResult<Value> {
+    let (n, scalar) = shape(&[arg], len);
+    let text = to_utf8_array(arg.array())?;
+    let col = StrCol::new(&text, arg.is_scalar());
+    let mut out = StringBuilder::with_capacity(n, 0);
+    let mut buf = String::new();
+    for i in 0..n {
+        match col.get(i) {
+            Some(s) => {
+                buf.clear();
+                f(s, &mut buf);
+                out.append_value(&buf);
+            }
+            None => out.append_null(),
+        }
+    }
+    Ok(str_value(&mut out, scalar))
+}
+
+fn str_predicate(
+    a: &Value,
+    b: &Value,
+    len: usize,
+    f: impl Fn(&str, &str) -> bool,
+) -> SaciResult<Value> {
+    let (n, scalar) = shape(&[a, b], len);
+    let (ta, tb) = (to_utf8_array(a.array())?, to_utf8_array(b.array())?);
+    let (ca, cb) = (
+        StrCol::new(&ta, a.is_scalar()),
+        StrCol::new(&tb, b.is_scalar()),
+    );
+    let out: BooleanArray = (0..n).map(|i| Some(f(ca.get(i)?, cb.get(i)?))).collect();
+    Ok(Value::from_shape(Arc::new(out), scalar))
+}
+
+fn eval_concat(args: &[&Value], len: usize, skip_nulls: bool) -> SaciResult<Value> {
+    let (n, scalar) = shape(args, len);
+    let texts = args
+        .iter()
+        .map(|v| to_utf8_array(v.array()))
+        .collect::<SaciResult<Vec<_>>>()?;
+    let cols: Vec<StrCol<'_>> = texts
+        .iter()
+        .zip(args)
+        .map(|(t, v)| StrCol::new(t, v.is_scalar()))
+        .collect();
+    let mut out = StringBuilder::with_capacity(n, 0);
+    let mut buf = String::new();
+    'rows: for i in 0..n {
+        buf.clear();
+        for col in &cols {
+            match col.get(i) {
+                Some(s) => buf.push_str(s),
+                None if skip_nulls => {}
+                None => {
+                    out.append_null();
+                    continue 'rows;
+                }
+            }
+        }
+        out.append_value(&buf);
+    }
+    Ok(str_value(&mut out, scalar))
+}
+
+/// `s` after dropping `skip` characters, cut to `take` characters if given.
+fn char_slice(s: &str, skip: usize, take: Option<usize>) -> &str {
+    let mut bounds = s.char_indices().map(|(at, _)| at).chain([s.len()]);
+    let start = bounds.nth(skip).unwrap_or(s.len());
+    let rest = &s[start..];
+    match take {
+        None => rest,
+        Some(n) => {
+            let end = rest
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain([rest.len()])
+                .nth(n)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+    }
+}
+
+fn eval_substring(vals: &[Value], len: usize) -> SaciResult<Value> {
+    let refs: Vec<&Value> = vals.iter().collect();
+    let (n, scalar) = shape(&refs, len);
+    let text = to_utf8_array(vals[0].array())?;
+    let starts = cast_array(vals[1].array(), &DataType::Int64)?;
+    let lengths = vals
+        .get(2)
+        .map(|v| cast_array(v.array(), &DataType::Int64))
+        .transpose()?;
+    let s_col = StrCol::new(&text, vals[0].is_scalar());
+    let start_col = NumCol::<Int64Type>::new(&starts, vals[1].is_scalar());
+    let len_col = lengths
+        .as_ref()
+        .zip(vals.get(2))
+        .map(|(a, v)| NumCol::<Int64Type>::new(a, v.is_scalar()));
+    let mut out = StringBuilder::with_capacity(n, 0);
+    for i in 0..n {
+        let (Some(s), Some(from)) = (s_col.get(i), start_col.get(i)) else {
+            out.append_null();
+            continue;
+        };
+        let count = match &len_col {
+            None => None,
+            Some(col) => match col.get(i) {
+                Some(c) => Some(c),
+                None => {
+                    out.append_null();
+                    continue;
+                }
+            },
+        };
+        if count.is_some_and(|c| c < 0) {
+            return Err(SaciError::generic("negative substring length not allowed"));
+        }
+        // The characters at 1-based positions [from, from + count) that are >= 1.
+        let first = from.max(1);
+        let skip = usize::try_from(first - 1).unwrap_or(usize::MAX);
+        let take_n = count
+            .map(|c| usize::try_from(from.saturating_add(c).saturating_sub(first)).unwrap_or(0));
+        out.append_value(char_slice(s, skip, take_n));
+    }
+    Ok(str_value(&mut out, scalar))
+}
+
+fn eval_replace(vals: &[Value], len: usize) -> SaciResult<Value> {
+    let refs: Vec<&Value> = vals.iter().collect();
+    let (n, scalar) = shape(&refs, len);
+    let texts = vals
+        .iter()
+        .map(|v| to_utf8_array(v.array()))
+        .collect::<SaciResult<Vec<_>>>()?;
+    let cols: Vec<StrCol<'_>> = texts
+        .iter()
+        .zip(vals)
+        .map(|(t, v)| StrCol::new(t, v.is_scalar()))
+        .collect();
+    let mut out = StringBuilder::with_capacity(n, 0);
+    let mut buf = String::new();
+    for i in 0..n {
+        let (Some(s), Some(from), Some(to)) = (cols[0].get(i), cols[1].get(i), cols[2].get(i))
+        else {
+            out.append_null();
+            continue;
+        };
+        if from.is_empty() {
+            out.append_value(s);
+            continue;
+        }
+        buf.clear();
+        let mut last = 0;
+        for (at, found) in s.match_indices(from) {
+            buf.push_str(&s[last..at]);
+            buf.push_str(to);
+            last = at + found.len();
+        }
+        buf.push_str(&s[last..]);
+        out.append_value(&buf);
+    }
+    Ok(str_value(&mut out, scalar))
+}
+
+fn unary_f64(v: &Value, f: impl Fn(f64) -> f64) -> SaciResult<Value> {
+    v.map(|a| {
+        let c = cast_array(a, &DataType::Float64)?;
+        Ok(Arc::new(c.as_primitive::<Float64Type>().unary::<_, Float64Type>(f)) as ArrayRef)
+    })
+}
+
+fn round_to(x: f64, places: i64) -> f64 {
+    if places == 0 {
+        x.round()
+    } else {
+        let factor = 10f64.powi(places.clamp(-15, 15) as i32);
+        (x * factor).round() / factor
+    }
+}
+
+fn abs_signed<T>(arr: &ArrayRef) -> SaciResult<ArrayRef>
+where
+    T: ArrowPrimitiveType,
+    T::Native: ArrowNativeTypeOp,
+{
+    let out = arr
+        .as_primitive::<T>()
+        .try_unary::<_, T, _>(|v| {
+            if v.is_lt(T::Native::ZERO) {
+                v.neg_checked()
+            } else {
+                Ok(v)
+            }
+        })
+        .map_err(|e| SaciError::generic(format!("ABS overflow: {e}")))?;
+    Ok(Arc::new(out.with_data_type(arr.data_type().clone())))
+}
+
+/// `ABS` without a detour through `f64`: exact for every integer and decimal.
+fn abs_array(arr: &ArrayRef) -> SaciResult<ArrayRef> {
+    use arrow_array::types::{Int8Type, Int16Type, Int32Type};
+    match arr.data_type() {
+        DataType::Null
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Ok(arr.clone()),
+        DataType::Int8 => abs_signed::<Int8Type>(arr),
+        DataType::Int16 => abs_signed::<Int16Type>(arr),
+        DataType::Int32 => abs_signed::<Int32Type>(arr),
+        DataType::Int64 => abs_signed::<Int64Type>(arr),
+        DataType::Decimal128(..) => abs_signed::<Decimal128Type>(arr),
+        DataType::Float32 => Ok(Arc::new(
+            arr.as_primitive::<Float32Type>()
+                .unary::<_, Float32Type>(f32::abs),
+        )),
+        DataType::Float64 => Ok(Arc::new(
+            arr.as_primitive::<Float64Type>()
+                .unary::<_, Float64Type>(f64::abs),
+        )),
+        other => {
+            let norm = normalize(other);
+            if norm == *other {
+                Err(SaciError::configuration(format!(
+                    "ABS is not defined for {other}"
+                )))
+            } else {
+                abs_array(&cast_array(arr, &norm)?)
+            }
+        }
+    }
+}
+
+fn eval_coalesce(vals: &[Value], len: usize) -> SaciResult<Value> {
+    let refs: Vec<&Value> = vals.iter().collect();
+    let (n, scalar) = shape(&refs, len);
+    let types: Vec<DataType> = vals.iter().map(|v| v.data_type().clone()).collect();
+    let target = unify_types(&types)?;
+    let Some((last, rest)) = vals.split_last() else {
+        return Ok(Value::from_shape(
+            new_null_array(&DataType::Null, n),
+            scalar,
+        ));
+    };
+    if target == DataType::Null {
+        return Ok(Value::from_shape(
+            new_null_array(&DataType::Null, n),
+            scalar,
+        ));
+    }
+    let mut acc = cast_array(&last.clone().into_array(n)?, &target)?;
+    for prev in rest.iter().rev() {
+        let prev = cast_array(&prev.clone().into_array(n)?, &target)?;
+        let present = is_not_null(prev.as_ref())
+            .map_err(|e| SaciError::generic(format!("COALESCE is_not_null: {e}")))?;
+        acc = zip(&present, &prev, &acc)
+            .map_err(|e| SaciError::generic(format!("COALESCE zip: {e}")))?;
+    }
+    Ok(Value::from_shape(acc, scalar))
+}
+
+fn eval_nullif(args: &[Expr], vals: &[Value], len: usize) -> SaciResult<Value> {
+    if matches!(vals[0].data_type(), DataType::Null) {
+        return Ok(vals[0].clone());
+    }
+    let (n, scalar) = shape(&[&vals[0], &vals[1]], len);
+    let (l, r) = coerce_pair(
+        vals[0].clone(),
+        literal_of(&args[0]),
+        vals[1].clone(),
+        literal_of(&args[1]),
+        PairKind::Compare,
+    )?;
+    let equal = as_bool_or_cast(&compare_values(BinaryOp::Eq, &l, &r)?.into_array(n)?)?;
+    let lhs = vals[0].clone().into_array(n)?;
+    let nulls = new_null_array(lhs.data_type(), n);
+    let out =
+        zip(&equal, &nulls, &lhs).map_err(|e| SaciError::generic(format!("NULLIF zip: {e}")))?;
+    Ok(Value::from_shape(out, scalar))
+}
+
+/// Seconds-and-below truncation step, in milliseconds.
+fn trunc_step(unit: &str) -> SaciResult<i64> {
+    const UNITS: [(&[&str], i64); 5] = [
+        (&["millisecond", "milliseconds", "ms"], 1),
+        (&["second", "seconds", "s"], 1_000),
+        (&["minute", "minutes", "min"], 60_000),
+        (&["hour", "hours", "h"], 3_600_000),
+        (&["day", "days", "d"], 86_400_000),
+    ];
+    UNITS
+        .iter()
+        .find(|(names, _)| names.iter().any(|n| unit.eq_ignore_ascii_case(n)))
+        .map(|(_, step)| *step)
+        .ok_or_else(|| {
+            SaciError::configuration(format!(
+                "DATE_TRUNC unsupported unit '{unit}' (expected second, minute, hour, or day)"
+            ))
+        })
+}
+
+fn eval_date_trunc(unit: &Value, ts: &Value, len: usize) -> SaciResult<Value> {
+    let (n, scalar) = shape(&[unit, ts], len);
+    let units = to_utf8_array(unit.array())?;
+    let unit_col = StrCol::new(&units, unit.is_scalar());
+    let ms = epoch_ms_array(ts.array())?;
+    let ms_col = NumCol::<Int64Type>::new(&ms, ts.is_scalar());
+    let mut out: Vec<Option<i64>> = Vec::with_capacity(n);
+    let mut step_of: Option<(&str, i64)> = None;
+    for i in 0..n {
+        let (Some(u), Some(t)) = (unit_col.get(i), ms_col.get(i)) else {
+            out.push(None);
+            continue;
+        };
+        let step = match step_of {
+            Some((prev, step)) if prev == u => step,
+            _ => {
+                let step = trunc_step(u)?;
+                step_of = Some((u, step));
+                step
+            }
+        };
+        let truncated = t
+            .checked_sub(t.rem_euclid(step))
+            .ok_or_else(|| SaciError::generic("DATE_TRUNC result out of range"))?;
+        out.push(Some(truncated));
+    }
+    Ok(Value::from_shape(
+        Arc::new(TimestampMillisecondArray::from(out)),
+        scalar,
+    ))
+}
+
+fn eval_call(func: ScalarFunc, args: &[Expr], batch: &RecordBatch) -> SaciResult<Value> {
+    func.check_arity(args.len())?;
+    let len = batch.num_rows();
+    let mut vals = Vec::with_capacity(args.len());
+    for arg in args {
+        vals.push(arg.eval(batch)?);
+    }
+    match func {
+        ScalarFunc::Lower => str_unary(&vals[0], len, |s, buf| {
+            if s.is_ascii() {
+                buf.push_str(s);
+                buf.make_ascii_lowercase();
+            } else {
+                buf.push_str(&s.to_lowercase());
+            }
+        }),
+        ScalarFunc::Upper => str_unary(&vals[0], len, |s, buf| {
+            if s.is_ascii() {
+                buf.push_str(s);
+                buf.make_ascii_uppercase();
+            } else {
+                buf.push_str(&s.to_uppercase());
+            }
+        }),
+        ScalarFunc::Trim => str_unary(&vals[0], len, |s, buf| buf.push_str(s.trim())),
+        ScalarFunc::Length => {
+            let (n, scalar) = shape(&[&vals[0]], len);
+            let text = to_utf8_array(vals[0].array())?;
+            let col = StrCol::new(&text, vals[0].is_scalar());
+            let out: Int64Array = (0..n)
+                .map(|i| col.get(i).map(|s| s.chars().count() as i64))
+                .collect();
+            Ok(Value::from_shape(Arc::new(out), scalar))
+        }
+        ScalarFunc::Substring => eval_substring(&vals, len),
+        ScalarFunc::Concat => {
+            let refs: Vec<&Value> = vals.iter().collect();
+            eval_concat(&refs, len, true)
+        }
+        ScalarFunc::Replace => eval_replace(&vals, len),
+        ScalarFunc::Contains => str_predicate(&vals[0], &vals[1], len, |s, p| s.contains(p)),
+        ScalarFunc::StartsWith => str_predicate(&vals[0], &vals[1], len, |s, p| s.starts_with(p)),
+        ScalarFunc::EndsWith => str_predicate(&vals[0], &vals[1], len, |s, p| s.ends_with(p)),
+        ScalarFunc::RegexpLike => eval_pattern(
+            &vals[0],
+            &vals[1],
+            vals.get(2),
+            PatternKind::Regex,
+            RegexFlags::default(),
+            false,
+            len,
+        ),
+        ScalarFunc::Abs => vals[0].map(abs_array),
+        ScalarFunc::Ceil => unary_f64(&vals[0], f64::ceil),
+        ScalarFunc::Floor => unary_f64(&vals[0], f64::floor),
+        ScalarFunc::Sqrt => unary_f64(&vals[0], f64::sqrt),
+        ScalarFunc::Round => {
+            let refs: Vec<&Value> = vals.iter().collect();
+            let (n, scalar) = shape(&refs, len);
+            let xs = cast_array(vals[0].array(), &DataType::Float64)?;
+            let x_col = NumCol::<Float64Type>::new(&xs, vals[0].is_scalar());
+            let places = vals
+                .get(1)
+                .map(|v| cast_array(v.array(), &DataType::Int64))
+                .transpose()?;
+            let place_col = places
+                .as_ref()
+                .zip(vals.get(1))
+                .map(|(a, v)| NumCol::<Int64Type>::new(a, v.is_scalar()));
+            let out: Float64Array = (0..n)
+                .map(|i| {
+                    let x = x_col.get(i)?;
+                    let p = match &place_col {
+                        None => 0,
+                        Some(col) => col.get(i)?,
+                    };
+                    Some(round_to(x, p))
+                })
+                .collect();
+            Ok(Value::from_shape(Arc::new(out), scalar))
+        }
+        ScalarFunc::Power => {
+            let (n, scalar) = shape(&[&vals[0], &vals[1]], len);
+            let base = cast_array(vals[0].array(), &DataType::Float64)?;
+            let exp = cast_array(vals[1].array(), &DataType::Float64)?;
+            let b_col = NumCol::<Float64Type>::new(&base, vals[0].is_scalar());
+            let e_col = NumCol::<Float64Type>::new(&exp, vals[1].is_scalar());
+            let out: Float64Array = (0..n)
+                .map(|i| Some(b_col.get(i)?.powf(e_col.get(i)?)))
+                .collect();
+            Ok(Value::from_shape(Arc::new(out), scalar))
+        }
+        ScalarFunc::Coalesce | ScalarFunc::IfNull => eval_coalesce(&vals, len),
+        ScalarFunc::NullIf => eval_nullif(args, &vals, len),
+        ScalarFunc::EpochMs => vals[0].map(epoch_ms_array),
+        ScalarFunc::DateTrunc => eval_date_trunc(&vals[0], &vals[1], len),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LIKE and regular expressions
+// ---------------------------------------------------------------------------
+
+/// Which regex flags apply to a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct RegexFlags {
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_all: bool,
+}
+
+impl RegexFlags {
+    /// These flags adjusted by a `REGEXP_LIKE` flags string: `i` ignores case,
+    /// `c` respects it, `m` is multi-line, `s` lets `.` match a newline.
+    fn with_flags(mut self, flags: &str) -> SaciResult<Self> {
+        for flag in flags.chars() {
+            match flag {
+                'i' => self.case_insensitive = true,
+                'c' => self.case_insensitive = false,
+                'm' => self.multi_line = true,
+                's' => self.dot_all = true,
+                other => {
+                    return Err(SaciError::configuration(format!(
+                        "REGEXP_LIKE: unsupported flag '{other}' (expected i, c, m or s)"
+                    )));
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<RegexFlags, HashMap<String, regex::Regex>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Compiles `pattern` under `flags`, reusing a compiled copy from a bounded
+/// per-thread cache; a hit allocates nothing.
+fn compile_regex_cached(pattern: &str, flags: RegexFlags) -> SaciResult<regex::Regex> {
     REGEX_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(re) = cache.get(&(pattern.to_string(), case_insensitive)) {
+        if let Some(re) = cache.get(&flags).and_then(|m| m.get(pattern)) {
             return Ok(re.clone());
         }
         let compiled = regex::RegexBuilder::new(pattern)
-            .case_insensitive(case_insensitive)
+            .case_insensitive(flags.case_insensitive)
+            .multi_line(flags.multi_line)
+            .dot_matches_new_line(flags.dot_all)
             .build()
             .map_err(|e| SaciError::configuration(format!("invalid regex '{pattern}': {e}")))?;
-        if cache.len() >= 64 {
+        if cache.values().map(HashMap::len).sum::<usize>() >= 64 {
             cache.clear();
         }
-        cache.insert((pattern.to_string(), case_insensitive), compiled.clone());
+        cache
+            .entry(flags)
+            .or_default()
+            .insert(pattern.to_string(), compiled.clone());
         Ok(compiled)
     })
 }
 
-fn eval_regex(
-    lhs: &ArrayRef,
-    rhs: &ArrayRef,
-    case_insensitive: bool,
+/// The regex equivalent of a SQL `LIKE` pattern: `%` is any run, `_` any one
+/// character, everything else literal (there is no escape character).
+fn like_to_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 12);
+    out.push_str("(?s)\\A");
+    let mut buf = [0u8; 4];
+    for c in pattern.chars() {
+        match c {
+            '%' => out.push_str(".*"),
+            '_' => out.push('.'),
+            c if c.is_alphanumeric() || c == ' ' => out.push(c),
+            c => out.push_str(&regex::escape(c.encode_utf8(&mut buf))),
+        }
+    }
+    out.push_str("\\z");
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternKind {
+    Like,
+    Regex,
+}
+
+/// `LIKE`, `ILIKE`, the `~` family and `REGEXP_LIKE`: match each row's text
+/// against its pattern (and flags, for `REGEXP_LIKE`). A scalar pattern
+/// compiles once; a pattern repeated in consecutive rows compiles once.
+fn eval_pattern(
+    text: &Value,
+    pattern: &Value,
+    flags: Option<&Value>,
+    kind: PatternKind,
+    base: RegexFlags,
     negated: bool,
-) -> SaciResult<ArrayRef> {
-    let len = lhs.len();
-    let l = to_utf8_array(lhs)?;
-    let r = to_utf8_array(rhs)?;
-    let ls = l.as_string::<i32>();
-    let rs = r.as_string::<i32>();
-    let mut cached_pat: Option<(String, regex::Regex)> = None;
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        if ls.is_null(i) || rs.is_null(i) {
+    len: usize,
+) -> SaciResult<Value> {
+    let mut all = vec![text, pattern];
+    all.extend(flags);
+    let (n, scalar) = shape(&all, len);
+    let t = to_utf8_array(text.array())?;
+    let p = to_utf8_array(pattern.array())?;
+    let f = flags.map(|v| to_utf8_array(v.array())).transpose()?;
+    let text_col = StrCol::new(&t, text.is_scalar());
+    let pattern_col = StrCol::new(&p, pattern.is_scalar());
+    let flag_col = f
+        .as_ref()
+        .zip(flags)
+        .map(|(a, v)| StrCol::new(a, v.is_scalar()));
+
+    let mut current: Option<(String, RegexFlags, regex::Regex)> = None;
+    let mut out: Vec<Option<bool>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (Some(s), Some(pat)) = (text_col.get(i), pattern_col.get(i)) else {
             out.push(None);
             continue;
-        }
-        let text = ls.value(i);
-        let pat = rs.value(i);
-        let re = match &cached_pat {
-            Some((prev, compiled)) if prev == pat => compiled,
-            _ => {
-                let compiled = compile_regex_cached(pat, case_insensitive)?;
-                cached_pat = Some((pat.to_string(), compiled));
-                &cached_pat.as_ref().expect("just set").1
-            }
         };
-        let matched = re.is_match(text);
-        out.push(Some(if negated { !matched } else { matched }));
-    }
-    let arr: BooleanArray = out.into_iter().collect();
-    Ok(Arc::new(arr))
-}
-
-fn eval_like(
-    lhs: &ArrayRef,
-    rhs: &ArrayRef,
-    case_insensitive: bool,
-    negated: bool,
-) -> SaciResult<ArrayRef> {
-    let len = lhs.len();
-    let l = to_utf8_array(lhs)?;
-    let r = to_utf8_array(rhs)?;
-    let ls = l.as_string::<i32>();
-    let rs = r.as_string::<i32>();
-    let out: BooleanArray = (0..len)
-        .map(|i| {
-            if ls.is_null(i) || rs.is_null(i) {
-                None
-            } else {
-                let text = ls.value(i);
-                let pat = rs.value(i);
-                let matched = if case_insensitive {
-                    sql_like_match(&text.to_lowercase(), &pat.to_lowercase())
-                } else {
-                    sql_like_match(text, pat)
-                };
-                Some(if negated { !matched } else { matched })
-            }
-        })
-        .collect();
-    Ok(Arc::new(out))
-}
-
-fn sql_like_match(text: &str, pattern: &str) -> bool {
-    let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut match_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            match_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
+        let row_flags = match &flag_col {
+            None => base,
+            Some(col) => match col.get(i) {
+                Some(spec) => base.with_flags(spec)?,
+                None => {
+                    out.push(None);
+                    continue;
+                }
+            },
+        };
+        let hit = matches!(&current, Some((cp, cf, _)) if cp == pat && *cf == row_flags);
+        if !hit {
+            let compiled = match kind {
+                PatternKind::Like => compile_regex_cached(&like_to_regex(pat), row_flags)?,
+                PatternKind::Regex => compile_regex_cached(pat, row_flags)?,
+            };
+            current = Some((pat.to_owned(), row_flags, compiled));
         }
+        let matched = current.as_ref().is_some_and(|(_, _, re)| re.is_match(s));
+        out.push(Some(matched != negated));
     }
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
+    Ok(Value::from_shape(Arc::new(BooleanArray::from(out)), scalar))
 }
 
 fn epoch_ms_array(arr: &ArrayRef) -> SaciResult<ArrayRef> {
+    use arrow_array::types::Date32Type;
     let len = arr.len();
     match arr.data_type() {
         DataType::Null => Ok(new_null_array(&DataType::Int64, len)),
@@ -1591,7 +2604,7 @@ pub(crate) enum Token {
     Ident(String),
     QuotedIdent(String),
     String(String),
-    Int(i64),
+    Int(u64),
     Float(f64),
     Plus,
     Minus,
@@ -1666,7 +2679,52 @@ pub(crate) fn tokenize(input: &str) -> SaciResult<Vec<Token>> {
             }
             continue;
         }
+        // A `.` followed by a digit starts a number (`.5`), unless it follows
+        // an identifier (`t.5` is a qualifier and a dot).
+        let leading_dot = c == '.'
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            && !matches!(tokens.last(), Some(Token::Ident(_) | Token::QuotedIdent(_)));
         match c {
+            c if c.is_ascii_digit() || leading_dot => {
+                let start = i;
+                let mut is_float = false;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                }
+                if i < chars.len()
+                    && chars[i] == '.'
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_digit()
+                {
+                    is_float = true;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                        i += 1;
+                    }
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let raw: String = chars[start..i].iter().filter(|ch| **ch != '_').collect();
+                if is_float {
+                    let v: f64 = raw.parse().map_err(|_| {
+                        SaciError::configuration(format!("invalid float literal '{raw}'"))
+                    })?;
+                    tokens.push(Token::Float(v));
+                } else {
+                    let v: u64 = raw.parse().map_err(|_| {
+                        SaciError::configuration(format!("invalid integer literal '{raw}'"))
+                    })?;
+                    tokens.push(Token::Int(v));
+                }
+            }
             '+' => {
                 tokens.push(Token::Plus);
                 i += 1;
@@ -1825,46 +2883,6 @@ pub(crate) fn tokenize(input: &str) -> SaciResult<Vec<Token>> {
                 }
                 tokens.push(Token::QuotedIdent(s));
             }
-            c if c.is_ascii_digit() => {
-                let start = i;
-                let mut is_float = false;
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                    i += 1;
-                }
-                if i < chars.len()
-                    && chars[i] == '.'
-                    && i + 1 < chars.len()
-                    && chars[i + 1].is_ascii_digit()
-                {
-                    is_float = true;
-                    i += 1;
-                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
-                        i += 1;
-                    }
-                }
-                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
-                    is_float = true;
-                    i += 1;
-                    if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
-                        i += 1;
-                    }
-                    while i < chars.len() && chars[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                let raw: String = chars[start..i].iter().filter(|ch| **ch != '_').collect();
-                if is_float {
-                    let v: f64 = raw.parse().map_err(|_| {
-                        SaciError::configuration(format!("invalid float literal '{raw}'"))
-                    })?;
-                    tokens.push(Token::Float(v));
-                } else {
-                    let v: i64 = raw.parse().map_err(|_| {
-                        SaciError::configuration(format!("invalid integer literal '{raw}'"))
-                    })?;
-                    tokens.push(Token::Int(v));
-                }
-            }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
                 while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
@@ -1884,14 +2902,57 @@ pub(crate) fn tokenize(input: &str) -> SaciResult<Vec<Token>> {
     Ok(tokens)
 }
 
+/// The aggregate function `name` names, if it names one. `APPROX_PERCENTILE`
+/// and `STRING_AGG` carry placeholder payloads until their arguments parse.
+fn aggregate_op(name: &str) -> Option<AggregateOp> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "COUNT" => AggregateOp::Count,
+        "SUM" => AggregateOp::Sum,
+        "MIN" => AggregateOp::Min,
+        "MAX" => AggregateOp::Max,
+        "AVG" | "MEAN" => AggregateOp::Mean,
+        "VAR" | "VARIANCE" => AggregateOp::Variance,
+        "STDDEV" | "STD" => AggregateOp::StdDev,
+        "FIRST" => AggregateOp::First,
+        "LAST" => AggregateOp::Last,
+        "LIST_AGG" | "ARRAY_AGG" => AggregateOp::ListAgg,
+        "APPROX_PERCENTILE" => AggregateOp::ApproxPercentile(0.5),
+        "STRING_AGG" => AggregateOp::StringAgg {
+            separator: ",".to_string(),
+        },
+        _ => return None,
+    })
+}
+
 pub(crate) struct ExprParser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    /// Parser recursion: incremented in `parse_expr`, the one entry point
+    /// parentheses, call arguments, `IN` lists, `CASE` parts, `CAST` and
+    /// aggregate arguments all re-enter. Capped at [`MAX_PARSE_NESTING`].
+    depth: usize,
+    /// Height of the expression most recently built, capped at
+    /// [`MAX_EXPR_DEPTH`]: the bound on the recursion `Clone`, `Drop` and the
+    /// evaluator need.
+    height: usize,
+    aggregates: bool,
 }
 
 impl<'a> ExprParser<'a> {
+    /// A parser that refuses aggregate calls.
     pub(crate) fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+            height: 0,
+            aggregates: false,
+        }
+    }
+
+    /// Allows or refuses aggregate calls.
+    pub(crate) fn set_aggregates(&mut self, allowed: bool) {
+        self.aggregates = allowed;
     }
 
     pub(crate) fn is_eof(&self) -> bool {
@@ -1900,10 +2961,6 @@ impl<'a> ExprParser<'a> {
 
     pub(crate) fn pos(&self) -> usize {
         self.pos
-    }
-
-    pub(crate) fn set_pos(&mut self, pos: usize) {
-        self.pos = pos;
     }
 
     pub(crate) fn peek(&self) -> Option<&Token> {
@@ -1959,15 +3016,52 @@ impl<'a> ExprParser<'a> {
         }
     }
 
+    /// A leaf expression was just built.
+    fn leaf(&mut self) {
+        self.height = 1;
+    }
+
+    /// A node over children of at most `child_height` was just built.
+    fn node(&mut self, child_height: usize) -> SaciResult<()> {
+        let height = child_height + 1;
+        if height > MAX_EXPR_DEPTH {
+            return Err(nested_too_deep());
+        }
+        self.height = height;
+        Ok(())
+    }
+
+    /// `left op right`, where `right` was just parsed and `left_height` is the
+    /// height `left` had.
+    fn binary(
+        &mut self,
+        left: Expr,
+        left_height: usize,
+        op: BinaryOp,
+        right: Expr,
+    ) -> SaciResult<Expr> {
+        self.node(left_height.max(self.height))?;
+        Ok(Expr::binary(left, op, right))
+    }
+
     pub(crate) fn parse_expr(&mut self) -> SaciResult<Expr> {
-        self.parse_or()
+        self.depth += 1;
+        if self.depth > MAX_PARSE_NESTING {
+            return Err(SaciError::configuration(format!(
+                "expression nests parentheses, calls or CASE more than {MAX_PARSE_NESTING} levels deep"
+            )));
+        }
+        let expr = self.parse_or();
+        self.depth -= 1;
+        expr
     }
 
     fn parse_or(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_and()?;
         while self.eat_keyword("OR") {
+            let lh = self.height;
             let right = self.parse_and()?;
-            left = Expr::binary(left, BinaryOp::Or, right);
+            left = self.binary(left, lh, BinaryOp::Or, right)?;
         }
         Ok(left)
     }
@@ -1975,125 +3069,136 @@ impl<'a> ExprParser<'a> {
     fn parse_and(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_not()?;
         while self.eat_keyword("AND") {
+            let lh = self.height;
             let right = self.parse_not()?;
-            left = Expr::binary(left, BinaryOp::And, right);
+            left = self.binary(left, lh, BinaryOp::And, right)?;
         }
         Ok(left)
     }
 
     fn parse_not(&mut self) -> SaciResult<Expr> {
-        if self.eat_keyword("NOT") {
-            let inner = self.parse_not()?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(inner),
-            });
+        let mut nots = 0usize;
+        while self.eat_keyword("NOT") {
+            nots += 1;
         }
-        self.parse_comparison()
+        let mut expr = self.parse_comparison()?;
+        for _ in 0..nots {
+            self.node(self.height)?;
+            expr = Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn comparison_op(&self) -> Option<BinaryOp> {
+        Some(match self.peek()? {
+            Token::Eq => BinaryOp::Eq,
+            Token::Ne => BinaryOp::Ne,
+            Token::Lt => BinaryOp::Lt,
+            Token::Le => BinaryOp::Le,
+            Token::Gt => BinaryOp::Gt,
+            Token::Ge => BinaryOp::Ge,
+            Token::Tilde => BinaryOp::RegexMatch,
+            Token::TildeStar => BinaryOp::RegexIMatch,
+            Token::BangTilde => BinaryOp::NotRegexMatch,
+            Token::BangTildeStar => BinaryOp::NotRegexIMatch,
+            _ => return None,
+        })
     }
 
     fn parse_comparison(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_concat()?;
         loop {
-            if self.eat(&Token::Eq) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Eq, right);
-            } else if self.eat(&Token::Ne) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Ne, right);
-            } else if self.eat(&Token::Lt) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Lt, right);
-            } else if self.eat(&Token::Le) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Le, right);
-            } else if self.eat(&Token::Gt) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Gt, right);
-            } else if self.eat(&Token::Ge) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Ge, right);
-            } else if self.eat(&Token::Tilde) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::RegexMatch, right);
-            } else if self.eat(&Token::TildeStar) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::RegexIMatch, right);
-            } else if self.eat(&Token::BangTilde) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::NotRegexMatch, right);
-            } else if self.eat(&Token::BangTildeStar) {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::NotRegexIMatch, right);
-            } else if self.eat_keyword("IS") {
-                let negated = self.eat_keyword("NOT");
-                if self.eat_keyword("NULL") {
-                    left = Expr::Unary {
-                        op: if negated {
-                            UnaryOp::IsNotNull
-                        } else {
-                            UnaryOp::IsNull
-                        },
-                        expr: Box::new(left),
-                    };
-                } else if self.eat_keyword("DISTINCT") {
-                    self.expect_keyword("FROM")?;
-                    let right = self.parse_concat()?;
-                    left = Expr::binary(
-                        left,
-                        if negated {
-                            BinaryOp::IsNotDistinctFrom
-                        } else {
-                            BinaryOp::IsDistinctFrom
-                        },
-                        right,
-                    );
-                } else {
-                    return Err(SaciError::configuration(format!(
-                        "expected NULL or DISTINCT FROM after IS, found '{}'",
-                        self.peek_display()
-                    )));
-                }
-            } else if self.peek_keyword("NOT") {
-                let saved = self.pos;
-                self.pos += 1;
-                if self.eat_keyword("IN") {
-                    left = self.parse_in_list(left, true)?;
-                } else if self.eat_keyword("BETWEEN") {
-                    left = self.parse_between(left, true)?;
-                } else if self.eat_keyword("LIKE") {
-                    let right = self.parse_concat()?;
-                    left = Expr::binary(left, BinaryOp::NotLike, right);
-                } else if self.eat_keyword("ILIKE") {
-                    let right = self.parse_concat()?;
-                    left = Expr::binary(left, BinaryOp::NotILike, right);
-                } else {
-                    self.pos = saved;
-                    break;
-                }
-            } else if self.eat_keyword("IN") {
-                left = self.parse_in_list(left, false)?;
-            } else if self.eat_keyword("BETWEEN") {
-                left = self.parse_between(left, false)?;
-            } else if self.eat_keyword("LIKE") {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::Like, right);
-            } else if self.eat_keyword("ILIKE") {
-                let right = self.parse_concat()?;
-                left = Expr::binary(left, BinaryOp::ILike, right);
-            } else {
-                break;
+            let lh = self.height;
+            match self.comparison_suffix(left, lh)? {
+                Ok(extended) => left = extended,
+                Err(done) => return Ok(done),
             }
         }
-        Ok(left)
     }
 
-    fn parse_in_list(&mut self, expr: Expr, negated: bool) -> SaciResult<Expr> {
+    /// One comparison-level suffix after `left`; `Err(left)` hands `left` back
+    /// when none follows.
+    fn comparison_suffix(&mut self, left: Expr, lh: usize) -> SaciResult<Result<Expr, Expr>> {
+        if let Some(op) = self.comparison_op() {
+            self.pos += 1;
+            return self.parse_rhs(left, lh, op).map(Ok);
+        }
+        if self.eat_keyword("IS") {
+            return self.parse_is(left, lh).map(Ok);
+        }
+        let saved = self.pos;
+        let negated = self.eat_keyword("NOT");
+        let parsed = if self.eat_keyword("IN") {
+            self.parse_in_list(left, lh, negated)
+        } else if self.eat_keyword("BETWEEN") {
+            self.parse_between(left, lh, negated)
+        } else if self.eat_keyword("LIKE") {
+            let op = if negated {
+                BinaryOp::NotLike
+            } else {
+                BinaryOp::Like
+            };
+            self.parse_rhs(left, lh, op)
+        } else if self.eat_keyword("ILIKE") {
+            let op = if negated {
+                BinaryOp::NotILike
+            } else {
+                BinaryOp::ILike
+            };
+            self.parse_rhs(left, lh, op)
+        } else {
+            self.pos = saved;
+            return Ok(Err(left));
+        };
+        parsed.map(Ok)
+    }
+
+    /// `left op <concat-level operand>`.
+    fn parse_rhs(&mut self, left: Expr, lh: usize, op: BinaryOp) -> SaciResult<Expr> {
+        let right = self.parse_concat()?;
+        self.binary(left, lh, op, right)
+    }
+
+    /// The rest of `left IS [NOT] NULL` / `left IS [NOT] DISTINCT FROM right`.
+    fn parse_is(&mut self, left: Expr, lh: usize) -> SaciResult<Expr> {
+        let negated = self.eat_keyword("NOT");
+        if self.eat_keyword("NULL") {
+            self.node(lh)?;
+            return Ok(Expr::Unary {
+                op: if negated {
+                    UnaryOp::IsNotNull
+                } else {
+                    UnaryOp::IsNull
+                },
+                expr: Box::new(left),
+            });
+        }
+        if self.eat_keyword("DISTINCT") {
+            self.expect_keyword("FROM")?;
+            let op = if negated {
+                BinaryOp::IsNotDistinctFrom
+            } else {
+                BinaryOp::IsDistinctFrom
+            };
+            return self.parse_rhs(left, lh, op);
+        }
+        Err(SaciError::configuration(format!(
+            "expected NULL or DISTINCT FROM after IS, found '{}'",
+            self.peek_display()
+        )))
+    }
+
+    fn parse_in_list(&mut self, expr: Expr, expr_height: usize, negated: bool) -> SaciResult<Expr> {
         self.expect(&Token::LParen)?;
+        let mut tallest = expr_height;
         let mut list = Vec::new();
         if !self.eat(&Token::RParen) {
             loop {
                 list.push(self.parse_expr()?);
+                tallest = tallest.max(self.height);
                 if self.eat(&Token::Comma) {
                     continue;
                 }
@@ -2101,6 +3206,7 @@ impl<'a> ExprParser<'a> {
                 break;
             }
         }
+        self.node(tallest)?;
         Ok(Expr::InList {
             expr: Box::new(expr),
             list,
@@ -2108,10 +3214,12 @@ impl<'a> ExprParser<'a> {
         })
     }
 
-    fn parse_between(&mut self, expr: Expr, negated: bool) -> SaciResult<Expr> {
+    fn parse_between(&mut self, expr: Expr, expr_height: usize, negated: bool) -> SaciResult<Expr> {
         let low = self.parse_concat()?;
+        let low_height = self.height;
         self.expect_keyword("AND")?;
         let high = self.parse_concat()?;
+        self.node(expr_height.max(low_height).max(self.height))?;
         Ok(Expr::Between {
             expr: Box::new(expr),
             low: Box::new(low),
@@ -2123,8 +3231,9 @@ impl<'a> ExprParser<'a> {
     fn parse_concat(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_add()?;
         while self.eat(&Token::Concat) {
+            let lh = self.height;
             let right = self.parse_add()?;
-            left = Expr::binary(left, BinaryOp::Concat, right);
+            left = self.binary(left, lh, BinaryOp::Concat, right)?;
         }
         Ok(left)
     }
@@ -2132,15 +3241,16 @@ impl<'a> ExprParser<'a> {
     fn parse_add(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_mul()?;
         loop {
-            if self.eat(&Token::Plus) {
-                let right = self.parse_mul()?;
-                left = Expr::binary(left, BinaryOp::Add, right);
+            let lh = self.height;
+            let op = if self.eat(&Token::Plus) {
+                BinaryOp::Add
             } else if self.eat(&Token::Minus) {
-                let right = self.parse_mul()?;
-                left = Expr::binary(left, BinaryOp::Sub, right);
+                BinaryOp::Sub
             } else {
                 break;
-            }
+            };
+            let right = self.parse_mul()?;
+            left = self.binary(left, lh, op, right)?;
         }
         Ok(left)
     }
@@ -2148,48 +3258,74 @@ impl<'a> ExprParser<'a> {
     fn parse_mul(&mut self) -> SaciResult<Expr> {
         let mut left = self.parse_unary()?;
         loop {
-            if self.eat(&Token::Star) {
-                let right = self.parse_unary()?;
-                left = Expr::binary(left, BinaryOp::Mul, right);
+            let lh = self.height;
+            let op = if self.eat(&Token::Star) {
+                BinaryOp::Mul
             } else if self.eat(&Token::Slash) {
-                let right = self.parse_unary()?;
-                left = Expr::binary(left, BinaryOp::Div, right);
+                BinaryOp::Div
             } else if self.eat(&Token::Percent) {
-                let right = self.parse_unary()?;
-                left = Expr::binary(left, BinaryOp::Mod, right);
+                BinaryOp::Mod
             } else {
                 break;
-            }
+            };
+            let right = self.parse_unary()?;
+            left = self.binary(left, lh, op, right)?;
         }
         Ok(left)
     }
 
     fn parse_unary(&mut self) -> SaciResult<Expr> {
-        if self.eat(&Token::Minus) {
-            if let Some(&Token::Int(v)) = self.peek() {
-                self.pos += 1;
-                return self.parse_postfix(Expr::Literal(ScalarValue::Int64(-v)));
+        // A run of signs is a loop, not recursion. A `-` directly before a
+        // numeric literal folds into the literal, so `i64::MIN` is writable.
+        let mut negations = 0usize;
+        let mut last_was_minus = false;
+        loop {
+            if self.eat(&Token::Minus) {
+                negations += 1;
+                last_was_minus = true;
+            } else if self.eat(&Token::Plus) {
+                last_was_minus = false;
+            } else {
+                break;
             }
-            if let Some(&Token::Float(v)) = self.peek() {
+        }
+        let mut expr = match self.peek() {
+            Some(&Token::Int(v)) if last_was_minus => {
                 self.pos += 1;
-                return self.parse_postfix(Expr::Literal(ScalarValue::Float64(-v)));
+                negations -= 1;
+                let value = 0i64.checked_sub_unsigned(v).ok_or_else(|| {
+                    SaciError::configuration(format!(
+                        "integer literal -{v} is out of range for a 64-bit integer"
+                    ))
+                })?;
+                self.leaf();
+                self.parse_postfix(Expr::Literal(ScalarValue::Int64(value)))?
             }
-            let inner = self.parse_unary()?;
-            return Ok(Expr::Unary {
+            Some(&Token::Float(v)) if last_was_minus => {
+                self.pos += 1;
+                negations -= 1;
+                self.leaf();
+                self.parse_postfix(Expr::Literal(ScalarValue::Float64(-v)))?
+            }
+            _ => {
+                let primary = self.parse_primary()?;
+                self.parse_postfix(primary)?
+            }
+        };
+        for _ in 0..negations {
+            self.node(self.height)?;
+            expr = Expr::Unary {
                 op: UnaryOp::Neg,
-                expr: Box::new(inner),
-            });
+                expr: Box::new(expr),
+            };
         }
-        if self.eat(&Token::Plus) {
-            return self.parse_unary();
-        }
-        let primary = self.parse_primary()?;
-        self.parse_postfix(primary)
+        Ok(expr)
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> SaciResult<Expr> {
         while self.eat(&Token::DoubleColon) {
             let dt = self.parse_type_name()?;
+            self.node(self.height)?;
             expr = Expr::Cast {
                 expr: Box::new(expr),
                 data_type: dt,
@@ -2211,87 +3347,51 @@ impl<'a> ExprParser<'a> {
         }
     }
 
+    // The parse functions below stay small and keep the cold paths in their own
+    // functions: they are the recursion cycle, so every local in them costs
+    // stack at each nesting level.
     fn parse_primary(&mut self) -> SaciResult<Expr> {
+        match self.peek() {
+            Some(Token::LParen) => self.parse_paren(),
+            Some(Token::Ident(_)) => self.parse_word(),
+            _ => self.parse_literal_or_quoted(),
+        }
+    }
+
+    fn parse_paren(&mut self) -> SaciResult<Expr> {
+        self.pos += 1;
+        let expr = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        self.node(self.height)?;
+        Ok(expr)
+    }
+
+    fn parse_literal_or_quoted(&mut self) -> SaciResult<Expr> {
         match self.peek().cloned() {
-            Some(Token::LParen) => {
-                self.pos += 1;
-                let expr = self.parse_expr()?;
-                self.expect(&Token::RParen)?;
-                Ok(expr)
-            }
             Some(Token::Int(v)) => {
                 self.pos += 1;
-                Ok(Expr::Literal(ScalarValue::Int64(v)))
+                let value = i64::try_from(v).map_err(|_| {
+                    SaciError::configuration(format!(
+                        "integer literal {v} is out of range for a 64-bit integer"
+                    ))
+                })?;
+                self.leaf();
+                Ok(Expr::Literal(ScalarValue::Int64(value)))
             }
             Some(Token::Float(v)) => {
                 self.pos += 1;
+                self.leaf();
                 Ok(Expr::Literal(ScalarValue::Float64(v)))
             }
             Some(Token::String(s)) => {
                 self.pos += 1;
+                self.leaf();
                 Ok(Expr::Literal(ScalarValue::Utf8(s)))
             }
             Some(Token::QuotedIdent(name)) => {
                 self.pos += 1;
-                if self.eat(&Token::Dot) {
-                    let col = self.expect_ident_name()?;
-                    Ok(Expr::Column(format!("{name}.{col}")))
-                } else {
-                    Ok(Expr::Column(name))
-                }
-            }
-            Some(Token::Ident(word)) => {
-                if word.eq_ignore_ascii_case("NULL") {
-                    self.pos += 1;
-                    return Ok(Expr::Literal(ScalarValue::Null));
-                }
-                if word.eq_ignore_ascii_case("TRUE") {
-                    self.pos += 1;
-                    return Ok(Expr::Literal(ScalarValue::Bool(true)));
-                }
-                if word.eq_ignore_ascii_case("FALSE") {
-                    self.pos += 1;
-                    return Ok(Expr::Literal(ScalarValue::Bool(false)));
-                }
-                if word.eq_ignore_ascii_case("CASE") {
-                    self.pos += 1;
-                    return self.parse_case();
-                }
-                if word.eq_ignore_ascii_case("CAST")
-                    && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
-                {
-                    self.pos += 2;
-                    let inner = self.parse_expr()?;
-                    self.expect_keyword("AS")?;
-                    let dt = self.parse_type_name()?;
-                    self.expect(&Token::RParen)?;
-                    return Ok(Expr::Cast {
-                        expr: Box::new(inner),
-                        data_type: dt,
-                    });
-                }
-
-                self.pos += 1;
-                if self.eat(&Token::LParen) {
-                    let mut args = Vec::new();
-                    if !self.eat(&Token::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if self.eat(&Token::Comma) {
-                                continue;
-                            }
-                            self.expect(&Token::RParen)?;
-                            break;
-                        }
-                    }
-                    let func = ScalarFunc::from_name(&word)?;
-                    return Ok(Expr::Call { func, args });
-                }
-                if self.eat(&Token::Dot) {
-                    let col = self.expect_ident_name()?;
-                    return Ok(Expr::Column(format!("{word}.{col}")));
-                }
-                Ok(Expr::Column(word))
+                self.leaf();
+                self.parse_qualified(name)
             }
             _ => Err(SaciError::configuration(format!(
                 "unexpected token '{}' in expression",
@@ -2300,28 +3400,195 @@ impl<'a> ExprParser<'a> {
         }
     }
 
+    /// A column named `first`, or `first.second` when a `.` follows.
+    fn parse_qualified(&mut self, first: String) -> SaciResult<Expr> {
+        if self.eat(&Token::Dot) {
+            let col = self.expect_ident_name()?;
+            Ok(Expr::Column(format!("{first}.{col}")))
+        } else {
+            Ok(Expr::Column(first))
+        }
+    }
+
+    fn parse_word(&mut self) -> SaciResult<Expr> {
+        let Some(Token::Ident(word)) = self.peek().cloned() else {
+            return self.parse_literal_or_quoted();
+        };
+        let literal = if word.eq_ignore_ascii_case("NULL") {
+            Some(ScalarValue::Null)
+        } else if word.eq_ignore_ascii_case("TRUE") {
+            Some(ScalarValue::Bool(true))
+        } else if word.eq_ignore_ascii_case("FALSE") {
+            Some(ScalarValue::Bool(false))
+        } else {
+            None
+        };
+        if let Some(value) = literal {
+            self.pos += 1;
+            self.leaf();
+            return Ok(Expr::Literal(value));
+        }
+        if word.eq_ignore_ascii_case("CASE") {
+            self.pos += 1;
+            return self.parse_case();
+        }
+        if word.eq_ignore_ascii_case("CAST")
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+        {
+            self.pos += 2;
+            return self.parse_cast();
+        }
+        self.pos += 1;
+        if self.eat(&Token::LParen) {
+            return self.parse_call(&word);
+        }
+        self.leaf();
+        self.parse_qualified(word)
+    }
+
+    /// The rest of `CAST(expr AS type)`, after `CAST(`.
+    fn parse_cast(&mut self) -> SaciResult<Expr> {
+        let inner = self.parse_expr()?;
+        let inner_height = self.height;
+        self.expect_keyword("AS")?;
+        let dt = self.parse_type_name()?;
+        self.expect(&Token::RParen)?;
+        self.node(inner_height)?;
+        Ok(Expr::Cast {
+            expr: Box::new(inner),
+            data_type: dt,
+        })
+    }
+
+    /// The rest of a function or aggregate call, after its name and `(`.
+    fn parse_call(&mut self, word: &str) -> SaciResult<Expr> {
+        if let Some(op) = aggregate_op(word) {
+            return self.parse_aggregate_call(word, op);
+        }
+        let func = ScalarFunc::from_name(word)?;
+        let mut args = Vec::new();
+        let mut tallest = 0;
+        if !self.eat(&Token::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                tallest = tallest.max(self.height);
+                if self.eat(&Token::Comma) {
+                    continue;
+                }
+                self.expect(&Token::RParen)?;
+                break;
+            }
+        }
+        func.check_arity(args.len())?;
+        if func == ScalarFunc::RegexpLike
+            && let Some(Expr::Literal(ScalarValue::Utf8(spec))) = args.get(2)
+        {
+            RegexFlags::default().with_flags(spec)?;
+        }
+        self.node(tallest)?;
+        Ok(Expr::Call { func, args })
+    }
+
+    /// The rest of an aggregate call, after its name and `(`.
+    fn parse_aggregate_call(&mut self, name: &str, op: AggregateOp) -> SaciResult<Expr> {
+        let upper = name.to_ascii_uppercase();
+        if !self.aggregates {
+            return Err(SaciError::configuration(format!(
+                "aggregate function '{upper}' is not allowed in this expression"
+            )));
+        }
+        // An aggregate's own argument may not hold another aggregate.
+        self.aggregates = false;
+        let parsed = self.parse_aggregate_args(&upper, op);
+        self.aggregates = true;
+        parsed
+    }
+
+    fn parse_aggregate_args(&mut self, upper: &str, op: AggregateOp) -> SaciResult<Expr> {
+        if upper == "COUNT" && self.eat(&Token::Star) {
+            self.expect(&Token::RParen)?;
+            self.leaf();
+            return Ok(Expr::Aggregate {
+                op: AggregateOp::CountAll,
+                arg: None,
+            });
+        }
+        let mut op = if upper == "COUNT" && self.eat_keyword("DISTINCT") {
+            AggregateOp::CountDistinct
+        } else {
+            op
+        };
+        let arg = self.parse_expr()?;
+        let arg_height = self.height;
+        match upper {
+            "APPROX_PERCENTILE" => {
+                self.expect(&Token::Comma)?;
+                let quantile = match self.parse_expr()? {
+                    Expr::Literal(ScalarValue::Float64(v)) => v,
+                    Expr::Literal(ScalarValue::Int64(v)) => v as f64,
+                    _ => {
+                        return Err(SaciError::configuration(
+                            "APPROX_PERCENTILE quantile must be a numeric literal",
+                        ));
+                    }
+                };
+                op = AggregateOp::ApproxPercentile(quantile);
+            }
+            "STRING_AGG" => {
+                let separator = if self.eat(&Token::Comma) {
+                    match self.parse_expr()? {
+                        Expr::Literal(ScalarValue::Utf8(s)) => s,
+                        _ => {
+                            return Err(SaciError::configuration(
+                                "STRING_AGG separator must be a string literal",
+                            ));
+                        }
+                    }
+                } else {
+                    ",".to_string()
+                };
+                op = AggregateOp::StringAgg { separator };
+            }
+            _ => {}
+        }
+        self.expect(&Token::RParen)?;
+        self.node(arg_height)?;
+        Ok(Expr::Aggregate {
+            op,
+            arg: Some(Box::new(arg)),
+        })
+    }
+
     fn parse_case(&mut self) -> SaciResult<Expr> {
+        let mut tallest = 0;
         let operand = if self.peek_keyword("WHEN") {
             None
         } else {
-            Some(Box::new(self.parse_expr()?))
+            let operand = self.parse_expr()?;
+            tallest = tallest.max(self.height);
+            Some(Box::new(operand))
         };
         let mut when_then = Vec::new();
         while self.eat_keyword("WHEN") {
             let cond = self.parse_expr()?;
+            tallest = tallest.max(self.height);
             self.expect_keyword("THEN")?;
             let val = self.parse_expr()?;
+            tallest = tallest.max(self.height);
             when_then.push((cond, val));
         }
         if when_then.is_empty() {
             return Err(SaciError::configuration("CASE requires at least one WHEN"));
         }
         let else_expr = if self.eat_keyword("ELSE") {
-            Some(Box::new(self.parse_expr()?))
+            let el = self.parse_expr()?;
+            tallest = tallest.max(self.height);
+            Some(Box::new(el))
         } else {
             None
         };
         self.expect_keyword("END")?;
+        self.node(tallest)?;
         Ok(Expr::Case {
             operand,
             when_then,
@@ -2344,10 +3611,10 @@ impl<'a> ExprParser<'a> {
 
     pub(crate) fn expect_usize(&mut self) -> SaciResult<usize> {
         if let Some(&Token::Int(v)) = self.peek()
-            && v >= 0
+            && let Ok(n) = usize::try_from(v)
         {
             self.pos += 1;
-            return Ok(v as usize);
+            return Ok(n);
         }
         Err(SaciError::configuration(format!(
             "expected non-negative integer, found '{}'",
@@ -2639,11 +3906,14 @@ impl ProjectSystem {
         }
 
         let schema = Arc::new(Schema::new(fields));
-        if cols.is_empty() {
-            return Ok(RecordBatch::new_empty(schema));
-        }
-        RecordBatch::try_new(schema, cols)
-            .map_err(|e| SaciError::generic(format!("ProjectSystem batch: {e}")))
+        // A projection that keeps no column (`*` over a zero-column batch)
+        // still carries the input's row count.
+        RecordBatch::try_new_with_options(
+            schema,
+            cols,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|e| SaciError::generic(format!("ProjectSystem batch: {e}")))
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
@@ -2866,5 +4136,696 @@ mod tests {
                 vec![Some(true), Some(true), Some(false)]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod semantics_tests {
+    use super::*;
+    use arrow_array::{
+        Date32Array, Decimal128Array, Float32Array, Int32Array, RecordBatchOptions,
+        TimestampMillisecondArray, UInt64Array,
+    };
+
+    fn batch(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        let fields: Vec<Field> = cols
+            .iter()
+            .map(|(name, arr)| Field::new(*name, arr.data_type().clone(), true))
+            .collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            cols.into_iter().map(|(_, arr)| arr).collect(),
+        )
+        .unwrap()
+    }
+
+    fn eval_sql(b: &RecordBatch, sql: &str) -> SaciResult<ArrayRef> {
+        Expr::parse(sql)?.evaluate(b)
+    }
+
+    fn bools(b: &RecordBatch, sql: &str) -> Vec<Option<bool>> {
+        eval_sql(b, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .as_boolean()
+            .iter()
+            .collect()
+    }
+
+    fn one_row() -> RecordBatch {
+        batch(vec![("x", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+    }
+
+    fn decimals(raw: Vec<i128>, precision: u8, scale: i8) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(raw)
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        )
+    }
+
+    const T_10: i64 = 1_704_103_200_000; // 2024-01-01T10:00:00Z
+    const T_13: i64 = 1_704_114_000_000; // 2024-01-01T13:00:00Z
+    const DAY: i32 = 19_723; // 2024-01-01
+
+    #[test]
+    fn typed_vs_string_comparison() {
+        let b = batch(vec![
+            (
+                "amount",
+                Arc::new(Float64Array::from(vec![50.0, 150.0])) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![T_10, T_13])) as ArrayRef,
+            ),
+            ("n", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ]);
+        assert_eq!(bools(&b, "amount > '100'"), [Some(false), Some(true)]);
+        assert_eq!(
+            bools(&b, "ts <= '2024-01-01 12:00:00'"),
+            [Some(true), Some(false)]
+        );
+        for bad in ["n = 'abc'", "n = '10.5'"] {
+            let err = eval_sql(&b, bad).unwrap_err();
+            assert_eq!(err.category(), "configuration", "{bad}: {err}");
+            assert!(!err.is_retryable(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_literal_rules_hold_for_zero_rows() {
+        let dec = Schema::new(vec![Field::new(
+            "amount",
+            DataType::Decimal128(12, 2),
+            true,
+        )]);
+        let out = ProjectSystem::parse("c", &["amount > '100' AS big"])
+            .unwrap()
+            .output_schema(&dec)
+            .unwrap();
+        assert_eq!(out.field(0).name(), "big");
+        assert_eq!(out.field(0).data_type(), &DataType::Boolean);
+        assert!(
+            ProjectSystem::parse("c", &["amount > 'abc' AS big"])
+                .unwrap()
+                .output_schema(&dec)
+                .is_err()
+        );
+
+        let ts = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )]);
+        for bad in [
+            "ts = '2024-01-01 10:00:00.0005' AS x",
+            "ts = '2024-01-01 10:00:00.1234+02:00' AS x",
+        ] {
+            assert!(
+                ProjectSystem::parse("c", &[bad])
+                    .unwrap()
+                    .output_schema(&ts)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        ProjectSystem::parse("c", &["ts = '2024-01-01 10:00:00.100+02:00' AS x"])
+            .unwrap()
+            .output_schema(&ts)
+            .unwrap();
+    }
+
+    #[test]
+    fn text_vs_decimal_date_timestamp_values() {
+        let b = batch(vec![
+            ("x", decimals(vec![1000, 1001], 12, 2)),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["10.00", "10.01"])) as ArrayRef,
+            ),
+            ("d", Arc::new(Date32Array::from(vec![DAY, DAY])) as ArrayRef),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![T_10 + 500, T_10])) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(bools(&b, "x = '10.005'"), [Some(false), Some(false)]);
+        assert_eq!(bools(&b, "x < '10.005'"), [Some(true), Some(false)]);
+        assert_eq!(bools(&b, "x > '100'"), [Some(false), Some(false)]);
+        assert!(eval_sql(&b, "s = x").is_err());
+
+        assert!(eval_sql(&b, "d = '2024-01-01 10:00:00'").is_err());
+        assert_eq!(bools(&b, "d = '2024-01-01'"), [Some(true), Some(true)]);
+        assert_eq!(
+            bools(&b, "ts = '2024-01-01 10:00:00.500000'"),
+            [Some(true), Some(false)]
+        );
+    }
+
+    #[test]
+    fn naive_and_utc_timestamps_compare_by_instant() {
+        let b = batch(vec![
+            (
+                "naive",
+                Arc::new(TimestampMillisecondArray::from(vec![T_10])) as ArrayRef,
+            ),
+            (
+                "utc",
+                Arc::new(TimestampMillisecondArray::from(vec![T_10]).with_timezone("UTC"))
+                    as ArrayRef,
+            ),
+            ("d", Arc::new(Date32Array::from(vec![DAY])) as ArrayRef),
+            (
+                "midnight",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![1_704_067_200_000]).with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(bools(&b, "naive = utc"), [Some(true)]);
+        assert_eq!(bools(&b, "d = midnight"), [Some(true)]);
+    }
+
+    #[test]
+    fn decimal_and_u64_with_integer_literals() {
+        let b = batch(vec![
+            ("x", decimals(vec![1050, 10_000], 12, 2)),
+            (
+                "id",
+                Arc::new(UInt64Array::from(vec![5, u64::MAX])) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(bools(&b, "x > 100"), [Some(false), Some(false)]);
+        assert_eq!(bools(&b, "x >= 100"), [Some(false), Some(true)]);
+        let product = eval_sql(&b, "x * 2").unwrap();
+        assert_eq!(product.data_type(), &DataType::Decimal128(32, 2));
+        assert_eq!(
+            product
+                .as_primitive::<arrow_array::types::Decimal128Type>()
+                .values(),
+            &[2100, 20_000]
+        );
+        assert_eq!(bools(&b, "id = 5"), [Some(true), Some(false)]);
+        let rem = eval_sql(&b, "id % 1000").unwrap();
+        assert_eq!(rem.data_type(), &DataType::UInt64);
+        assert_eq!(
+            rem.as_primitive::<arrow_array::types::UInt64Type>()
+                .values(),
+            &[5, 615]
+        );
+    }
+
+    #[test]
+    fn integer_literal_adapts_to_column_type() {
+        let b = batch(vec![(
+            "x",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )]);
+        assert_eq!(eval_sql(&b, "x + 5").unwrap().data_type(), &DataType::Int32);
+        assert_eq!(
+            eval_sql(&b, "x + 5000000000").unwrap().data_type(),
+            &DataType::Int64
+        );
+        let schema = b.schema();
+        assert_eq!(
+            Expr::parse("x + 5").unwrap().data_type(&schema).unwrap(),
+            DataType::Int32
+        );
+    }
+
+    #[test]
+    fn data_type_equals_evaluated_type() {
+        let b = batch(vec![
+            (
+                "f32",
+                Arc::new(Float32Array::from(vec![1.5, 2.5])) as ArrayRef,
+            ),
+            ("i32", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            ("dec", decimals(vec![1050, 2000], 12, 2)),
+            ("u", Arc::new(UInt64Array::from(vec![1, 2])) as ArrayRef),
+            ("s", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![T_10, T_13])) as ArrayRef,
+            ),
+        ]);
+        let exprs = [
+            "f32 / f32",
+            "f32 / i32",
+            "f32 + 1",
+            "dec * 2",
+            "dec + dec",
+            "dec > 3",
+            "COALESCE(i32, 0)",
+            "COALESCE(s, 'x')",
+            "CASE WHEN i32 > 1 THEN f32 ELSE 0 END",
+            "CASE WHEN i32 > 1 THEN 1 ELSE 2.5 END",
+            "ABS(i32)",
+            "ABS(dec)",
+            "DATE_TRUNC('hour', ts)",
+            "i32 % 3",
+            "u + 1",
+            "-f32",
+            "NULLIF(i32, 0)",
+            "LENGTH(s)",
+            "s || 'x'",
+            "ROUND(f32, 1)",
+            "i32 IN (1, 2)",
+            "i32 BETWEEN 1 AND 2",
+        ];
+        for e in exprs {
+            let system = ProjectSystem::parse("c", &[format!("{e} AS out")]).unwrap();
+            let planned = system.output_schema(&b.schema()).unwrap();
+            let executed = system.execute_batch(&b).unwrap();
+            assert_eq!(&planned, &executed.schema(), "{e}");
+        }
+    }
+
+    #[test]
+    fn nesting_beyond_limit_is_rejected() {
+        let deep_parens = format!("{}x{}", "(".repeat(10_000), ")".repeat(10_000));
+        let deep_not = format!("{}x", "NOT ".repeat(10_000));
+        let deep_neg = format!("{}x", "- ".repeat(10_000));
+        let long_sum = vec!["x"; 10_000].join(" + ");
+        for text in [deep_parens, deep_not, deep_neg, long_sum] {
+            assert!(Expr::parse(&text).is_err(), "{}", &text[..20]);
+        }
+        Expr::parse(&vec!["x"; 100].join(" + ")).unwrap();
+    }
+
+    #[test]
+    fn arity_and_aggregates_at_parse_time() {
+        for bad in [
+            "LOWER(name, 'x')",
+            "COALESCE()",
+            "ROUND(price, 2, 1)",
+            "SUBSTRING(a)",
+            "IFNULL(a)",
+        ] {
+            assert!(Expr::parse(bad).is_err(), "{bad}");
+        }
+        Expr::parse("COALESCE(a)").unwrap();
+        Expr::parse("CONCAT()").unwrap();
+        for text in ["SUM(x) > 1", "COUNT(*) = 2"] {
+            let err = Expr::parse(text).unwrap_err();
+            assert!(
+                err.to_string().contains("aggregate function"),
+                "{text}: {err}"
+            );
+        }
+        assert!(FilterSystem::parse("c", "SUM(x) > 1").is_err());
+    }
+
+    #[test]
+    fn abs_is_exact_for_unsigned_decimal_and_min() {
+        let big = 9_007_199_254_740_993_u64;
+        let dec_raw = 12_345_678_901_234_567_890_123_i128;
+        let b = batch(vec![
+            ("u", Arc::new(UInt64Array::from(vec![big])) as ArrayRef),
+            ("d", decimals(vec![dec_raw], 38, 10)),
+            ("m", Arc::new(Int64Array::from(vec![i64::MIN])) as ArrayRef),
+            ("n", Arc::new(Int64Array::from(vec![-7])) as ArrayRef),
+        ]);
+        let u = eval_sql(&b, "ABS(u)").unwrap();
+        assert_eq!(
+            u.as_primitive::<arrow_array::types::UInt64Type>().value(0),
+            big
+        );
+        let d = eval_sql(&b, "ABS(d)").unwrap();
+        assert_eq!(
+            d.as_primitive::<arrow_array::types::Decimal128Type>()
+                .value(0),
+            dec_raw
+        );
+        assert_eq!(
+            eval_sql(&b, "ABS(n)")
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .value(0),
+            7
+        );
+        assert!(eval_sql(&b, "ABS(m)").is_err());
+    }
+
+    #[test]
+    fn case_later_when_sees_only_unmatched_rows() {
+        let b = batch(vec![
+            ("qty", Arc::new(Int64Array::from(vec![0, 5, 2])) as ArrayRef),
+            (
+                "total",
+                Arc::new(Int64Array::from(vec![10, 100, 10])) as ArrayRef,
+            ),
+        ]);
+        let out = eval_sql(
+            &b,
+            "CASE WHEN qty = 0 THEN 'none' WHEN total / qty > 10 THEN 'big' ELSE 'small' END",
+        )
+        .unwrap();
+        assert_eq!(
+            out.as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("none"), Some("big"), Some("small")]
+        );
+    }
+
+    #[test]
+    fn in_list_keeps_three_valued_logic() {
+        let b = batch(vec![
+            (
+                "c",
+                Arc::new(StringArray::from(vec![
+                    Some("US"),
+                    Some("CA"),
+                    None,
+                    Some("FR"),
+                ])) as ArrayRef,
+            ),
+            (
+                "n",
+                Arc::new(Int32Array::from(vec![1, 2, 3, 1])) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(
+            bools(&b, "c IN ('US', 'CA')"),
+            [Some(true), Some(true), None, Some(false)]
+        );
+        assert_eq!(
+            bools(&b, "c NOT IN ('US', NULL)"),
+            [Some(false), None, None, None]
+        );
+        assert_eq!(
+            bools(&b, "n IN (1, 2)"),
+            [Some(true), Some(true), Some(false), Some(true)]
+        );
+    }
+
+    #[test]
+    fn pattern_functions() {
+        let one = one_row();
+        assert_eq!(bools(&one, "'a.c' LIKE 'a.c'"), [Some(true)]);
+        assert_eq!(bools(&one, "'abc' LIKE 'a.c'"), [Some(false)]);
+        assert_eq!(bools(&one, "'a\nb' LIKE 'a%b'"), [Some(true)]);
+        assert_eq!(bools(&one, "'ABC' ILIKE 'a_c'"), [Some(true)]);
+
+        let b = batch(vec![
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["ABC", "ABC"])) as ArrayRef,
+            ),
+            (
+                "pat",
+                Arc::new(StringArray::from(vec!["abc", "abc"])) as ArrayRef,
+            ),
+            (
+                "flags",
+                Arc::new(StringArray::from(vec!["i", ""])) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(
+            bools(&b, "REGEXP_LIKE(text, pat, flags)"),
+            [Some(true), Some(false)]
+        );
+        assert!(eval_sql(&b, "REGEXP_LIKE(text, pat, 'z')").is_err());
+    }
+
+    #[test]
+    fn string_function_semantics() {
+        let one = one_row();
+        let text = |sql: &str| -> Option<String> {
+            let arr = eval_sql(&one, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let strings = arr.as_string::<i32>();
+            (!strings.is_null(0)).then(|| strings.value(0).to_string())
+        };
+        assert_eq!(text("CONCAT('a', NULL, 'b')").as_deref(), Some("ab"));
+        assert_eq!(text("'a' || NULL"), None);
+        assert_eq!(text("SUBSTRING('abcdef', 0, 3)").as_deref(), Some("ab"));
+        assert_eq!(text("SUBSTRING('abcdef', -1, 3)").as_deref(), Some("a"));
+        assert_eq!(text("SUBSTRING('abcdef', 2)").as_deref(), Some("bcdef"));
+        assert_eq!(text("SUBSTRING('abcdef', 2, 0)").as_deref(), Some(""));
+        assert!(eval_sql(&one, "SUBSTRING('abcdef', 2, -1)").is_err());
+        assert_eq!(text("REPLACE('abc', '', 'x')").as_deref(), Some("abc"));
+
+        let extreme = batch(vec![(
+            "ts",
+            Arc::new(Int64Array::from(vec![i64::MIN])) as ArrayRef,
+        )]);
+        assert!(eval_sql(&extreme, "DATE_TRUNC('hour', ts)").is_err());
+    }
+
+    #[test]
+    fn lexer_and_resolution_edges() {
+        let one = one_row();
+        let half = eval_sql(&one, ".5 + 1").unwrap();
+        assert!((half.as_primitive::<Float64Type>().value(0) - 1.5).abs() < 1e-12);
+        let min = eval_sql(&one, "-9223372036854775808").unwrap();
+        assert_eq!(min.as_primitive::<Int64Type>().value(0), i64::MIN);
+        assert!(Expr::parse("9223372036854775808").is_err());
+
+        let col = batch(vec![(
+            "col",
+            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+        )]);
+        let err = eval_sql(&col, "foo.col").unwrap_err();
+        assert_eq!(err.category(), "field_not_found");
+        assert!(eval_sql(&col, "col").is_ok());
+
+        let no_columns = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(3)),
+        )
+        .unwrap();
+        let star = ProjectSystem::parse("c", &["*"]).unwrap();
+        assert_eq!(star.execute_batch(&no_columns).unwrap().num_rows(), 3);
+    }
+
+    #[test]
+    fn limit_deep_expression_survives_one_mib_stack() {
+        // The deepest the parser recurses (parentheses) around a chain that
+        // brings the whole tree to the height limit.
+        let parens = 62;
+        let terms = MAX_EXPR_DEPTH - parens - 1;
+        let text = format!(
+            "{}x{}{}",
+            "(".repeat(parens),
+            " + x".repeat(terms - 1),
+            ")".repeat(parens)
+        );
+        let summed = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let expr = Expr::parse(&text).unwrap();
+                let b = batch(vec![(
+                    "x",
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                )]);
+                let out = expr.evaluate(&b).unwrap();
+                let copy = expr.clone();
+                assert_eq!(copy, expr);
+                drop(copy);
+                drop(expr);
+                out.as_primitive::<Int64Type>().iter().collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            summed,
+            [Some(terms as i64), Some(2 * terms as i64)],
+            "x + x + ... over {terms} terms"
+        );
+    }
+
+    #[test]
+    fn constant_expression_is_scalar_until_the_public_boundary() {
+        let b = batch(vec![(
+            "x",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        )]);
+        let sum = Expr::parse("1 + 2").unwrap();
+        match sum.eval(&b).unwrap() {
+            Value::Scalar(one) => assert_eq!(one.len(), 1),
+            Value::Array(_) => panic!("a constant expression must stay a scalar"),
+        }
+        assert_eq!(sum.evaluate(&b).unwrap().len(), 3);
+
+        // A zero-row batch never folds constants: `1 / 0` is not evaluated.
+        let empty = RecordBatch::new_empty(b.schema());
+        match Expr::parse("1 / 0").unwrap().eval(&empty).unwrap() {
+            Value::Array(rows) => assert!(rows.is_empty()),
+            Value::Scalar(_) => panic!("a zero-row batch must not hold a scalar"),
+        }
+    }
+
+    #[test]
+    fn common_type_follows_the_coercion_table() {
+        use DataType::*;
+        let zoned = |unit, tz: &str| Timestamp(unit, Some(tz.into()));
+        assert_eq!(common_type(&Int64, &UInt64).unwrap(), Decimal128(20, 0));
+        assert_eq!(common_type(&Int32, &UInt8).unwrap(), Int64);
+        assert_eq!(common_type(&UInt8, &UInt32).unwrap(), UInt32);
+        assert_eq!(common_type(&Int16, &Float32).unwrap(), Float32);
+        assert_eq!(common_type(&Int32, &Float32).unwrap(), Float64);
+        assert_eq!(common_type(&Float32, &Decimal128(12, 2)).unwrap(), Float64);
+        assert_eq!(
+            common_type(&Decimal128(12, 2), &Int64).unwrap(),
+            Decimal128(21, 2)
+        );
+        assert_eq!(
+            common_type(&Decimal128(12, 2), &Decimal128(10, 4)).unwrap(),
+            Decimal128(14, 4)
+        );
+        assert_eq!(
+            common_type(&Decimal128(38, 0), &Decimal128(10, 5))
+                .unwrap_err()
+                .category(),
+            "configuration"
+        );
+        assert_eq!(common_type(&Utf8, &Int32).unwrap(), Int32);
+        assert!(common_type(&Utf8, &Decimal128(12, 2)).is_err());
+        assert_eq!(common_type(&Null, &Date32).unwrap(), Date32);
+        assert_eq!(
+            common_type(
+                &Timestamp(TimeUnit::Second, None),
+                &zoned(TimeUnit::Nanosecond, "UTC")
+            )
+            .unwrap(),
+            zoned(TimeUnit::Nanosecond, "UTC")
+        );
+        assert_eq!(
+            common_type(
+                &zoned(TimeUnit::Millisecond, "+02:00"),
+                &zoned(TimeUnit::Second, "UTC")
+            )
+            .unwrap(),
+            zoned(TimeUnit::Millisecond, "+02:00")
+        );
+        assert_eq!(common_type(&Date32, &Int64).unwrap(), Date32);
+        assert!(common_type(&Boolean, &Int32).is_err());
+        assert!(common_type(&Float64, &Date32).is_err());
+        assert_eq!(
+            common_type(&Dictionary(Box::new(Int32), Box::new(Utf8)), &Utf8).unwrap(),
+            Utf8
+        );
+    }
+
+    #[test]
+    fn case_operand_null_conditions_and_mixed_branch_types() {
+        let b = batch(vec![
+            ("x", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])) as ArrayRef,
+            ),
+        ]);
+        let simple = eval_sql(&b, "CASE x WHEN 1 THEN 'one' WHEN 2 THEN 'two' END").unwrap();
+        assert_eq!(
+            simple.as_string::<i32>().iter().collect::<Vec<_>>(),
+            [Some("one"), Some("two"), None]
+        );
+        let mixed = eval_sql(&b, "CASE WHEN x > 1 THEN 1.5 ELSE 0 END").unwrap();
+        assert_eq!(mixed.data_type(), &DataType::Float64);
+        assert_eq!(
+            mixed.as_primitive::<Float64Type>().values(),
+            &[0.0, 1.5, 1.5]
+        );
+        let null_condition = eval_sql(&b, "CASE WHEN s = 'a' THEN 1 ELSE 2 END").unwrap();
+        assert_eq!(
+            null_condition.as_primitive::<Int64Type>().values(),
+            &[1, 2, 2]
+        );
+    }
+
+    #[test]
+    fn between_in_nullif_coalesce_and_nulls_over_mixed_operands() {
+        let b = batch(vec![
+            ("x", Arc::new(Int64Array::from(vec![1, 5, 10])) as ArrayRef),
+            (
+                "d",
+                Arc::new(Float64Array::from(vec![0.5, 5.0, 9.5])) as ArrayRef,
+            ),
+            (
+                "n",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+            ),
+        ]);
+        assert_eq!(
+            bools(&b, "x BETWEEN 2 AND 9"),
+            [Some(false), Some(true), Some(false)]
+        );
+        assert_eq!(
+            bools(&b, "x NOT BETWEEN 2 AND 9"),
+            [Some(true), Some(false), Some(true)]
+        );
+        assert_eq!(
+            bools(&b, "x BETWEEN d AND 6"),
+            [Some(true), Some(true), Some(false)]
+        );
+        assert_eq!(
+            bools(&b, "x IN (1, d)"),
+            [Some(true), Some(true), Some(false)]
+        );
+        assert_eq!(
+            bools(&b, "x IN (1, 2.5, 10)"),
+            [Some(true), Some(false), Some(true)]
+        );
+        assert_eq!(
+            bools(&b, "1 IN (x, 2)"),
+            [Some(true), Some(false), Some(false)]
+        );
+        assert_eq!(bools(&b, "x = NULL"), [None, None, None]);
+        assert_eq!(bools(&b, "NULL = NULL"), [None, None, None]);
+        assert_eq!(
+            bools(&b, "NULL IS NOT DISTINCT FROM NULL"),
+            [Some(true), Some(true), Some(true)]
+        );
+
+        let nullif = eval_sql(&b, "NULLIF(x, 5)").unwrap();
+        assert_eq!(
+            nullif
+                .as_primitive::<Int64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1), None, Some(10)]
+        );
+        let coalesced = eval_sql(&b, "COALESCE(n, 0)").unwrap();
+        assert_eq!(coalesced.as_primitive::<Int64Type>().values(), &[1, 0, 3]);
+        let null_sum = eval_sql(&b, "NULL + 1").unwrap();
+        assert_eq!(null_sum.data_type(), &DataType::Int64);
+        assert_eq!(null_sum.null_count(), 3);
+    }
+
+    #[test]
+    fn case_sub_batches_take_only_the_columns_an_expression_reads() {
+        let b = batch(vec![
+            (
+                "a",
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            ),
+            ("b", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+            (
+                "c",
+                Arc::new(StringArray::from(vec!["x", "y", "z"])) as ArrayRef,
+            ),
+        ]);
+        let rows = UInt32Array::from(vec![2u32, 0]);
+        let a_plus_one = Expr::parse("a + 1").unwrap();
+        let sub = sub_batch(&b, &rows, &[&a_plus_one]).unwrap();
+        assert_eq!(sub.num_columns(), 1);
+        assert_eq!(sub.schema().field(0).name(), "a");
+        assert_eq!(
+            sub.column(0).as_primitive::<Int64Type>().values(),
+            &[30, 10]
+        );
+
+        // An expression that reads no column still sees the row count.
+        let constant = Expr::parse("1").unwrap();
+        let none = sub_batch(&b, &rows, &[&constant]).unwrap();
+        assert_eq!((none.num_columns(), none.num_rows()), (0, 2));
+
+        // Every row taken in order is the batch itself, not a copy.
+        let all = UInt32Array::from(vec![0u32, 1, 2]);
+        let same = sub_batch(&b, &all, &[&a_plus_one]).unwrap();
+        assert!(Arc::ptr_eq(same.column(0), b.column(0)));
+        assert_eq!(same.num_columns(), 3);
     }
 }

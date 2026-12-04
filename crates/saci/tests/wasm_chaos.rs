@@ -164,7 +164,7 @@ impl CheckpointStore for CountingSource {
 
 async fn seed_batch(store: &MemoryStore, batch_id: u64) {
     store
-        .register_master_batch(batch_id, "test".to_string(), 1, vec![0u8; 16], 1)
+        .register_master_batch(batch_id, "test".to_string(), 1, Vec::new(), 1)
         .await
         .expect("register_master_batch");
 }

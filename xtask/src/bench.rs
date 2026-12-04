@@ -23,7 +23,7 @@ usage: cargo xtask bench <bench> [options] [-- <extra criterion args>]
 
   <bench>              one of: tpch_q6 tpch_q1 parallelism_compute parallelism
                        pipeline batch_vs_stream ipc_checkpoint vs_datafusion_q6
-                       wasm_roundtrip
+                       windows distributed wasm_roundtrip
   --save NAME          store this run as criterion baseline NAME
   --baseline NAME      compare against baseline NAME; prints % change and p-value
   --affinity MASK      hex CPU affinity mask, e.g. FFFF for logical CPUs 0-15.
@@ -46,6 +46,7 @@ const BENCHES: &[(&str, &str, &str)] = &[
     ("ipc_checkpoint", "saci", ""),
     ("batch_vs_stream", "saci", "engine"),
     ("windows", "saci", "windows"),
+    ("distributed", "saci", "distributed"),
     ("vs_datafusion_q6", "saci", ""),
     // Needs the smoketest component on disk first:
     // `cargo build --release -p saci-processor-smoketest --target wasm32-wasip3`.

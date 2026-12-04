@@ -201,7 +201,17 @@
 <p>
     The same is true after the run. If the checkpoint write fails, or the accumulator save
     fails, or the state blob save fails, the runner calls <code>release_claim</code> and
-    skips the ack. Nothing is acknowledged that could not be made durable.
+    skips the ack. Nothing is acknowledged that could not be made durable. Every such release,
+    and a processor error, counts against the batch; after
+    <code>RunnerConfig::max_claim_releases</code> (8) in a row the runner poisons it, and a
+    poisoned batch is never claimed again. State over the checkpoint cap is released without
+    counting: the batch is retried, not poisoned, and an <code>error</code> line says so. So
+    is an accumulator save the state machine refused because a rebalance re-sharded the state
+    it built on. A renewal, save or ack that failed only because the cluster had no leader is
+    retried every 250&nbsp;ms (or a sixth of the lease, if shorter) while the lease lasts, and
+    an ack for 30&nbsp;s after it is first sent; a save still failing that way at the lease
+    deadline releases the claim without counting, and a failed ack releases it without
+    counting.
 </p>
 
 <p>
@@ -276,8 +286,10 @@
 <p>
     A claim is a raft proposal, and the state machine rejects a range that overlaps a
     claimed or completed one, so the log order arbitrates. Every mutation commits on the
-    leader; reads go to the local replica. The three <code>saci_raft_*</code> gauges report
-    the commit index, the term and the leader id.
+    leader; reads go to the local replica. The four <code>saci_raft_*</code> gauges report
+    the commit index, the term, the leader id and the voter count.
+    <code>saci_exchange_outbox_entries</code> counts the chunks queued for a peer and not yet
+    acknowledged, and <code>saci_exchange_send_failures_total</code> counts failed sends.
 </p>
 
 <p>
@@ -412,7 +424,8 @@ cargo run -p saci --example distributed_windowed --features distributed,windows<
 <h2 id="state">Where state lives</h2>
 
 <p>
-    A cluster node's <code>data_dir</code> holds four files and nothing else.
+    A cluster node's <code>data_dir</code> holds four files, plus <code>removed.lock</code> on a removed node and a
+    <code>dlq/</code> directory when a workflow's <code>dlq</code> store is <code>redb</code>.
     <code>raft-log.redb</code> is this node's raft log. <code>cluster-app.redb</code> is the
     replicated application state. Every node applies the same committed entries in the same
     order, so every node ends with the same copy. <code>bootstrap.lock</code> and
@@ -426,7 +439,7 @@ cargo run -p saci --example distributed_windowed --features distributed,windows<
             Each node keeps its own raft log in raft-log.redb, holding its vote and its log
             entries, and its own copy of the application state in cluster-app.redb. Two more
             files sit beside them: bootstrap.lock, written when an operator bootstrapped the
-            cluster, and node-id, the identity this directory belongs to. What travels
+            cluster or when a dynamic node was admitted, and node-id, the identity this directory belongs to. What travels
             between nodes is raft traffic: votes, heartbeats and log entries, and every entry
             carries one application command, so the application data rides along with it.
             Applying those entries leaves every node with the same tables, and five of them
@@ -611,6 +624,7 @@ let (handle, _driver_task) = ArrowRaftDriver::start(
         heartbeat_interval_ms: 300,
         election_timeout_min_ms: 1_500,
         election_timeout_max_ms: 3_000,
+        ..ArrowRaftDriverConfig::default()
     },
     data_dir.join("raft-log.redb"),      // this node's log
     data_dir.join("cluster-app.redb"),   // this node's copy of the state
@@ -636,7 +650,9 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     <code>initialize</code> with the configured <code>peer</code> set and then writes
     <code>bootstrap.lock</code>. The file records that this cluster was deliberately
     created, and stops a later start from doing it twice. Every other node starts with
-    <code>cluster { bootstrap #false }</code> and is caught up by the leader.
+    <code>cluster { bootstrap #false }</code> and is caught up by the leader. A node that
+    joins a running cluster through a seed writes <code>bootstrap.lock</code> once the leader
+    admitted it, so its next start does not ask to join again.
 </p>
 
 <p>
@@ -647,16 +663,59 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
     transport the peers already use. Reads never leave the node, and open the local
     <code>cluster-app.redb</code> directly. A propose made while no leader is elected comes
     back as a retryable error, and one that reaches a leader but never commits times out
-    after 30 seconds. The <code>saci-service</code> binary does all
+    after 30 seconds with a retryable <code>Distributed</code> error too. The <code>saci-service</code> binary does all
     of the wiring above from a config file under <code>mode "cluster"</code>, so
     hand-rolling it is only for embedding the runner in your own process.
+</p>
+
+<h2 id="exchange">Moving rows between nodes</h2>
+
+<p>
+    Registered batches travel through raft. Rows a cluster DAG moves between nodes, behind a
+    <code>partition_by</code> link or an <code>exchange</code> operator, do not: they go peer
+    to peer over the same TCP port, through <code>ExchangeRouter</code>.
+</p>
+
+<p>
+    The router partitions each batch across the voter ring: the voters sorted by node id, so
+    partition ordinal <code>i</code> belongs to the <code>i</code>-th voter. A slice this node
+    owns goes straight into a local inbox. A slice another node owns is encoded as Arrow IPC,
+    split into chunks of up to 4&nbsp;MiB and queued in that peer's outbox, one queue per
+    target. Each queue is sent in order in the background, and an entry leaves it only once
+    the peer acknowledged it; a failed send keeps it at the head and backs that peer off from
+    50&nbsp;ms to 5&nbsp;s.
+</p>
+
+<p>
+    Every envelope carries a sequence number that rises per sender, and the sender's epoch,
+    a value drawn once per process. A receiver keeps the highest sequence it accepted for each
+    sender, epoch and workflow and drops a retry of an envelope it already took, so a lost
+    acknowledgement does not duplicate rows. A restarted sender has a new epoch, so its
+    sequence starts again at 1 without being mistaken for a replay.
+</p>
+
+<p>
+    Every envelope also carries the sender's ring hash, computed over the sorted voter ids. A
+    receiver whose own ring differs refuses the envelope, so a slice partitioned under an old
+    membership never lands on a node that partitions under the new one. When the ring changes
+    the sender re-partitions its queued entries under the new ring before it sends them; rows
+    whose acknowledgement was lost across that change can arrive twice. Rows a receiver
+    acknowledged live in its memory until processed, and are lost if it crashes.
+</p>
+
+<p>
+    A cluster DAG's sources pause while anything is queued for a peer, and above
+    <code>OUTBOX_HIGH_WATER</code> a pass also skips the processors that feed the exchange,
+    so a slow peer slows its senders instead of growing their memory. At shutdown a node
+    spends at most <code>DRAIN_BUDGET</code> delivering what is queued; whatever is left is
+    reported as undelivered and the sources stay unfinished.
 </p>
 
 <h2 id="caps">Payload caps</h2>
 
 <p>
-    Three constants bound what one proposal, one snapshot chunk and one peer frame may
-    carry.
+    These constants bound what one proposal, one snapshot and one peer frame may carry, and
+    how much the exchange holds.
 </p>
 
 <table class="rule-table">
@@ -679,7 +738,70 @@ let store = RedbSharedStore::multi_node(Arc::clone(handle.app_db()), handle.clon
             <td><code>MAX_FRAME_BYTES</code></td>
             <td>16&nbsp;MiB</td>
             <td>One length-prefixed TCP frame on the peer transport, which carries raft
-                messages, forwarded proposals and snapshot chunks. Same file.</td>
+                messages, forwarded proposals, snapshot chunks, exchange envelopes and
+                membership requests. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_MAX_TRANSFER_BYTES</code></td>
+            <td>256&nbsp;MiB</td>
+            <td>One whole snapshot transfer. A node whose replicated state is larger cannot
+                install a snapshot, so it cannot join or catch up past the purged log. Same
+                file.</td>
+        </tr>
+        <tr>
+            <td><code>MAX_EXCHANGE_IPC_BYTES</code></td>
+            <td>12&nbsp;MiB less 64&nbsp;KiB</td>
+            <td>The Arrow IPC payload of one exchange envelope, what a 16&nbsp;MiB frame carries
+                after base64. A single row that encodes larger cannot be sent, and the batch
+                holding it fails before any of it is queued. In
+                <code>src/distributed/exchange.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>DEFAULT_EXCHANGE_CHUNK_BYTES</code></td>
+            <td>4&nbsp;MiB</td>
+            <td>The size the router splits an outgoing slice into. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>DEFAULT_INBOX_BYTES</code></td>
+            <td>256&nbsp;MiB</td>
+            <td>One inbox. A peer whose envelope would take it past this gets an error and
+                retries from its outbox, which is how backpressure reaches the sender. Same
+                file.</td>
+        </tr>
+        <tr>
+            <td><code>MAX_INBOXES</code></td>
+            <td>4096</td>
+            <td>The inboxes one router creates for envelopes from peers. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>EXCHANGE_READ_TIMEOUT</code></td>
+            <td>10&nbsp;s</td>
+            <td>How long a sender waits for a peer to acknowledge one exchange envelope. In
+                <code>src/distributed/consensus/transport.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_MAX_CONCURRENT_TRANSFERS</code></td>
+            <td>4</td>
+            <td>Snapshot transfers a node receives at once. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>SNAPSHOT_TRANSFER_IDLE_TIMEOUT</code></td>
+            <td>30&nbsp;s</td>
+            <td>How long a snapshot transfer may go without a chunk before the receiver
+                abandons it. Same file.</td>
+        </tr>
+        <tr>
+            <td><code>OUTBOX_HIGH_WATER</code></td>
+            <td>64&nbsp;MiB</td>
+            <td>The bytes a cluster DAG node queues for peers before a pass stops running
+                the processors that feed the exchange. In
+                <code>src/service/cluster/dag.rs</code>.</td>
+        </tr>
+        <tr>
+            <td><code>DRAIN_BUDGET</code></td>
+            <td>10&nbsp;s</td>
+            <td>How long a stopping cluster DAG node keeps delivering queued and received
+                rows. Same file.</td>
         </tr>
     </tbody>
 </table>
@@ -777,12 +899,14 @@ fn build() -&gt; Pipeline {
 </div>
 
 <p>
-    The pointer to the newest blob is a chain, not a fixed key. The blob is written under the
-    claim that produced it and read back under the id of the claim that wrote the previous
-    one. The state machine resolves a checkpoint's <code>batch_id</code> through the
-    claims table, and rejects a write whose uuid names no claim. Reads survive the ack,
-    so the chain holds for as long as the runner loop does. A runner that restarts hands the
-    runtime <code>None</code>, so the processor starts cold and rebuilds its state.
+    The blob is written under the claim that produced it, and the runner keeps a copy of the
+    last one it saved in memory. The next batch gets that copy, not a read from the store: on a
+    follower, a save forwarded to the leader returns before the follower's own replica applies
+    it, so a read there could miss it. The state machine resolves a checkpoint's
+    <code>batch_id</code> through the claims table, and rejects a write whose uuid names no
+    claim. The copy lives as long as the runner does, across the idle pauses between queue
+    polls. A runner that restarts hands the runtime <code>None</code>, so the processor starts
+    cold and rebuilds its state.
 </p>
 
 <h2 id="next">Next</h2>

@@ -14,7 +14,7 @@ use arrow_array::types::{Int64Type, TimestampMicrosecondType, UInt64Type};
 use arrow_array::{Array as _, RecordBatch};
 use common::{Flavor, Server, drain, source};
 use mysql_async::prelude::Queryable;
-use saci::io::Source as _;
+use saci::io::{SeekOutcome, SeekTarget, Source as _};
 
 /// The metadata and data fields most cases declare.
 const ORDER_FIELDS: &str = r#"
@@ -2070,6 +2070,7 @@ async fn a_user_without_delete_on_the_history_table_keeps_the_source_running(ser
 }
 
 common::on_every_server!(
+    an_origin_seek_deletes_the_offset_and_starts_as_a_fresh_source_does,
     insert_update_delete_arrive_with_their_ops_and_positions_advance,
     changes_to_other_tables_are_skipped,
     a_primary_key_update_arrives_as_delete_then_insert,
@@ -2586,4 +2587,51 @@ async fn mariadb_uuid_column_is_refused_in_binlog_mode() {
         "{}",
         err.message()
     );
+}
+
+async fn an_origin_seek_deletes_the_offset_and_starts_as_a_fresh_source_does(server: &Server) {
+    orders(server).await;
+    let config = config("seek_cdc", "orders", "", "batch_rows 100");
+    let mut first = source(&server.dsn(), &config);
+    assert!(drain(&mut first).await.is_empty());
+    run(server, &["INSERT INTO orders VALUES (1, 'a')"]).await;
+    assert_eq!(ops(&changes(&drain(&mut first).await)), vec![pair("I", 1)]);
+    // The next cycle commits the position.
+    assert!(drain(&mut first).await.is_empty());
+    assert!(stored_offset(server, "seek_cdc").await.is_some());
+    // A started source cannot be moved.
+    let started = first
+        .seek(&SeekTarget {
+            unix_ms: 0,
+            position: None,
+        })
+        .await;
+    assert!(started.is_err(), "seek after the first poll is refused");
+    drop(first);
+
+    run(server, &["INSERT INTO orders VALUES (2, 'b')"]).await;
+    let mut second = source(&server.dsn(), &config);
+    let outcome = second
+        .seek(&SeekTarget {
+            unix_ms: 0,
+            position: None,
+        })
+        .await
+        .expect("seek to the origin");
+    assert!(
+        matches!(outcome, SeekOutcome::Rewound { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        stored_offset(server, "seek_cdc").await,
+        None,
+        "the offset row is gone"
+    );
+
+    // With no stored position the source resolves `initial` afresh, which is
+    // `now`: row 2, written while no source ran, is behind it, where a resumed
+    // source would have read it.
+    assert!(drain(&mut second).await.is_empty());
+    run(server, &["INSERT INTO orders VALUES (3, 'c')"]).await;
+    assert_eq!(ops(&changes(&drain(&mut second).await)), vec![pair("I", 3)]);
 }

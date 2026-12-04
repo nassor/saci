@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::config::one_or_many;
@@ -484,6 +484,18 @@ struct DispatcherInner {
     node_id: u64,
     cooldowns: CooldownMap,
     tx: Mutex<Option<mpsc::Sender<AlertEvent>>>,
+    /// Events queued or being delivered; [`AlertDispatcher::flush`] waits for zero.
+    pending: watch::Sender<usize>,
+}
+
+/// Counts one queued event out when its delivery iteration ends, on every path including
+/// the early `continue`s.
+struct PendingGuard<'a>(&'a watch::Sender<usize>);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// Non-blocking outbound alert dispatcher shared across runners, healers, and DLQs.
@@ -535,6 +547,7 @@ impl AlertDispatcher {
             node_id,
             cooldowns: Mutex::new(HashMap::new()),
             tx: Mutex::new(None),
+            pending: watch::channel(0).0,
         });
         Self { inner: Some(inner) }
     }
@@ -582,13 +595,30 @@ impl AlertDispatcher {
                 return;
             }
         };
-        if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(event) {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                queue_capacity = MAX_ALERT_QUEUE_CAPACITY,
-                "alert delivery queue full; dropping alert event"
-            );
+        inner.pending.send_modify(|n| *n += 1);
+        if let Err(e) = sender.try_send(event) {
+            inner.pending.send_modify(|n| *n = n.saturating_sub(1));
+            if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    queue_capacity = MAX_ALERT_QUEUE_CAPACITY,
+                    "alert delivery queue full; dropping alert event"
+                );
+            }
         }
+    }
+
+    /// Wait until every event emitted so far has been delivered or dropped, or `timeout`
+    /// passes. Returns `true` when the queue emptied; a no-op dispatcher returns `true` at once.
+    pub async fn flush(&self, timeout: Duration) -> bool {
+        let Some(inner) = &self.inner else {
+            return true;
+        };
+        let mut drained = inner.pending.subscribe();
+        matches!(
+            tokio::time::timeout(timeout, drained.wait_for(|n| *n == 0)).await,
+            Ok(Ok(_))
+        )
     }
 }
 
@@ -633,6 +663,7 @@ async fn run_delivery_loop(inner: Arc<DispatcherInner>, mut rx: mpsc::Receiver<A
     let client = reqwest::Client::new();
 
     while let Some(event) = rx.recv().await {
+        let _counted = PendingGuard(&inner.pending);
         let config = inner
             .config
             .read()
@@ -668,11 +699,10 @@ async fn run_delivery_loop(inner: Arc<DispatcherInner>, mut rx: mpsc::Receiver<A
                 req = req.header(k, v);
             }
             let target_id = target.id.clone();
-            let target_url = target.url.clone();
             deliveries.push(Box::pin(async move {
                 if let Err(_e) = send_and_check(req).await {
                     #[cfg(feature = "tracing")]
-                    tracing::warn!(target_id = %target_id, url = %target_url, error = %_e, "webhook alert delivery failed");
+                    tracing::warn!(target_id = %target_id, error = %_e, "webhook alert delivery failed");
                 }
             }));
         }
@@ -772,7 +802,8 @@ async fn run_delivery_loop(inner: Arc<DispatcherInner>, mut rx: mpsc::Receiver<A
 }
 
 async fn send_and_check(req: reqwest::RequestBuilder) -> Result<(), String> {
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    // The URL is a secret for Slack and PagerDuty, and reqwest puts it in its error text.
+    let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -1022,6 +1053,71 @@ workflow "w" {
             1,
             "fast target should receive alert concurrently in <350ms despite 600ms slow target (elapsed={:?})",
             started.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_error_text_has_no_url() {
+        crate::service::install_ring_provider();
+        // A closed port: the connection is refused and reqwest's error would name the URL.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/services/T/B/SECRET");
+        let err = send_and_check(reqwest::Client::new().post(&url))
+            .await
+            .expect_err("nothing listens on the port");
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(!err.contains(&url), "{err}");
+    }
+
+    #[tokio::test]
+    async fn flush_returns_after_delivery_and_counts_cooled_down_events() {
+        crate::service::install_ring_provider();
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let rec = Arc::clone(&received);
+        let app = Router::new().route(
+            "/hook",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rec = Arc::clone(&rec);
+                async move {
+                    rec.lock().unwrap().push(body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = AlertsConfig {
+            cooldown_ms: 60_000,
+            timeout_ms: 2_000,
+            webhooks: vec![WebhookTargetSpec {
+                id: "wh".to_string(),
+                url: format!("http://{addr}/hook"),
+                headers: HashMap::new(),
+                events: None,
+                cooldown_ms: None,
+            }],
+            slack: Vec::new(),
+            pagerduty: Vec::new(),
+        };
+        let dispatcher = AlertDispatcher::from_config(&config, "svc".to_string(), 1);
+        // The second identical event is dropped by the cooldown; it must still count out.
+        dispatcher.emit(AlertEvent::workflow_failed("wf", "boom", 1));
+        dispatcher.emit(AlertEvent::workflow_failed("wf", "boom", 1));
+        assert!(dispatcher.flush(Duration::from_secs(5)).await);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(
+            AlertDispatcher::noop()
+                .flush(Duration::from_millis(1))
+                .await
         );
         server.abort();
     }

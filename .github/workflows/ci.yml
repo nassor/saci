@@ -69,6 +69,11 @@ jobs:
     - name: Clippy, reduced build
       run: cargo clippy -q -p saci --no-default-features --features service --all-targets -- -D warnings
 
+    # The cluster node's narrowest build: `service-cluster` with no connector,
+    # codec or bundle beside it.
+    - name: Clippy, service-cluster alone
+      run: cargo clippy -q -p saci --no-default-features --features service-cluster --all-targets -- -D warnings
+
     - name: Build
       run: cargo build -q
 
@@ -252,6 +257,10 @@ jobs:
     - name: Build smoketest native plugin
       run: cargo build -p saci-plugin-smoketest
 
+    # The `iceberg_interop` suite reads and writes tables with pyiceberg.
+    - name: Install Iceberg interop requirements
+      run: python3 -m pip install --user -r crates/saci/tests/fixtures/iceberg/requirements.txt
+
     # `ci` profile: the full suite, including the Docker-backed
     # connector/chaos tests the `default` profile skips for everyday local
     # runs. The one #[ignore]d test (a ~70-100s chaos run) is deliberately
@@ -339,7 +348,7 @@ jobs:
     - name: Cache cargo dependencies
       uses: Swatinem/rust-cache@v2
       with:
-        shared-key: mariadb-${{ matrix.image }}
+        shared-key: mariadb-servers
         cache-all-crates: true
 
     - name: Install cargo-nextest

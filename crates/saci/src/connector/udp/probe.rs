@@ -14,8 +14,8 @@
 //! closed port on a reachable host answers with an ICMP port-unreachable, which
 //! the OS relays on the connected socket as `ConnectionRefused` or
 //! `ConnectionReset`. Silence is the answer for a peer that is up, so `Icmp`
-//! cannot tell a live peer from a host whose firewall drops the report, and it
-//! reports both as up.
+//! cannot tell a live peer from a host whose firewall drops the report, or
+//! one that rate-limits the ICMP errors it sends, and it reports both as up.
 //!
 //! Both kinds need a socket connected to exactly one peer, which is why
 //! [`UdpSink::new`](crate::connector::udp::UdpSink::new) refuses a probe next to
@@ -278,9 +278,38 @@ mod tests {
         }
     }
 
+    /// How many rounds the closed-port test asks.
+    const ICMP_ROUNDS: usize = 10;
+
+    /// Whether the OS relays an unreachable report to a plain blocking socket
+    /// sending to `addr`, with no probe and no runtime in between.
+    fn os_relays_unreachable(addr: std::net::SocketAddr) -> bool {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind control");
+        socket.connect(addr).expect("connect control");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set control read timeout");
+        // A fresh socket holds no earlier report, so the `recv` collects the
+        // one this datagram raises.
+        let _ = socket.send(&[]);
+        matches!(socket.recv(&mut [0u8; 1]), Err(e) if is_unreachable_report(&e))
+    }
+
     /// The ICMP kind's whole purpose: a host that is up with the port closed
     /// answers with a port-unreachable, and the OS relays it on the connected
     /// socket.
+    ///
+    /// The report is the OS's to give, and a busy host withholds it: Windows
+    /// sends about 100 ICMP errors per half second for the whole machine, so
+    /// any process sending to closed ports, a parallel test run for one, can
+    /// starve this test of the one report it waits for. A round that gets none
+    /// reads as silence, which this kind reports as up. The test therefore asks
+    /// up to `ICMP_ROUNDS` times, as the sink does every interval, and sends a
+    /// datagram from a plain socket just ahead of each round to see whether the
+    /// host relays reports at that moment. If no round says down, the test
+    /// fails only when the plain socket got a report every time, since then the
+    /// probe was silent while the host was not. Otherwise the host withheld
+    /// reports and the test skips.
     #[tokio::test]
     async fn icmp_kind_is_down_on_a_closed_port() {
         let closed = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
@@ -290,18 +319,28 @@ mod tests {
         let socket = connected_to(addr).await;
         let mut buf = vec![0u8; 65535];
 
-        let liveness = probe(
-            &socket,
-            ProbeKind::Icmp,
-            Duration::from_millis(500),
-            &mut buf,
-        )
-        .await;
-
-        match liveness {
-            Liveness::Down(reason) => assert!(reason.contains("unreachable"), "got: {reason}"),
-            Liveness::Up => panic!("a closed port must report unreachable"),
+        let mut host_relayed_every_round = true;
+        for _ in 0..ICMP_ROUNDS {
+            host_relayed_every_round &= os_relays_unreachable(addr);
+            let liveness = probe(
+                &socket,
+                ProbeKind::Icmp,
+                Duration::from_millis(500),
+                &mut buf,
+            )
+            .await;
+            if let Liveness::Down(reason) = liveness {
+                assert!(reason.contains("unreachable"), "got: {reason}");
+                return;
+            }
         }
+
+        assert!(
+            !host_relayed_every_round,
+            "a closed port must report unreachable: the OS relayed a report to a plain socket \
+             ahead of each of {ICMP_ROUNDS} rounds, and the probe read none"
+        );
+        println!("SKIP: the host withholds ICMP port-unreachable reports right now");
     }
 
     /// Silence is the only "alive" ICMP can give, so an open, quiet port is up.

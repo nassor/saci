@@ -118,8 +118,9 @@ source "metrics_in" connector="otlp-metrics" component="Metric" {
 </div>
 
 `bind` defaults to `127.0.0.1:4318`, the standard OTLP/HTTP port, and `path` to `/v1/metrics`, so
-an SDK or collector needs no configuration of its own to reach a listener that names neither.
-`validate` binds the address, so it must be free before the service starts.
+an SDK or collector needs no configuration of its own to reach a listener that names neither. A
+`mode kind="push"` block that names no `path` takes the same default. `validate` binds the
+address, so it must be free before the service starts.
 
 `auth { bearer }` makes every request present `authorization: Bearer <token>`, compared in constant
 time with the scheme read without regard to case. `buffer` is how many requests queue before one in
@@ -130,6 +131,10 @@ One listener serves HTTP/1.1 and HTTP/2 on that port, since the HTTP/2 connectio
 sniffed (or negotiated over ALPN when TLS is configured). Add an optional `tls` block
 (`cert_file`, `key_file`, and optional `client_ca_file` for mutual TLS) on the push listener or a
 `mode.tls` block on `pull`.
+
+A request may carry `content-encoding: gzip`, which is what the OpenTelemetry Collector sends by
+default. Any other encoding answers `415`, a body that inflates past `max_body_bytes` answers
+`413`, and a body that is not valid gzip answers `400`.
 
 ## 2. A url instead of a listener
 
@@ -143,7 +148,6 @@ arrive. Both modes build the same rows.
 source "metrics_in" connector="otlp-metrics" component="Metric" {
     config {
         mode kind="pull" url="http://127.0.0.1:8888/v1/metrics" stop_at_end=#true
-        buffer 64
     }
 }
 ```

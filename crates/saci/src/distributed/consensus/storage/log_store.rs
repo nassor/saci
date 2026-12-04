@@ -48,7 +48,24 @@ pub struct ArrowRedbLogStore {
     /// `redb::Database` coordinates concurrent readers and a single writer internally,
     /// and both `begin_read` and `begin_write` take `&self`. An external mutex would
     /// only serialise readers unnecessarily.
-    db: Arc<Database>,
+    db: Arc<LogDb>,
+}
+
+/// The log database plus the sender of its close signal.
+///
+/// Fields drop in declaration order, so `_closed` drops, and its receiver
+/// wakes, only after `db` has released the file and its lock.
+struct LogDb {
+    db: Database,
+    _closed: tokio::sync::oneshot::Sender<()>,
+}
+
+impl std::ops::Deref for LogDb {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
 }
 
 impl ArrowRedbLogStore {
@@ -58,6 +75,14 @@ impl ArrowRedbLogStore {
     /// because this is a one-shot open path, not a hot trait method. The
     /// `fsync` cost at open time is acceptable.
     pub fn open(path: impl AsRef<Path>) -> SaciResult<Self> {
+        Self::open_signalling_close(path).map(|(store, _closed)| store)
+    }
+
+    /// [`open`](Self::open), plus a receiver that completes once the last
+    /// clone of the store is dropped and the file is closed.
+    pub(crate) fn open_signalling_close(
+        path: impl AsRef<Path>,
+    ) -> SaciResult<(Self, tokio::sync::oneshot::Receiver<()>)> {
         let db = Database::create(path.as_ref())
             .map_err(|e| SaciError::store(format!("open arrow log redb: {e}")))?;
         {
@@ -70,7 +95,14 @@ impl ArrowRedbLogStore {
                 .map_err(|e| SaciError::store(e.to_string()))?;
             txn.commit().map_err(|e| SaciError::store(e.to_string()))?;
         }
-        Ok(Self { db: Arc::new(db) })
+        let (closed, closed_rx) = tokio::sync::oneshot::channel();
+        let store = Self {
+            db: Arc::new(LogDb {
+                db,
+                _closed: closed,
+            }),
+        };
+        Ok((store, closed_rx))
     }
 }
 

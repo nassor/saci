@@ -13,9 +13,8 @@
 //! └────────────────┴──────────────────────────┘
 //! ```
 //!
-//! Each payload is a `serde_json`-encoded `RpcEnvelope`. The wire format is
-//! **append-only**: existing variant positions must never change, so rolling upgrades
-//! stay compatible.
+//! Each payload is a `serde_json`-encoded `RpcEnvelope`. The wire format has no
+//! cross-release compatibility: stop every node to upgrade.
 //!
 //! ## Layout
 //!
@@ -55,12 +54,23 @@ use crate::distributed::consensus::types::SaciTypeConfig;
 #[cfg(feature = "distributed-raft")]
 pub use client::TcpNetwork;
 pub use client::TcpNetworkFactory;
+#[cfg(all(test, feature = "distributed-raft"))]
+pub(crate) use client::forward_pool_held;
+#[cfg(all(feature = "distributed-raft", feature = "service"))]
+pub(crate) use client::request_membership;
 #[cfg(feature = "distributed-raft")]
-pub(crate) use client::forward_proposal;
+pub(crate) use client::{
+    forget_peer_pools, forward_proposal, request_cluster_join, request_cluster_leave,
+    send_exchange_batch, send_membership_notice,
+};
 #[cfg(feature = "distributed-raft")]
 pub use server::RaftTcpServer;
 #[cfg(feature = "distributed-raft")]
-pub(crate) use wire::{RpcEnvelope, RpcResponse, SnapshotChunkMsg, SnapshotFinalMsg};
+pub use wire::ClusterMembershipWire;
+#[cfg(feature = "distributed-raft")]
+pub(crate) use wire::{
+    MembershipErrorWire, RpcEnvelope, RpcResponse, SnapshotChunkMsg, SnapshotFinalMsg,
+};
 
 /// Hard cap on a single TCP frame. Snapshot *chunks* are bounded by
 /// [`SNAPSHOT_CHUNK_BYTES`], which is well within this limit.
@@ -90,7 +100,32 @@ pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// block for a full Raft commit round-trip. Must be strictly greater than
 /// `CLUSTER_PROPOSE_TIMEOUT` (30 s) so the store layer's outer timeout fires first.
 #[cfg(feature = "distributed-raft")]
-const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const PROPOSAL_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// What a leader answers a forwarded proposal whose commit it stopped waiting
+/// for. [`forward_proposal`] maps it to the retryable `SaciError::Distributed`
+/// that the store's own propose timeout is, so a runner retries both through
+/// an election.
+#[cfg(feature = "distributed-raft")]
+pub(crate) const PROPOSAL_TIMEOUT_REFUSAL: &str = "server-side client_write timeout";
+
+/// Read-response timeout for one exchange batch.
+///
+/// The receiver only decodes and queues the frame, so a healthy peer answers
+/// well inside this. A send that times out stays in the sender's outbox and
+/// is retried. A retried envelope whose first copy landed is dropped; a
+/// membership change between a lost acknowledgement and its retry
+/// re-partitions the batch under a new sequence, so those rows can arrive
+/// twice.
+#[cfg(feature = "distributed-raft")]
+const EXCHANGE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write timeout for one exchange batch.
+///
+/// A 4 MiB chunk is a 5.6 MiB frame once base64-encoded, so the 5 s
+/// [`RPC_WRITE_TIMEOUT`] would fail any peer link slower than about 1 MiB/s.
+#[cfg(feature = "distributed-raft")]
+const EXCHANGE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for establishing a new TCP connection to a peer.
 #[cfg(feature = "distributed-raft")]
@@ -110,7 +145,7 @@ const MAX_ACCEPTED_CONNECTIONS: usize = 1024;
 
 /// Maximum total bytes buffered per in-flight snapshot transfer (256 MiB).
 #[cfg(feature = "distributed-raft")]
-const SNAPSHOT_MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const SNAPSHOT_MAX_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum number of concurrent in-flight snapshot transfers per connection.
 #[cfg(feature = "distributed-raft")]
@@ -309,6 +344,32 @@ mod tests {
         assert!(
             matches!(rpc_err, RPCError::Unreachable(_)),
             "encode error must map to Unreachable, got: {rpc_err:?}"
+        );
+    }
+
+    /// The largest payload the exchange routes, carried by an envelope with
+    /// 256-byte ids and every number at its widest, still fits one frame.
+    #[cfg(feature = "distributed-raft")]
+    #[test]
+    fn max_exchange_payload_fits_one_frame() {
+        use crate::distributed::exchange::{ExchangeEnvelope, MAX_EXCHANGE_IPC_BYTES};
+
+        let id = "x".repeat(256);
+        let env = ExchangeEnvelope {
+            workflow_id: id.clone(),
+            stage_id: id.clone(),
+            component: id,
+            source_node_id: u64::MAX,
+            sender_epoch: u64::MAX,
+            ring_hash: u64::MAX,
+            sequence: u64::MAX,
+            ipc_bytes: std::sync::Arc::new(vec![0xff; MAX_EXCHANGE_IPC_BYTES]),
+        };
+        let frame = serde_json::to_vec(&super::wire::RpcEnvelope::ExchangeBatch(env)).unwrap();
+        assert!(
+            frame.len() <= MAX_FRAME_BYTES,
+            "{} > {MAX_FRAME_BYTES}",
+            frame.len()
         );
     }
 }

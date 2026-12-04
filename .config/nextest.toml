@@ -6,7 +6,8 @@
 #   suites, and connector_matrix.rs's `live::` tests, the connector matrix's
 #   slices (that file's Docker-free tests stay in this profile) — plus the one
 #   test that reaches a live remote service without a container, turso's
-#   synced_roundtrip. `cargo nextest run --workspace --all-features` finishes in
+#   synced_roundtrip, and the `iceberg_interop` suite, which needs pyiceberg and
+#   duckdb from crates/saci/tests/fixtures/iceberg/requirements.txt. `cargo nextest run --workspace --all-features` finishes in
 #   seconds and is safe to run constantly.
 # - `ci`: the full profile. Runs every test nextest discovers but the
 #   connector matrix's slices, including the ones `default` skips and any
@@ -77,6 +78,7 @@ not (
     or binary_id(=saci::s3_round_trip)
     or binary_id(=saci::turso_synced_roundtrip)
     or binary_id(=saci::clickhouse_roundtrip)
+    or binary_id(=saci::iceberg_interop)
     or (binary_id(=saci::connector_matrix) and test(/^live::/))
     or binary_id(=saci::transport_chaos)
     or binary_id(=saci::distributed_harness_smoke)
@@ -149,3 +151,28 @@ test-group = "heavy-docker"
 [[profile.ci.overrides]]
 filter = 'binary_id(=saci::transport_chaos) or (binary_id(=saci::raft_consensus_chaos) and not (test(/^unit::/) or test(/^idempotency::/))) or binary_id(=saci::distributed_harness_smoke) or binary_id(=saci::distributed_integration_chaos)'
 test-group = "heavy-docker"
+
+# distributed_cluster_dag starts real multi-node Raft clusters on loopback,
+# each node with one listener that carries both Raft and the exchange, plus an
+# HTTP listener where a test serves the control plane, and asserts on
+# election, membership and delivery deadlines. Two of them at once contend for
+# CPU enough to miss an election timeout, so the binary runs one test at a
+# time. Its multi-node tests run on a four-worker Tokio runtime, so each test
+# also takes four of the run's test threads, which keeps other binaries from
+# starving its nodes. It needs no Docker daemon.
+[test-groups.cluster-loopback]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary_id(=saci::distributed_cluster_dag)'
+test-group = "cluster-loopback"
+threads-required = 4
+# A test still running after 300 s is killed, so a shutdown hang fails
+# the run instead of running to the CI job limit.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=saci::distributed_cluster_dag)'
+test-group = "cluster-loopback"
+threads-required = 4
+slow-timeout = { period = "60s", terminate-after = 5 }

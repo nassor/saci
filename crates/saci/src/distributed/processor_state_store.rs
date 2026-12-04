@@ -4,18 +4,19 @@
 //! blob never collides with regular per-stage checkpoints or with the window
 //! accumulator's [`ACCUMULATOR_STAGE_SENTINEL`](crate::distributed::checkpoint::ACCUMULATOR_STAGE_SENTINEL).
 //!
-//! ## Chained keying
+//! ## Keying
 //!
-//! The blob is written under the current claim's id and read back under the id of the
-//! claim that last wrote one; the runner holds that pointer for its whole loop. A
-//! stable per-partition key is impossible: the state machine resolves a checkpoint's
-//! `batch_id` from the CLAIMS table (`apply_checkpoint`), so a write whose uuid is not
-//! a live claim is rejected with "claim_id not found". Reads are point lookups and
-//! survive the claim being acked, so chaining works in the direction that matters.
+//! The blob is written under the current claim's id. A stable per-partition key is
+//! impossible: the state machine resolves a checkpoint's `batch_id` from the CLAIMS
+//! table (`apply_checkpoint`), so a write whose uuid is not a live claim is rejected
+//! with "claim_id not found". [`load_processor_state`] reads a blob back by the id of
+//! the claim that wrote it, and the read survives the claim being acked.
 //!
-//! The blob is durable, the pointer to the newest one is not. A restarted runner hands
-//! the runtime `None`, the cold start defined by the WIT `prior: option<checkpoint>`
-//! contract, and state is rebuilt rather than mixed.
+//! [`DistributedRunner`](crate::distributed::runner::DistributedRunner) does not read
+//! the store between batches: it keeps the blob it last saved in memory and hands that
+//! back, because a save a follower forwards returns before the follower's own replica
+//! applies it. A new runner hands the runtime `None`, the cold start defined by the
+//! WIT `prior: option<checkpoint>` contract, and state is rebuilt rather than mixed.
 //!
 //! ## Payload format
 //!
@@ -70,20 +71,10 @@ pub async fn save_processor_state(
     blob: &[u8],
     schema_id: u32,
 ) -> SaciResult<()> {
-    use crate::SaciError;
-
     if blob.is_empty() {
         return Ok(());
     }
-
-    let cap = store.max_checkpoint_bytes();
-    if blob.len() >= cap {
-        return Err(SaciError::configuration(format!(
-            "processor state blob size {} bytes exceeds the store cap {cap} — \
-             reduce the runtime's retained state or shorten batches",
-            blob.len(),
-        )));
-    }
+    check_state_size(store, blob)?;
 
     store
         .save_checkpoint(
@@ -93,6 +84,25 @@ pub async fn save_processor_state(
             schema_id,
         )
         .await
+}
+
+/// Refuse a non-empty state `blob` at or above `store`'s checkpoint cap, so a
+/// caller can find out before it writes anything else.
+pub(crate) fn check_state_size(
+    store: &(impl CheckpointStore + ?Sized),
+    blob: &[u8],
+) -> SaciResult<()> {
+    use crate::SaciError;
+
+    let cap = store.max_checkpoint_bytes();
+    if !blob.is_empty() && blob.len() >= cap {
+        return Err(SaciError::configuration(format!(
+            "processor state blob size {} bytes exceeds the store cap {cap} — \
+             reduce the runtime's retained state or shorten batches",
+            blob.len(),
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

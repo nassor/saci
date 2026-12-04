@@ -22,7 +22,7 @@
 //! Every multi-node propose is wrapped in
 //! `tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, …)`. If the leader is unreachable
 //! and the timeout fires, the call returns the retryable
-//! `SaciError::generic("cluster propose timeout (30s)")`.
+//! `SaciError::distributed("cluster propose timeout (30s)")`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,11 +37,17 @@ use crate::SaciError;
 use crate::SaciResult;
 use crate::distributed::checkpoint::{Checkpoint, CheckpointStore};
 use crate::distributed::consensus::state_machine::{
-    apply as sm_apply, find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id,
-    find_first_pending_batch, read_checkpoint as sm_read_checkpoint,
+    MasterBatchRecord, apply as sm_apply,
+    find_accumulator_chain_head as sm_find_accumulator_chain_head,
+    find_data_checkpoint_schema_id as sm_find_data_checkpoint_schema_id, find_first_pending_batch,
+    read_checkpoint as sm_read_checkpoint, read_master_batch as sm_read_master_batch,
+    read_poisoned_batches as sm_read_poisoned_batches,
+    read_rebalanced_width as sm_read_rebalanced_width,
 };
 use crate::distributed::consensus::types::{ConsensusCommand, ConsensusResponse};
-use crate::distributed::partition::{BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource};
+use crate::distributed::partition::{
+    BatchClaim, MAX_LOG_ENTRY_BYTES, PartitionSource, decode_master_batch_slice,
+};
 
 /// Read the current unix-millis wall-clock time on the **propose** path.
 ///
@@ -83,6 +89,24 @@ const DEFAULT_LEASE_TTL_MILLIS: u64 = 90_000; // 90 s
 /// leaves a comfortable margin.
 const CLUSTER_PROPOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a propose that outlasted [`CLUSTER_PROPOSE_TIMEOUT`] answers: the
+/// retryable [`SaciError::Distributed`], since the leader may only be gone
+/// and an election is due, and the runner retries that through it.
+fn propose_timeout_error() -> SaciError {
+    SaciError::distributed(format!(
+        "cluster propose timeout ({}s)",
+        CLUSTER_PROPOSE_TIMEOUT.as_secs()
+    ))
+}
+
+/// Await `propose` for at most [`CLUSTER_PROPOSE_TIMEOUT`].
+#[cfg(feature = "distributed-raft")]
+async fn within_propose_timeout<T>(propose: impl Future<Output = SaciResult<T>>) -> SaciResult<T> {
+    tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, propose)
+        .await
+        .map_err(|_| propose_timeout_error())?
+}
+
 /// Internal storage for the single-node variant.
 ///
 /// Owns the redb `Database`. Mutations are applied directly to `db` unless a
@@ -106,12 +130,7 @@ impl SingleNodeStore {
                 .map_err(|_| SaciError::generic("Raft proposal channel closed"))?;
             tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, resp_rx)
                 .await
-                .map_err(|_| {
-                    SaciError::generic(format!(
-                        "cluster propose timeout ({}s)",
-                        CLUSTER_PROPOSE_TIMEOUT.as_secs()
-                    ))
-                })?
+                .map_err(|_| propose_timeout_error())?
                 .map_err(|_| SaciError::generic("Raft response channel closed"))
         } else {
             let db = Arc::clone(&self.db);
@@ -145,6 +164,30 @@ impl SingleNodeStore {
             .await
             .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
     }
+
+    async fn load_master_batch_record(
+        &self,
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || sm_read_master_batch(&db, batch_id))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || sm_read_rebalanced_width(&db))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || sm_find_accumulator_chain_head(&db, instance_id))
+            .await
+            .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
 }
 
 /// Internal storage for the multi-node (Raft) variant.
@@ -164,14 +207,7 @@ pub struct MultiNodeStore {
 #[cfg(feature = "distributed-raft")]
 impl MultiNodeStore {
     async fn propose(&self, command: ConsensusCommand) -> SaciResult<ConsensusResponse> {
-        tokio::time::timeout(CLUSTER_PROPOSE_TIMEOUT, self.handle.propose(command))
-            .await
-            .map_err(|_| {
-                SaciError::generic(format!(
-                    "cluster propose timeout ({}s)",
-                    CLUSTER_PROPOSE_TIMEOUT.as_secs()
-                ))
-            })?
+        within_propose_timeout(self.handle.propose(command)).await
     }
 
     async fn scan_pending(&self) -> SaciResult<Option<(u64, (u32, u32))>> {
@@ -209,6 +245,45 @@ impl MultiNodeStore {
                 .lock()
                 .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
             sm_find_data_checkpoint_schema_id(&db)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn load_master_batch_record(
+        &self,
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            sm_read_master_batch(&db, batch_id)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            sm_read_rebalanced_width(&db)
+        })
+        .await
+        .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        let db = Arc::clone(&self.read_db);
+        tokio::task::spawn_blocking(move || {
+            let db = db
+                .lock()
+                .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+            sm_find_accumulator_chain_head(&db, instance_id)
         })
         .await
         .map_err(|e| SaciError::generic(format!("spawn_blocking: {e}")))?
@@ -323,9 +398,9 @@ impl RedbSharedStore {
         ipc_bytes: Vec<u8>,
         total_rows: u32,
     ) -> SaciResult<()> {
-        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
             return Err(SaciError::generic(format!(
-                "register_master_batch: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES ({}). \
+                "register_master_batch: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES ({}). \
                  Split the batch before proposing.",
                 ipc_bytes.len(),
                 MAX_LOG_ENTRY_BYTES
@@ -374,6 +449,85 @@ impl RedbSharedStore {
         }
     }
 
+    /// Deterministically rebalance partition claims and persisted
+    /// [`WindowAccumulator`](crate::windows::WindowAccumulator) checkpoints
+    /// across `0..new_num_instances` when cluster membership changes.
+    ///
+    /// Releases all `Claimed` ranges owned by `removed_instance_ids` back to
+    /// `Pending`, re-shards accumulator rows by
+    /// `key_hash.rem_euclid(new_num_instances)` and, when accumulators were
+    /// re-sharded, fences every other live claim's accumulator save. Records
+    /// `new_num_instances` as the [rebalanced width](Self::rebalanced_width).
+    /// Returns `(released_claims, rebalanced_accumulators)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Configuration`] when the state machine refuses the
+    /// rebalance, as it does when a merged shard would reach the checkpoint
+    /// cap; [`SaciError::Distributed`] when the cluster has no leader to
+    /// propose to; and any other error the propose returns.
+    pub async fn rebalance_partitions(
+        &self,
+        new_num_instances: u32,
+        removed_instance_ids: Vec<Uuid>,
+    ) -> SaciResult<(u32, u32)> {
+        let cmd = ConsensusCommand::RebalancePartitions {
+            new_num_instances: new_num_instances.max(1),
+            removed_instance_ids,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::PartitionsRebalanced {
+                released_claims,
+                rebalanced_accumulators,
+            } => Ok((released_claims, rebalanced_accumulators)),
+            ConsensusResponse::Error { message } => Err(SaciError::configuration(format!(
+                "rebalance_partitions: {message}"
+            ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "rebalance_partitions: the cluster has no leader",
+            )),
+            other => Err(SaciError::generic(format!(
+                "rebalance_partitions unexpected response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Partition width of the last applied rebalance, read from this node's
+    /// replica, or `Ok(None)` when no rebalance was applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local replica cannot be read.
+    pub async fn rebalanced_width(&self) -> SaciResult<Option<u32>> {
+        match self {
+            Self::SingleNode(s) => s.rebalanced_width().await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.rebalanced_width().await,
+        }
+    }
+
+    /// The batch ids `PoisonBatch` disqualified, read from this node's replica,
+    /// in ascending order. One short blocking read of a metadata key, so a
+    /// synchronous caller can take it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local replica cannot be read.
+    pub fn poisoned_batches(&self) -> SaciResult<Vec<u64>> {
+        match self {
+            Self::SingleNode(s) => sm_read_poisoned_batches(&s.db),
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => {
+                let db = m
+                    .read_db
+                    .lock()
+                    .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+                sm_read_poisoned_batches(&db)
+            }
+        }
+    }
+
     /// Lease, in milliseconds, that this store grants a claim it hands out.
     ///
     /// Set by [`with_lease_ttl_millis`](Self::with_lease_ttl_millis), otherwise
@@ -411,6 +565,17 @@ impl RedbSharedStore {
             Self::SingleNode(s) => s.load_checkpoint_record(claim_id, stage_idx).await,
             #[cfg(feature = "distributed-raft")]
             Self::MultiNode(m) => m.load_checkpoint_record(claim_id, stage_idx).await,
+        }
+    }
+
+    async fn load_master_batch_record(
+        &self,
+        batch_id: u64,
+    ) -> SaciResult<Option<MasterBatchRecord>> {
+        match self {
+            Self::SingleNode(s) => s.load_master_batch_record(batch_id).await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.load_master_batch_record(batch_id).await,
         }
     }
 }
@@ -477,6 +642,11 @@ impl PartitionSource for RedbSharedStore {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    // A lagging replica offered a batch the leader has
+                    // poisoned; the runner idles and asks again.
+                    if message.ends_with("is poisoned") {
+                        return Ok(None);
+                    }
                     return Err(SaciError::generic(format!(
                         "claim_next_batch hard failure: {message}"
                     )));
@@ -506,6 +676,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => {
                 Err(SaciError::generic(format!("renew_claim failed: {message}")))
             }
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "renew_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "renew_claim unexpected response: {other:?}"
             ))),
@@ -524,6 +697,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => {
                 Err(SaciError::generic(format!("ack_claim failed: {message}")))
             }
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "ack_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "ack_claim unexpected response: {other:?}"
             ))),
@@ -542,6 +718,9 @@ impl PartitionSource for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "release_claim failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "release_claim: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "release_claim unexpected response: {other:?}"
             ))),
@@ -550,6 +729,45 @@ impl PartitionSource for RedbSharedStore {
 
     async fn reclaim_expired(&self, now_millis: u64) -> SaciResult<u32> {
         self.propose_reclaim_expired(now_millis).await
+    }
+
+    async fn poison_batch(&self, batch_id: u64) -> SaciResult<()> {
+        let cmd = ConsensusCommand::PoisonBatch {
+            batch_id,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::BatchPoisoned { .. } => Ok(()),
+            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+                "poison_batch failed: {message}"
+            ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "poison_batch: the cluster has no leader",
+            )),
+            other => Err(SaciError::generic(format!(
+                "poison_batch unexpected response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Reads the master batch from this node's own replica: `scan_pending` found
+    /// it there before the claim was proposed, so it is present.
+    async fn load_claimed_batch(
+        &self,
+        claim: &BatchClaim,
+    ) -> SaciResult<Option<arrow_array::RecordBatch>> {
+        let Some(batch) = self.load_master_batch_record(claim.batch_id).await? else {
+            return Err(SaciError::store(format!(
+                "master batch {} not found on this replica",
+                claim.batch_id
+            )));
+        };
+        decode_master_batch_slice(
+            &batch.component,
+            &batch.ipc_bytes,
+            claim.row_range.start,
+            claim.row_range.end,
+        )
     }
 }
 
@@ -562,9 +780,9 @@ impl CheckpointStore for RedbSharedStore {
         ipc_bytes: Vec<u8>,
         schema_id: u32,
     ) -> SaciResult<()> {
-        if ipc_bytes.len() > MAX_LOG_ENTRY_BYTES {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
             return Err(SaciError::generic(format!(
-                "save_checkpoint: ipc_bytes ({} bytes) > MAX_LOG_ENTRY_BYTES. Split per component.",
+                "save_checkpoint: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES. Split per component.",
                 ipc_bytes.len()
             )));
         }
@@ -580,8 +798,49 @@ impl CheckpointStore for RedbSharedStore {
             ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
                 "save_checkpoint failed: {message}"
             ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "save_checkpoint: the cluster has no leader",
+            )),
             other => Err(SaciError::generic(format!(
                 "save_checkpoint unexpected response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Proposes one `SaveAccumulator` command, so the new checkpoint, the
+    /// superseded one and the consumed shard change in a single apply.
+    async fn save_accumulator_checkpoint(
+        &self,
+        claim_id: Uuid,
+        ipc_bytes: Vec<u8>,
+        schema_id: u32,
+        supersedes: Option<Uuid>,
+        consumed_shard: Option<crate::distributed::checkpoint::ConsumedShard>,
+    ) -> SaciResult<()> {
+        if ipc_bytes.len() >= MAX_LOG_ENTRY_BYTES {
+            return Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint: ipc_bytes ({} bytes) >= MAX_LOG_ENTRY_BYTES",
+                ipc_bytes.len()
+            )));
+        }
+        let cmd = ConsensusCommand::SaveAccumulator {
+            claim_id,
+            ipc_bytes,
+            schema_id,
+            supersedes,
+            consumed_shard,
+            now_at_propose: propose_now_millis(),
+        };
+        match self.propose(cmd).await? {
+            ConsensusResponse::CheckpointWritten { .. } => Ok(()),
+            ConsensusResponse::Error { message } => Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint failed: {message}"
+            ))),
+            ConsensusResponse::NoBatchAvailable => Err(SaciError::distributed(
+                "save_accumulator_checkpoint: the cluster has no leader",
+            )),
+            other => Err(SaciError::generic(format!(
+                "save_accumulator_checkpoint unexpected response: {other:?}"
             ))),
         }
     }
@@ -610,6 +869,16 @@ impl CheckpointStore for RedbSharedStore {
             Self::MultiNode(m) => m.persisted_schema_id().await,
         }
     }
+
+    /// Newest accumulator checkpoint `instance_id` saved, read from this
+    /// node's replica.
+    async fn accumulator_chain_head(&self, instance_id: Uuid) -> SaciResult<Option<Uuid>> {
+        match self {
+            Self::SingleNode(s) => s.accumulator_chain_head(instance_id).await,
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => m.accumulator_chain_head(instance_id).await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,6 +894,20 @@ mod tests {
 
     fn make_store(path: &Path) -> RedbSharedStore {
         RedbSharedStore::single_node(path).expect("single_node store")
+    }
+
+    /// A propose that outlasts the cluster timeout is the retryable
+    /// distributed error the runner retries through an election, not a
+    /// generic refusal that releases and counts the claim.
+    #[cfg(feature = "distributed-raft")]
+    #[tokio::test(start_paused = true)]
+    async fn a_propose_that_times_out_is_retryable() {
+        let err = within_propose_timeout(std::future::pending::<SaciResult<()>>())
+            .await
+            .expect_err("a pending propose times out");
+        assert!(matches!(err, SaciError::Distributed(_)), "{err:?}");
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("cluster propose timeout (30s)"));
     }
 
     /// Extract the `Arc<Database>` from a `SingleNode` store for test seeding.
@@ -774,15 +1057,17 @@ mod tests {
         let path = temp_path();
         let store = make_store(&path);
 
-        // Exactly MAX_LOG_ENTRY_BYTES is allowed; one byte over is rejected.
-        let big_ipc = vec![0u8; MAX_LOG_ENTRY_BYTES + 1];
-        let result = store
-            .register_master_batch(0, "x".to_string(), 1, big_ipc, 1)
-            .await;
-        assert!(
-            result.is_err(),
-            "should reject payload > MAX_LOG_ENTRY_BYTES"
-        );
+        // Exactly MAX_LOG_ENTRY_BYTES and one byte over are both rejected.
+        for len in [MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_BYTES + 1] {
+            let big_ipc = vec![0u8; len];
+            let result = store
+                .register_master_batch(0, "x".to_string(), 1, big_ipc, 1)
+                .await;
+            assert!(
+                result.is_err(),
+                "should reject payload of {len} bytes (>= MAX_LOG_ENTRY_BYTES)"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -794,13 +1079,15 @@ mod tests {
         let instance = Uuid::now_v7();
         let claim = store.claim_next_batch(instance).await.unwrap().unwrap();
 
-        // One byte over the limit must be rejected.
-        let big = vec![0u8; MAX_LOG_ENTRY_BYTES + 1];
-        let result = store.save_checkpoint(claim.claim_id, 0, big, 1).await;
-        assert!(
-            result.is_err(),
-            "should reject checkpoint > MAX_LOG_ENTRY_BYTES"
-        );
+        // Exactly MAX_LOG_ENTRY_BYTES and one byte over must both be rejected.
+        for len in [MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_BYTES + 1] {
+            let big = vec![0u8; len];
+            let result = store.save_checkpoint(claim.claim_id, 0, big, 1).await;
+            assert!(
+                result.is_err(),
+                "should reject checkpoint of {len} bytes (>= MAX_LOG_ENTRY_BYTES)"
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 

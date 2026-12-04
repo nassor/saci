@@ -1,13 +1,14 @@
 //! Stream deduplication operator (`DeduplicateSystem`) with optional
 //! cross-batch state, event-time TTL expiration, and bounded key capacity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::Schema;
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
+use fnv::FnvHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::component::Component;
@@ -16,7 +17,8 @@ use crate::error::{SaciError, SaciResult};
 use crate::sdk::State;
 use crate::system::{System, SystemMeta};
 
-use super::hash::compute_row_keys;
+use super::hash::intern_row_keys;
+use super::state::{StateRow, row_mut};
 use super::time::to_ms_array;
 
 /// Which duplicate row to retain when multiple rows share a key within one
@@ -30,18 +32,186 @@ pub enum KeepPolicy {
     Last,
 }
 
-/// Checkpointable cross-batch state for [`DeduplicateSystem`].
+/// The keys a deduplicator has seen, with the structures that make each way of
+/// forgetting one cost `O(log n)`: by key for lookup, by insertion order for
+/// capacity, by timestamp for the TTL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SeenKeys {
+    by_key: FnvHashMap<Arc<str>, u64>,
+    /// Insertion sequence to `(key, timestamp)`, oldest first.
+    order: BTreeMap<u64, (Arc<str>, i64)>,
+    /// `(timestamp, sequence)`, so the expired entries are a prefix.
+    by_ts: BTreeSet<(i64, u64)>,
+    next_seq: u64,
+}
+
+impl SeenKeys {
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn ts_of(&self, key: &str) -> Option<i64> {
+        self.by_key.get(key).map(|seq| self.order[seq].1)
+    }
+
+    /// Remember `key` at `ts`, newest in the insertion order. The key must not
+    /// be present.
+    fn insert(&mut self, key: &str, ts: i64) {
+        let key: Arc<str> = Arc::from(key);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.by_ts.insert((ts, seq));
+        self.order.insert(seq, (Arc::clone(&key), ts));
+        self.by_key.insert(key, seq);
+    }
+
+    /// Move the timestamp of a present `key` forward to `ts`.
+    fn bump(&mut self, key: &str, ts: i64) {
+        let Some(&seq) = self.by_key.get(key) else {
+            return;
+        };
+        if let Some(entry) = self.order.get_mut(&seq)
+            && ts > entry.1
+        {
+            self.by_ts.remove(&(entry.1, seq));
+            entry.1 = ts;
+            self.by_ts.insert((ts, seq));
+        }
+    }
+
+    /// Forget every key last seen before `cutoff`.
+    fn expire_before(&mut self, cutoff: i64) {
+        while let Some(&(ts, seq)) = self.by_ts.first() {
+            if ts >= cutoff {
+                break;
+            }
+            self.by_ts.pop_first();
+            if let Some((key, _)) = self.order.remove(&seq) {
+                self.by_key.remove(&key);
+            }
+        }
+    }
+
+    /// Forget the key inserted longest ago.
+    fn pop_oldest(&mut self) {
+        if let Some((seq, (key, ts))) = self.order.pop_first() {
+            self.by_ts.remove(&(ts, seq));
+            self.by_key.remove(&key);
+        }
+    }
+}
+
+/// Checkpointable cross-batch state for [`DeduplicateSystem`], one row per
+/// operator instance.
 ///
-/// Declare `.state::<DeduplicateState>()` on a [`Pipeline`](crate::Pipeline) to
-/// persist seen keys across WASM/plugin/service batch boundaries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Declare `.live_state::<DeduplicateState>()` on a [`Pipeline`](crate::Pipeline)
+/// to keep the seen keys in memory across batches inside a host, or
+/// `.state::<DeduplicateState>()` to persist them across WASM/plugin/service
+/// batch boundaries. Each system owns the row whose `operator` equals its
+/// [`state_id`](DeduplicateSystem::state_id).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "DeduplicateWire")]
 pub struct DeduplicateState {
+    /// The state id of the system this row belongs to.
+    pub operator: String,
     /// Monotonic event-time watermark observed across batches (`i64::MIN` when unset).
     pub watermark_ms: i64,
-    /// Active seen keys in insertion order.
-    pub keys: Vec<String>,
-    /// Timestamp (ms) associated with each entry in `keys`.
-    pub timestamps_ms: Vec<i64>,
+    seen: SeenKeys,
+}
+
+impl Default for DeduplicateState {
+    fn default() -> Self {
+        Self {
+            operator: String::new(),
+            watermark_ms: i64::MIN,
+            seen: SeenKeys::default(),
+        }
+    }
+}
+
+impl DeduplicateState {
+    /// Number of keys currently remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// `true` when no key is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.len() == 0
+    }
+}
+
+impl StateRow for DeduplicateState {
+    fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    fn set_operator(&mut self, id: &str) {
+        id.clone_into(&mut self.operator);
+    }
+}
+
+/// The checkpoint form: keys and their timestamps in insertion order.
+#[derive(Serialize)]
+struct DeduplicateWireRef<'a> {
+    operator: &'a str,
+    watermark_ms: i64,
+    keys: Vec<&'a str>,
+    timestamps_ms: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct DeduplicateWire {
+    operator: String,
+    watermark_ms: i64,
+    keys: Vec<String>,
+    timestamps_ms: Vec<i64>,
+}
+
+impl Serialize for DeduplicateState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (keys, timestamps_ms) = self
+            .seen
+            .order
+            .values()
+            .map(|(key, ts)| (&**key, *ts))
+            .unzip();
+        DeduplicateWireRef {
+            operator: &self.operator,
+            watermark_ms: self.watermark_ms,
+            keys,
+            timestamps_ms,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<DeduplicateWire> for DeduplicateState {
+    type Error = String;
+
+    fn try_from(wire: DeduplicateWire) -> Result<Self, String> {
+        if wire.keys.len() != wire.timestamps_ms.len() {
+            return Err(format!(
+                "DeduplicateState: {} keys but {} timestamps",
+                wire.keys.len(),
+                wire.timestamps_ms.len()
+            ));
+        }
+        let mut seen = SeenKeys::default();
+        for (key, ts) in wire.keys.iter().zip(wire.timestamps_ms) {
+            if seen.by_key.contains_key(key.as_str()) {
+                return Err(format!("DeduplicateState: key {key:?} appears twice"));
+            }
+            seen.insert(key, ts);
+        }
+        Ok(Self {
+            operator: wire.operator,
+            watermark_ms: wire.watermark_ms,
+            seen,
+        })
+    }
 }
 
 impl Component for DeduplicateState {
@@ -51,11 +221,12 @@ impl Component for DeduplicateState {
 
     fn schema() -> Arc<Schema> {
         use serde_arrow::schema::{SchemaLike as _, TracingOptions};
-        let sample = DeduplicateState {
+        let mut sample = DeduplicateState {
+            operator: "x".to_string(),
             watermark_ms: 0,
-            keys: vec!["k".to_string()],
-            timestamps_ms: vec![0],
+            ..Self::default()
         };
+        sample.seen.insert("k", 0);
         let fields =
             Vec::<arrow_schema::FieldRef>::from_samples(&[sample], TracingOptions::default())
                 .expect("DeduplicateState schema traces from sample");
@@ -69,6 +240,11 @@ impl Component for DeduplicateState {
 /// Supports both in-batch stateless deduplication (`stateful(false)`) and
 /// cross-batch stateful deduplication (`stateful(true)`, default) with optional
 /// event-time TTL (`ttl_ms`) and bounded capacity (`max_keys`).
+///
+/// Two deduplicators in one pipeline keep separate keys: each owns the
+/// [`DeduplicateState`] row named by its [`state_id`](Self::state_id), which
+/// defaults to `deduplicate:{source}>{target}:{key fields}`. Two systems that
+/// share all of those need an explicit id.
 #[derive(Debug)]
 pub struct DeduplicateSystem {
     source_component: &'static str,
@@ -79,6 +255,7 @@ pub struct DeduplicateSystem {
     ttl_ms: Option<i64>,
     max_keys: usize,
     stateful: bool,
+    state_id: String,
     fallback_state: Mutex<DeduplicateState>,
 }
 
@@ -97,6 +274,7 @@ impl Clone for DeduplicateSystem {
             ttl_ms: self.ttl_ms,
             max_keys: self.max_keys,
             stateful: self.stateful,
+            state_id: self.state_id.clone(),
             fallback_state: Mutex::new(guard.clone()),
         }
     }
@@ -127,6 +305,10 @@ impl DeduplicateSystem {
                 "DeduplicateSystem requires at least one key field",
             ));
         }
+        let state_id = format!(
+            "deduplicate:{source_component}>{target_component}:{}",
+            key_fields.join(",")
+        );
         Ok(Self {
             source_component: intern_component_name(source_component),
             target_component: intern_component_name(target_component),
@@ -136,11 +318,8 @@ impl DeduplicateSystem {
             ttl_ms: None,
             max_keys: 100_000,
             stateful: true,
-            fallback_state: Mutex::new(DeduplicateState {
-                watermark_ms: i64::MIN,
-                keys: Vec::new(),
-                timestamps_ms: Vec::new(),
-            }),
+            state_id,
+            fallback_state: Mutex::new(DeduplicateState::default()),
         })
     }
 
@@ -187,21 +366,26 @@ impl DeduplicateSystem {
         self
     }
 
-    /// Deduplicate a single `batch` without cross-batch state (`DISTINCT`).
-    pub fn deduplicate_batch_stateless(&self, batch: &RecordBatch) -> SaciResult<RecordBatch> {
-        let mut empty = DeduplicateState {
-            watermark_ms: i64::MIN,
-            keys: Vec::new(),
-            timestamps_ms: Vec::new(),
-        };
-        self.deduplicate_with_state(batch, &mut empty, false)
+    /// Name the [`DeduplicateState`] row this system owns, replacing the
+    /// default `deduplicate:{source}>{target}:{key fields}`.
+    pub fn state_id(mut self, id: impl Into<String>) -> Self {
+        self.state_id = id.into();
+        self
     }
 
-    fn deduplicate_with_state(
+    /// Deduplicate a single `batch` without cross-batch state (`DISTINCT`).
+    pub fn deduplicate_batch_stateless(&self, batch: &RecordBatch) -> SaciResult<RecordBatch> {
+        self.deduplicate_batch(batch, None)
+    }
+
+    /// Deduplicate `batch`, against and then into `state` when given.
+    ///
+    /// Everything that can fail runs first: the state is changed only once the
+    /// output batch exists, so an error leaves it as it was.
+    fn deduplicate_batch(
         &self,
         batch: &RecordBatch,
-        state: &mut DeduplicateState,
-        persist_state: bool,
+        state: Option<&mut DeduplicateState>,
     ) -> SaciResult<RecordBatch> {
         let n = batch.num_rows();
         if n == 0 {
@@ -219,23 +403,15 @@ impl DeduplicateSystem {
                 Ok(batch.column(idx))
             })
             .collect();
-        let key_cols = key_cols?;
-        let row_keys = compute_row_keys(&key_cols)?;
+        let row_keys = intern_row_keys(&key_cols?, None)?;
+        let ids = &row_keys.ids;
+        let n_keys = row_keys.keys.len();
 
-        // Evict keys already expired as of the incoming watermark (before processing this batch's rows).
-        if persist_state && let (Some(ttl), true) = (self.ttl_ms, state.watermark_ms != i64::MIN) {
-            let cutoff = state.watermark_ms.saturating_sub(ttl);
-            let mut next_keys = Vec::with_capacity(state.keys.len());
-            let mut next_ts = Vec::with_capacity(state.timestamps_ms.len());
-            for (k, ts) in state.keys.drain(..).zip(state.timestamps_ms.drain(..)) {
-                if ts >= cutoff {
-                    next_keys.push(k);
-                    next_ts.push(ts);
-                }
-            }
-            state.keys = next_keys;
-            state.timestamps_ms = next_ts;
-        }
+        let Some(state) = state else {
+            let mask = self.stateless_mask(ids, n_keys);
+            return filter_record_batch(batch, &mask)
+                .map_err(|e| SaciError::generic(format!("DeduplicateSystem filter error: {e}")));
+        };
 
         let row_ts: Vec<Option<i64>> = if let Some(tf) = &self.time_field {
             let idx = batch
@@ -250,101 +426,106 @@ impl DeduplicateSystem {
             vec![None; n]
         };
 
-        let seen_idx: HashMap<&str, usize> = if persist_state {
-            state
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(idx, k)| (k.as_str(), idx))
-                .collect()
-        } else {
-            HashMap::new()
+        // Read phase. A remembered key counts as present only while its
+        // timestamp is inside the TTL measured from the incoming watermark.
+        let cutoff_pre = match self.ttl_ms {
+            Some(ttl) if state.watermark_ms != i64::MIN => {
+                Some(state.watermark_ms.saturating_sub(ttl))
+            }
+            _ => None,
         };
+        let stored: Vec<Option<i64>> = row_keys
+            .keys
+            .iter()
+            .map(|key| {
+                state
+                    .seen
+                    .ts_of(key)
+                    .filter(|&ts| cutoff_pre.is_none_or(|cutoff| ts >= cutoff))
+            })
+            .collect();
 
         let mut keep_mask = vec![false; n];
+        // Per key: the newest row timestamp past a present key's own, and the
+        // row a new key is kept at (first or last of its rows).
+        let mut bump = vec![i64::MIN; n_keys];
+        let mut kept_row = vec![u32::MAX; n_keys];
+        for (row, &id) in ids.iter().enumerate() {
+            let id = id as usize;
+            if let Some(old) = stored[id] {
+                if let Some(ts) = row_ts[row]
+                    && ts > old
+                    && ts > bump[id]
+                {
+                    bump[id] = ts;
+                }
+            } else if self.keep == KeepPolicy::Last || kept_row[id] == u32::MAX {
+                kept_row[id] = row as u32;
+            }
+        }
+        for &row in &kept_row {
+            if row != u32::MAX {
+                keep_mask[row as usize] = true;
+            }
+        }
+
+        let mut watermark = state.watermark_ms;
+        if self.time_field.is_some() {
+            for ts in row_ts.iter().flatten() {
+                watermark = watermark.max(*ts);
+            }
+        }
+        let fresh: Vec<(u32, Option<i64>)> = (0..n)
+            .filter(|&row| keep_mask[row])
+            .map(|row| (ids[row], row_ts[row]))
+            .collect();
+
+        let out = filter_record_batch(batch, &BooleanArray::from(keep_mask))
+            .map_err(|e| SaciError::generic(format!("DeduplicateSystem filter error: {e}")))?;
+
+        // Commit phase, nothing below can fail.
+        if let Some(cutoff) = cutoff_pre {
+            state.seen.expire_before(cutoff);
+        }
+        for (id, &ts) in bump.iter().enumerate() {
+            if ts != i64::MIN {
+                state.seen.bump(&row_keys.keys[id], ts);
+            }
+        }
+        state.watermark_ms = watermark;
+        let fallback_ts = if watermark == i64::MIN { 0 } else { watermark };
+        for (id, ts) in fresh {
+            state
+                .seen
+                .insert(&row_keys.keys[id as usize], ts.unwrap_or(fallback_ts));
+        }
+        if self.time_field.is_some()
+            && let Some(ttl) = self.ttl_ms
+            && watermark != i64::MIN
+        {
+            state.seen.expire_before(watermark.saturating_sub(ttl));
+        }
+        while state.seen.len() > self.max_keys {
+            state.seen.pop_oldest();
+        }
+
+        Ok(out)
+    }
+
+    /// The rows a stateless pass keeps: the first (or last) row of each key.
+    fn stateless_mask(&self, ids: &[u32], n_keys: usize) -> BooleanArray {
+        let mut mask = vec![false; ids.len()];
+        let mut done = vec![false; n_keys];
+        let mut visit = |row: usize| {
+            if !std::mem::replace(&mut done[ids[row] as usize], true) {
+                mask[row] = true;
+            }
+        };
         match self.keep {
-            KeepPolicy::First => {
-                let mut batch_seen = HashSet::with_capacity(n);
-                for (i, (_h, key)) in row_keys.iter().enumerate() {
-                    if let Some(&pos) = seen_idx.get(key.as_str()) {
-                        if persist_state
-                            && let Some(ts) = row_ts[i]
-                            && ts > state.timestamps_ms[pos]
-                        {
-                            state.timestamps_ms[pos] = ts;
-                        }
-                    } else if batch_seen.insert(key.as_str()) {
-                        keep_mask[i] = true;
-                    }
-                }
-            }
-            KeepPolicy::Last => {
-                let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
-                for (i, (_h, key)) in row_keys.iter().enumerate() {
-                    if let Some(&pos) = seen_idx.get(key.as_str()) {
-                        if persist_state
-                            && let Some(ts) = row_ts[i]
-                            && ts > state.timestamps_ms[pos]
-                        {
-                            state.timestamps_ms[pos] = ts;
-                        }
-                    } else {
-                        last_idx.insert(key.as_str(), i);
-                    }
-                }
-                for idx in last_idx.into_values() {
-                    keep_mask[idx] = true;
-                }
-            }
+            KeepPolicy::First => (0..ids.len()).for_each(&mut visit),
+            KeepPolicy::Last => (0..ids.len()).rev().for_each(&mut visit),
         }
-        drop(seen_idx);
-
-        if persist_state {
-            if self.time_field.is_some() {
-                for ts in row_ts.iter().copied().flatten() {
-                    if ts > state.watermark_ms {
-                        state.watermark_ms = ts;
-                    }
-                }
-            }
-            let fallback_ts = if state.watermark_ms == i64::MIN {
-                0
-            } else {
-                state.watermark_ms
-            };
-            for (i, ((_h, key), ts)) in row_keys.into_iter().zip(row_ts.iter().copied()).enumerate()
-            {
-                if keep_mask[i] {
-                    state.keys.push(key);
-                    state.timestamps_ms.push(ts.unwrap_or(fallback_ts));
-                }
-            }
-            if self.time_field.is_some()
-                && let Some(ttl) = self.ttl_ms
-                && state.watermark_ms != i64::MIN
-            {
-                let cutoff = state.watermark_ms.saturating_sub(ttl);
-                let mut next_keys = Vec::with_capacity(state.keys.len());
-                let mut next_ts = Vec::with_capacity(state.timestamps_ms.len());
-                for (k, ts) in state.keys.drain(..).zip(state.timestamps_ms.drain(..)) {
-                    if ts >= cutoff {
-                        next_keys.push(k);
-                        next_ts.push(ts);
-                    }
-                }
-                state.keys = next_keys;
-                state.timestamps_ms = next_ts;
-            }
-            if state.keys.len() > self.max_keys {
-                let excess = state.keys.len() - self.max_keys;
-                state.keys.drain(0..excess);
-                state.timestamps_ms.drain(0..excess);
-            }
-        }
-
-        let mask = BooleanArray::from(keep_mask);
-        filter_record_batch(batch, &mask)
-            .map_err(|e| SaciError::generic(format!("DeduplicateSystem filter error: {e}")))
+        BooleanArray::from(mask)
     }
 
     fn run_impl(&self, data: &mut Dataset) -> SaciResult<()> {
@@ -352,20 +533,14 @@ impl DeduplicateSystem {
         let out_batch = if !self.stateful {
             self.deduplicate_batch_stateless(&input)?
         } else if let Some(state_res) = data.get_resource_mut::<State<DeduplicateState>>() {
-            if state_res.rows.is_empty() {
-                state_res.rows.push(DeduplicateState {
-                    watermark_ms: i64::MIN,
-                    keys: Vec::new(),
-                    timestamps_ms: Vec::new(),
-                });
-            }
-            self.deduplicate_with_state(&input, &mut state_res.rows[0], true)?
+            let row = row_mut(&mut state_res.rows, &self.state_id);
+            self.deduplicate_batch(&input, Some(row))?
         } else {
             let mut guard = self
                 .fallback_state
                 .lock()
                 .map_err(|_| SaciError::generic("DeduplicateSystem fallback state poisoned"))?;
-            self.deduplicate_with_state(&input, &mut guard, true)?
+            self.deduplicate_batch(&input, Some(&mut guard))?
         };
 
         data.put_batch_named(self.target_component, out_batch)
@@ -464,6 +639,7 @@ mod tests {
         assert_eq!(b3.num_rows(), 1);
     }
 
+    #[cfg(feature = "engine")]
     fn nullable_event_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, false),
@@ -550,5 +726,105 @@ mod tests {
             .unwrap();
         let _ = p3.run_batch(&mut ds3, Some(&blob2)).await.unwrap();
         assert_eq!(ds3.batch_named("Event").unwrap().num_rows(), 0);
+    }
+
+    /// The ids a stateful deduplicator leaves in `component` after one run over
+    /// `rows` on a dataset that keeps the system's own state between calls.
+    async fn run_ids(
+        sys: &DeduplicateSystem,
+        ds: &mut Dataset,
+        component: &str,
+        rows: &[(&str, i64, i64)],
+    ) -> Vec<String> {
+        ds.set_batch_named(component, make_events(rows)).unwrap();
+        sys.run(ds).await.unwrap();
+        let out = ds.batch_named(component).unwrap();
+        let ids = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        ids.iter().map(|v| v.unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn ttl_and_max_keys_semantics_unchanged() {
+        // FIFO trimming: capacity 2 keeps the two newest insertions.
+        let sys = DeduplicateSystem::in_place("Event", ["id"])
+            .unwrap()
+            .max_keys(2);
+        let mut ds = Dataset::new();
+        ds.register_schema("Event", event_schema()).unwrap();
+        let first = run_ids(
+            &sys,
+            &mut ds,
+            "Event",
+            &[("a", 1, 0), ("b", 2, 0), ("c", 3, 0)],
+        )
+        .await;
+        assert_eq!(first, ["a", "b", "c"], "all three are new in their batch");
+        // `a` was trimmed, `b` is still present, `c` is.
+        let second = run_ids(&sys, &mut ds, "Event", &[("a", 4, 0), ("b", 5, 0)]).await;
+        assert_eq!(second, ["a"]);
+        // Inserting `a` trimmed `b`, the oldest.
+        let third = run_ids(&sys, &mut ds, "Event", &[("b", 6, 0), ("c", 7, 0)]).await;
+        assert_eq!(third, ["b"]);
+
+        // Out-of-order event times: with ttl 100 and watermark 1000, `k2` at
+        // 500 is already past the cutoff when it is inserted, so it is not
+        // remembered, while `k1` at 1000 is.
+        let sys = DeduplicateSystem::in_place("Event", ["id"])
+            .unwrap()
+            .time_field("ts")
+            .ttl_ms(100);
+        let mut ds = Dataset::new();
+        ds.register_schema("Event", event_schema()).unwrap();
+        let first = run_ids(&sys, &mut ds, "Event", &[("k1", 1_000, 0), ("k2", 500, 0)]).await;
+        assert_eq!(first, ["k1", "k2"]);
+        let second = run_ids(
+            &sys,
+            &mut ds,
+            "Event",
+            &[("k1", 1_050, 0), ("k2", 1_000, 0)],
+        )
+        .await;
+        assert_eq!(second, ["k2"], "k1 is remembered, k2 was not");
+        // The duplicate `k1` at 1_050 advanced its timestamp, so it outlives
+        // a cutoff that the 1_000 insertion alone would not.
+        let third = run_ids(&sys, &mut ds, "Event", &[("k3", 1_140, 0)]).await;
+        assert_eq!(third, ["k3"]);
+        let fourth = run_ids(&sys, &mut ds, "Event", &[("k1", 1_150, 0)]).await;
+        assert!(
+            fourth.is_empty(),
+            "k1 at 1_050 is still within 100 of 1_140"
+        );
+    }
+
+    #[cfg(feature = "engine")]
+    #[tokio::test]
+    async fn two_dedup_instances_do_not_share_keys() {
+        use crate::pipeline::Pipeline;
+        use crate::runtime::PipelineRuntime;
+
+        let mut p = Pipeline::new("two_dedups").live_state::<DeduplicateState>();
+        p.data_mut()
+            .register_schema("Orders", event_schema())
+            .unwrap();
+        p.data_mut()
+            .register_schema("Payments", event_schema())
+            .unwrap();
+        p = p
+            .system(DeduplicateSystem::in_place("Orders", ["id"]).unwrap())
+            .system(DeduplicateSystem::in_place("Payments", ["id"]).unwrap());
+        let rt: Box<dyn PipelineRuntime> = Box::new(p);
+
+        let mut ds = rt.template_dataset();
+        ds.append_record_batch("Orders", make_events(&[("5", 1, 0)]))
+            .unwrap();
+        ds.append_record_batch("Payments", make_events(&[("5", 1, 0)]))
+            .unwrap();
+        rt.run_live(&mut ds).await.unwrap();
+        assert_eq!(ds.batch_named("Orders").unwrap().num_rows(), 1);
+        assert_eq!(ds.batch_named("Payments").unwrap().num_rows(), 1);
     }
 }

@@ -132,4 +132,29 @@ impl OffsetStore {
         })?;
         Ok(())
     }
+
+    /// Forget the committed cursor for `source`, so a source that starts again
+    /// begins where one that never ran would.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Generic`] when the offset table cannot be written.
+    pub(crate) async fn delete(
+        &self,
+        conn: &turso::Connection,
+        what: &str,
+        source: &str,
+    ) -> Result<(), SaciError> {
+        self.ensure(conn, what).await?;
+        let sql = format!("DELETE FROM {} WHERE source_name = ?1", self.table);
+        conn.execute(
+            &sql,
+            turso::params_from_iter([turso::Value::Text(source.to_string())]),
+        )
+        .await
+        .map_err(|e| {
+            SaciError::generic(format!("{what}: clearing offset row for '{source}': {e}"))
+        })?;
+        Ok(())
+    }
 }

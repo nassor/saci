@@ -175,6 +175,33 @@ impl OffsetStore {
             })?;
         Ok(())
     }
+
+    /// The statement [`delete`](Self::delete) runs.
+    fn delete_sql(&self) -> String {
+        format!("DELETE FROM {} WHERE source_name = $1", self.table)
+    }
+
+    /// Forget this source's offset, so the next start resolves its initial
+    /// position again. A missing offset table is already forgotten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Generic`] when the `DELETE` fails for any reason
+    /// other than the table not existing.
+    pub(crate) async fn delete(&self, client: &Client) -> Result<(), SaciError> {
+        match client
+            .execute(&self.delete_sql(), &[&self.source_name])
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(()),
+            Err(e) => Err(SaciError::generic(format!(
+                "PostgresSource: cannot clear offset table '{}': {}",
+                self.display,
+                pg_detail(&e)
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +222,21 @@ mod tests {
     fn an_injected_table_name_is_quoted_not_interpolated() {
         let store = OffsetStore::new("PostgresSource", "t\"; DROP TABLE x; --", "s", true).unwrap();
         assert_eq!(store.table, "\"public\".\"t\"\"; DROP TABLE x; --\"");
+    }
+
+    #[test]
+    fn delete_sql_is_quoted_and_binds_the_source_name() {
+        let store = OffsetStore::new("PostgresSource", "saci_offsets", "s", true).unwrap();
+        assert_eq!(
+            store.delete_sql(),
+            "DELETE FROM \"public\".\"saci_offsets\" WHERE source_name = $1"
+        );
+        let hostile =
+            OffsetStore::new("PostgresSource", "t\"; DROP TABLE x; --", "s", true).unwrap();
+        assert_eq!(
+            hostile.delete_sql(),
+            "DELETE FROM \"public\".\"t\"\"; DROP TABLE x; --\" WHERE source_name = $1"
+        );
     }
 
     #[test]

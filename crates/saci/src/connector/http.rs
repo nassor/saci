@@ -92,7 +92,7 @@ mod tls;
 
 pub use client::HttpVersion;
 pub use factory::{HttpConnector, HttpListenConnector};
-pub use listen::{HttpListenConfig, HttpListenSource, ServerTls};
+pub use listen::{HttpListenConfig, HttpListenSource};
 pub use sink::{ContentEncoding, HttpSink, HttpSinkConfig};
 pub use source::{
     BatchWindow, HttpClientConfig, HttpSource, HttpSourceConfig, Pagination, ReadMode,

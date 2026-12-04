@@ -51,8 +51,6 @@ pub struct ChannelSink {
     sent_rows: u64,
     /// Shared registry slot, cleared on drop so a stopped workflow can rebuild.
     slot: Option<Arc<ChannelSlot>>,
-    /// Generation of `slot` that produced `tx`.
-    generation: u64,
 }
 
 impl ChannelSink {
@@ -75,7 +73,6 @@ impl ChannelSink {
             queued: VecDeque::with_capacity(buffer.min(64)),
             sent_rows: 0,
             slot: None,
-            generation: 0,
         }
     }
 
@@ -84,7 +81,6 @@ impl ChannelSink {
         buffer: usize,
         tx: mpsc::Sender<RecordBatch>,
         slot: Arc<ChannelSlot>,
-        generation: u64,
     ) -> Self {
         Self {
             tx,
@@ -93,7 +89,6 @@ impl ChannelSink {
             queued: VecDeque::with_capacity(buffer.min(64)),
             sent_rows: 0,
             slot: Some(slot),
-            generation,
         }
     }
 
@@ -109,7 +104,7 @@ impl ChannelSink {
 impl Drop for ChannelSink {
     fn drop(&mut self) {
         if let Some(slot) = &self.slot {
-            slot.release_sink(self.generation);
+            slot.release_sink();
         }
     }
 }
@@ -122,13 +117,13 @@ impl Sink for ChannelSink {
 
     async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), SaciError> {
         if let Some(slot) = &self.slot
-            && slot.refresh_tx(&mut self.tx, &mut self.generation)
+            && slot.refresh_tx(&mut self.tx)
         {
             self.queued.clear();
         }
         if let Err(err) = self.tx.send(batch.clone()).await {
             if let Some(slot) = &self.slot
-                && slot.refresh_tx(&mut self.tx, &mut self.generation)
+                && slot.refresh_tx(&mut self.tx)
             {
                 self.queued.clear();
                 self.tx.send(err.0).await.map_err(|e| {

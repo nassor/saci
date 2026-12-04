@@ -33,7 +33,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::codec::{Codec, MessageShape};
 use crate::error::SaciError;
-use crate::io::{CorruptRecord, Source};
+use crate::io::{CorruptRecord, SeekOutcome, SeekTarget, Source};
 
 use crate::connector::kafka::admin::ensure_topics;
 use crate::connector::kafka::config::{KafkaSourceConfig, client_config};
@@ -659,12 +659,10 @@ impl KafkaSource {
         Ok(state.into_survivors())
     }
 
-    /// The cut this snapshot reads: every partition of every topic, from its
-    /// low watermark to its high watermark. An empty partition (low == high)
-    /// contributes nothing and is not an error; a topic with no partitions at
-    /// all is the unknown-topic case.
-    fn partition_cuts(&self) -> Result<Vec<PartitionCut>, SaciError> {
-        let mut cuts = Vec::new();
+    /// Every partition of every topic, as `(topic position, partition id)`.
+    /// A topic with no partitions at all is the unknown-topic case.
+    fn topic_partitions(&self) -> Result<Vec<(usize, i32)>, SaciError> {
+        let mut found = Vec::new();
         for (index, topic) in self.topics.iter().enumerate() {
             let metadata = self
                 .consumer
@@ -681,27 +679,141 @@ impl KafkaSource {
                 .map(|entry| entry.partitions())
                 .filter(|partitions| !partitions.is_empty())
                 .ok_or_else(|| self.unknown_topic_error())?;
-            for partition in partitions {
-                let (low, high) = self
-                    .consumer
-                    .fetch_watermarks(topic, partition.id(), BROKER_QUERY_TIMEOUT)
-                    .map_err(|e| {
-                        SaciError::generic(format!(
-                            "KafkaSource: cannot read watermarks for {topic}[{}]: {e}",
-                            partition.id()
-                        ))
-                    })?;
-                if low < high {
-                    cuts.push(PartitionCut {
-                        topic: index,
-                        partition: partition.id(),
-                        low,
-                        high,
-                    });
-                }
+            found.extend(partitions.iter().map(|partition| (index, partition.id())));
+        }
+        Ok(found)
+    }
+
+    /// The cut this snapshot reads: every partition of every topic, from its
+    /// low watermark to its high watermark. An empty partition (low == high)
+    /// contributes nothing and is not an error.
+    fn partition_cuts(&self) -> Result<Vec<PartitionCut>, SaciError> {
+        let mut cuts = Vec::new();
+        for (index, partition) in self.topic_partitions()? {
+            let topic = &self.topics[index];
+            let (low, high) = self
+                .consumer
+                .fetch_watermarks(topic, partition, BROKER_QUERY_TIMEOUT)
+                .map_err(|e| {
+                    SaciError::generic(format!(
+                        "KafkaSource: cannot read watermarks for {topic}[{partition}]: {e}"
+                    ))
+                })?;
+            if low < high {
+                cuts.push(PartitionCut {
+                    topic: index,
+                    partition,
+                    low,
+                    high,
+                });
             }
         }
         Ok(cuts)
+    }
+
+    /// Move the consumer group's committed offsets back to `target`, and
+    /// describe where each moved partition now resumes.
+    ///
+    /// A partition the stored position names resumes at that offset; any other
+    /// resumes at the first message at or after the target time, or at its log
+    /// start for the origin. A partition's offset is never moved forward.
+    fn rewind_group(&self, target: &SeekTarget) -> Result<String, SaciError> {
+        let stored = target
+            .position
+            .as_deref()
+            .map(decode_position)
+            .transpose()?;
+        let mut wanted: Vec<(usize, i32, Offset)> = Vec::new();
+        let mut by_time = TopicPartitionList::new();
+        let time_ms = i64::try_from(target.unix_ms).unwrap_or(i64::MAX);
+        for (index, partition) in self.topic_partitions()? {
+            let topic = self.topics[index].as_str();
+            let stored_offset = stored.as_ref().and_then(|positions| {
+                positions
+                    .iter()
+                    .find(|(t, p, _)| t == topic && *p == partition)
+                    .map(|(_, _, offset)| *offset)
+            });
+            if let Some(offset) = stored_offset {
+                wanted.push((index, partition, Offset::Offset(offset)));
+            } else if target.is_origin() {
+                let (low, _high) = self
+                    .consumer
+                    .fetch_watermarks(topic, partition, BROKER_QUERY_TIMEOUT)
+                    .map_err(|e| {
+                        SaciError::generic(format!(
+                            "KafkaSource: cannot read watermarks for {topic}[{partition}]: {e}"
+                        ))
+                    })?;
+                wanted.push((index, partition, Offset::Offset(low)));
+            } else {
+                by_time
+                    .add_partition_offset(topic, partition, Offset::Offset(time_ms))
+                    .map_err(|e| {
+                        SaciError::generic(format!(
+                            "KafkaSource: cannot look up {topic}[{partition}] by time: {e}"
+                        ))
+                    })?;
+            }
+        }
+        if by_time.count() > 0 {
+            let resolved = self
+                .consumer
+                .offsets_for_times(by_time, BROKER_QUERY_TIMEOUT)
+                .map_err(|e| {
+                    SaciError::generic(format!("KafkaSource: cannot look up offsets by time: {e}"))
+                })?;
+            for element in resolved.elements() {
+                if let Some(index) = self.topics.iter().position(|t| t == element.topic()) {
+                    wanted.push((index, element.partition(), element.offset()));
+                }
+            }
+        }
+
+        let mut probe = TopicPartitionList::new();
+        for (index, partition, _) in &wanted {
+            probe.add_partition(&self.topics[*index], *partition);
+        }
+        let committed = self
+            .consumer
+            .committed_offsets(probe, BROKER_QUERY_TIMEOUT)
+            .map_err(|e| {
+                SaciError::generic(format!(
+                    "KafkaSource: cannot read the committed offsets of group '{}': {e}",
+                    self.cfg.group_id
+                ))
+            })?;
+        let mut commit = TopicPartitionList::new();
+        let mut moved = Vec::new();
+        for (index, partition, offset) in wanted {
+            let topic = self.topics[index].as_str();
+            let current = committed
+                .find_partition(topic, partition)
+                .map_or(Offset::Invalid, |element| element.offset());
+            if let Some(next) = rewind_offset(offset, current) {
+                commit
+                    .add_partition_offset(topic, partition, Offset::Offset(next))
+                    .map_err(|e| {
+                        SaciError::generic(format!(
+                            "KafkaSource: cannot rewind {topic}[{partition}] to {next}: {e}"
+                        ))
+                    })?;
+                moved.push(format!("{topic}[{partition}]@{next}"));
+            }
+        }
+        if moved.is_empty() {
+            return Ok("no partition holds anything to re-deliver".to_string());
+        }
+        self.consumer
+            .commit(&commit, CommitMode::Sync)
+            .map_err(|e| {
+                SaciError::generic(format!(
+                    "KafkaSource: cannot rewind consumer group '{}': {e}; stop every other member \
+                     of the group first",
+                    self.cfg.group_id
+                ))
+            })?;
+        Ok(describe_moved(&moved))
     }
 
     /// Decode one chunk of survivors and attach their keys.
@@ -721,7 +833,7 @@ impl KafkaSource {
             .open_message_decoder(Arc::clone(&self.decode_schema))?;
         decoder.set_skip_corrupt(self.skip_corrupt);
 
-        let mut surviving: Vec<CompactedEntry> = if self.skip_corrupt {
+        let mut surviving: Vec<&CompactedEntry> = if self.skip_corrupt {
             Vec::with_capacity(entries.len())
         } else {
             Vec::new()
@@ -736,7 +848,7 @@ impl KafkaSource {
                                 guard.extend(drained);
                             }
                         } else {
-                            surviving.push(entry.clone());
+                            surviving.push(entry);
                         }
                     }
                 }
@@ -780,22 +892,27 @@ impl KafkaSource {
                 ));
             }
         };
-        let key_entries = if self.skip_corrupt {
-            &surviving[..]
+        let kept = if self.skip_corrupt {
+            surviving.len()
         } else {
-            entries
+            entries.len()
         };
-        if decoded.num_rows() != key_entries.len() {
+        if decoded.num_rows() != kept {
             return Err(SaciError::generic(format!(
-                "KafkaSource: {} compacted messages decoded into {} rows; 'compacted' needs one \
-                 row per message to carry its key",
-                key_entries.len(),
+                "KafkaSource: {kept} compacted messages decoded into {} rows; 'compacted' needs \
+                 one row per message to carry its key",
                 decoded.num_rows()
             )));
         }
 
+        let key_field = self.schema.field(key_index);
+        let keys = if self.skip_corrupt {
+            key_column(surviving.iter().copied(), key_field, &self.topics)?
+        } else {
+            key_column(entries.iter(), key_field, &self.topics)?
+        };
         let mut columns = decoded.columns().to_vec();
-        columns[key_index] = key_column(key_entries, self.schema.field(key_index), &self.topics)?;
+        columns[key_index] = keys;
         RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(|e| {
             SaciError::generic(format!(
                 "KafkaSource: cannot attach the message key column: {e}"
@@ -838,6 +955,42 @@ fn is_unknown_topic(err: &KafkaError) -> bool {
     matches!(
         err,
         KafkaError::MessageConsumption(RDKafkaErrorCode::UnknownTopicOrPartition)
+    )
+}
+
+/// The `(topic, partition, next offset)` list a position token holds.
+fn decode_position(token: &[u8]) -> Result<Vec<(String, i32, i64)>, SaciError> {
+    serde_json::from_slice(token).map_err(|e| {
+        SaciError::generic(format!(
+            "KafkaSource: the stored position is not a Kafka position: {e}"
+        ))
+    })
+}
+
+/// The offset a consumer group that committed `committed` moves to for a
+/// rewind to `target`, or `None` when there is nothing to move to. A rewind
+/// never moves a group forward.
+fn rewind_offset(target: Offset, committed: Offset) -> Option<i64> {
+    let Offset::Offset(target) = target else {
+        return None;
+    };
+    Some(match committed {
+        Offset::Offset(committed) => target.min(committed),
+        _ => target,
+    })
+}
+
+/// The partitions a rewind moved, for the seek's report: the first few, then
+/// how many more.
+fn describe_moved(moved: &[String]) -> String {
+    const SHOWN: usize = 8;
+    if moved.len() <= SHOWN {
+        return moved.join(", ");
+    }
+    format!(
+        "{}, and {} more",
+        moved[..SHOWN].join(", "),
+        moved.len() - SHOWN
     )
 }
 
@@ -903,17 +1056,17 @@ fn compacted_key_column(
 /// Everything else goes through UTF-8 and then Arrow's string cast, which is
 /// the inverse of how [`KafkaSink`](crate::connector::kafka::KafkaSink) renders a key: it
 /// formats one cell into text, so text is what a SACI-written key is.
-fn key_column(
-    entries: &[CompactedEntry],
+fn key_column<'a>(
+    entries: impl ExactSizeIterator<Item = &'a CompactedEntry>,
     field: &Field,
     topics: &[String],
 ) -> Result<ArrayRef, SaciError> {
     match field.data_type() {
         DataType::Binary => Ok(Arc::new(BinaryArray::from_iter_values(
-            entries.iter().map(|entry| entry.key.as_slice()),
+            entries.map(|entry| entry.key.as_slice()),
         ))),
         DataType::LargeBinary => Ok(Arc::new(LargeBinaryArray::from_iter_values(
-            entries.iter().map(|entry| entry.key.as_slice()),
+            entries.map(|entry| entry.key.as_slice()),
         ))),
         data_type => {
             let mut text = Vec::with_capacity(entries.len());
@@ -958,6 +1111,53 @@ impl Source for KafkaSource {
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
+    }
+
+    /// Rewinds the consumer group's committed offsets, which is what
+    /// `kafka-consumer-groups --reset-offsets` does. Kafka accepts that only
+    /// for a group with no active member, and this workflow's own consumer
+    /// is stopped while a reset runs.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        if self.cfg.compacted {
+            return Ok(SeekOutcome::Unsupported(
+                "a compacted snapshot re-reads the whole topic on every start",
+            ));
+        }
+        if self.started {
+            return Err(SaciError::generic(
+                "KafkaSource: seek must run before the first poll",
+            ));
+        }
+        let position = self.rewind_group(target)?;
+        Ok(SeekOutcome::Rewound { position })
+    }
+
+    /// The offset of the next message each assigned partition delivers, which
+    /// a rewind to this checkpoint commits back.
+    fn position(&self) -> Option<Vec<u8>> {
+        if !self.started {
+            return None;
+        }
+        let list = self.consumer.position().ok()?;
+        let mut positions: Vec<(String, i32, i64)> = Vec::with_capacity(list.count());
+        for element in list.elements() {
+            let Offset::Offset(mut next) = element.offset() else {
+                continue;
+            };
+            // Messages taken off the broker and not yet handed to the caller
+            // sit behind the consumer's own position, and a rewind to a
+            // position past them would skip them.
+            for held in &self.buffer {
+                if held.partition == element.partition() && held.topic == element.topic() {
+                    next = next.min(held.offset);
+                }
+            }
+            positions.push((element.topic().to_string(), element.partition(), next));
+        }
+        if positions.is_empty() {
+            return None;
+        }
+        serde_json::to_vec(&positions).ok()
     }
 
     /// Cancel-safe: every message the consumer has taken from the broker is
@@ -1012,6 +1212,21 @@ mod tests {
     use crate::connector::{ConfigMap, ConfigValue};
     use arrow_array::{Array, Int64Array};
     use arrow_schema::Fields;
+
+    #[test]
+    fn rewind_offset_never_moves_forward() {
+        // A token behind the committed offset rewinds the group to the token.
+        assert_eq!(rewind_offset(Offset::Offset(5), Offset::Offset(9)), Some(5));
+        // A token ahead of it leaves the group where it is.
+        assert_eq!(
+            rewind_offset(Offset::Offset(12), Offset::Offset(9)),
+            Some(9)
+        );
+        // A target that is not an offset names no position.
+        assert_eq!(rewind_offset(Offset::End, Offset::Offset(9)), None);
+        // A group that never committed takes the target as it is.
+        assert_eq!(rewind_offset(Offset::Offset(5), Offset::Invalid), Some(5));
+    }
 
     /// Fold one record of the first topic in, keys and values as text for
     /// readability. `None` is a tombstone.
@@ -1173,7 +1388,7 @@ mod tests {
     #[test]
     fn a_utf8_key_column_takes_the_key_verbatim() {
         let field = Field::new("id", DataType::Utf8, false);
-        let column = key_column(&keyed(&[b"a", b"b"]), &field, &topics()).expect("text keys");
+        let column = key_column(keyed(&[b"a", b"b"]).iter(), &field, &topics()).expect("text keys");
 
         let keys = column
             .as_any()
@@ -1187,7 +1402,8 @@ mod tests {
     #[test]
     fn a_binary_key_column_takes_bytes_that_are_not_text() {
         let field = Field::new("id", DataType::Binary, false);
-        let column = key_column(&keyed(&[&[0xff, 0x00]]), &field, &topics()).expect("raw keys");
+        let column =
+            key_column(keyed(&[&[0xff, 0x00]]).iter(), &field, &topics()).expect("raw keys");
 
         let keys = column
             .as_any()
@@ -1201,7 +1417,8 @@ mod tests {
         // `KafkaSink` renders a key by formatting the cell, so an integer key
         // is the text of that integer on the wire.
         let field = Field::new("id", DataType::Int64, false);
-        let column = key_column(&keyed(&[b"7", b"42"]), &field, &topics()).expect("numeric keys");
+        let column =
+            key_column(keyed(&[b"7", b"42"]).iter(), &field, &topics()).expect("numeric keys");
 
         let keys = column
             .as_any()
@@ -1213,7 +1430,7 @@ mod tests {
     #[test]
     fn a_key_that_is_not_text_fails_a_text_column() {
         let field = Field::new("id", DataType::Utf8, false);
-        let err = key_column(&keyed(&[&[0xff]]), &field, &topics()).expect_err("not UTF-8");
+        let err = key_column(keyed(&[&[0xff]]).iter(), &field, &topics()).expect_err("not UTF-8");
         assert!(err.message().contains("orders[0]@0"), "got: {err}");
     }
 
@@ -1221,7 +1438,7 @@ mod tests {
     fn a_key_that_does_not_parse_fails_its_column() {
         // Never a silent null: the key is the identity of the row.
         let field = Field::new("id", DataType::Int64, false);
-        let err = key_column(&keyed(&[b"not-a-number"]), &field, &topics())
+        let err = key_column(keyed(&[b"not-a-number"]).iter(), &field, &topics())
             .expect_err("an unparseable key");
         assert!(err.message().contains("'id'"), "got: {err}");
     }

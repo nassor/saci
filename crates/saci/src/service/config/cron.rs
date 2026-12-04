@@ -4,15 +4,15 @@
 //! (`sec min hour dom month dow`) cron expressions, standard macros
 //! (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
 //! `@hourly`), and timezone-aware evaluation using UTC, fixed offsets
-//! (`+HH:MM`/`-HH:MM`), built-in IANA DST rules, and `/usr/share/zoneinfo`
-//! TZif fallback on Unix systems.
+//! (`+HH:MM`/`-HH:MM`), and any IANA zone from the compiled-in tz database
+//! (chrono-tz, through [`arrow_array::timezone::Tz`]).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use arrow_array::timezone::Tz;
+use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
-
-/// Maximum search horizon when computing the next cron fire time (~5 years).
-const MAX_SEARCH_SECONDS: i64 = 5 * 366 * 86_400;
+/// Maximum search horizon when computing the next cron fire time (~9 years: covers the
+/// 8-year gap between Feb 29 dates around 2100).
+const MAX_SEARCH_SECONDS: i64 = 9 * 366 * 86_400;
 
 /// Bitmask-backed set of valid values for a single cron field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,48 +30,16 @@ impl FieldSet {
 }
 
 /// Timezone used to evaluate local calendar fields for a [`CronSchedule`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CronTimezone {
-    /// Coordinated Universal Time.
-    Utc,
-    /// Fixed offset east of UTC in seconds.
-    FixedOffset(i32),
-    /// Named IANA timezone with built-in DST rule or system TZif transitions.
-    Named(NamedZone),
-}
-
-/// Supported named IANA timezones.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NamedZone {
-    /// Built-in DST rule.
-    Builtin(&'static str, BuiltinDstRule),
-    /// Parsed system TZif transitions `(utc_transition_secs, offset_secs)` sorted ascending.
-    #[cfg(unix)]
-    Tzif(String, Vec<(i64, i32)>),
-}
-
-/// Daylight saving time rule for a built-in IANA timezone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinDstRule {
-    /// No DST; fixed standard offset in seconds.
-    Fixed(i32),
-    /// US/Canada rule: 2nd Sunday in March 02:00 local -> 1st Sunday in November 02:00 local (+3600s).
-    Us(i32),
-    /// EU/UK rule: last Sunday in March 01:00 UTC -> last Sunday in October 01:00 UTC (+3600s).
-    Eu(i32),
-    /// Australia (NSW/VIC): 1st Sunday in October 02:00 local -> 1st Sunday in April 03:00 local (+3600s).
-    AuSouth(i32),
-    /// New Zealand: last Sunday in September 02:00 local -> 1st Sunday in April 03:00 local (+3600s).
-    Nz(i32),
-}
+#[derive(Debug, Clone, Copy)]
+pub struct CronTimezone(Tz);
 
 impl CronTimezone {
     /// Parse a timezone name or fixed offset string.
     ///
-    /// Accepts `"UTC"`, `"GMT"`, `"Z"`, `"Etc/UTC"`, `"Etc/GMT"`, fixed offsets
-    /// (`+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`, `+HH`, `-HH`), `Etc/GMT±N`,
-    /// common IANA timezone names (with DST), and on Unix any zone present in
-    /// `/usr/share/zoneinfo`.
+    /// Accepts `"UTC"`, `"GMT"`, `"Z"`, `"Etc/UTC"`, `"Etc/GMT"` (any case), fixed offsets
+    /// (`+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`, `+HH`, `-HH`, `+H`, `+H:MM`) and any IANA zone name
+    /// of the tz database compiled into the binary, such as `America/New_York` or `Etc/GMT+5`.
+    /// IANA names are case-sensitive.
     ///
     /// # Errors
     ///
@@ -81,376 +49,78 @@ impl CronTimezone {
         if trimmed.is_empty() {
             return Err("timezone cannot be empty".to_string());
         }
-        if matches!(
-            trimmed.to_ascii_uppercase().as_str(),
-            "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT" | "ETC/UCT"
-        ) {
-            return Ok(Self::Utc);
-        }
-        if let Some(offset_secs) = parse_fixed_offset(trimmed) {
-            return Ok(Self::FixedOffset(offset_secs));
-        }
-        if let Some((canonical, rule)) = lookup_builtin_iana(trimmed) {
-            return Ok(Self::Named(NamedZone::Builtin(canonical, rule)));
-        }
-        #[cfg(unix)]
-        if let Some(transitions) = load_system_tzif(trimmed) {
-            return Ok(Self::Named(NamedZone::Tzif(
-                trimmed.to_string(),
-                transitions,
-            )));
-        }
-        Err(format!("unknown or unsupported timezone '{trimmed}'"))
+        let unknown = || format!("unknown or unsupported timezone '{trimmed}'");
+        let name = if ["UTC", "GMT", "Z", "Etc/UTC", "Etc/GMT", "Etc/UCT"]
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+        {
+            "UTC".to_string()
+        } else if trimmed.starts_with(['+', '-']) {
+            canonical_fixed_offset(trimmed).ok_or_else(unknown)?
+        } else {
+            trimmed.to_string()
+        };
+        name.parse::<Tz>().map(Self).map_err(|_| unknown())
     }
 
-    /// Resolve the UTC offset in seconds at the given UTC unix timestamp.
-    pub fn offset_at(&self, utc_secs: i64) -> i32 {
-        match self {
-            Self::Utc => 0,
-            Self::FixedOffset(secs) => *secs,
-            Self::Named(NamedZone::Builtin(_, rule)) => rule.offset_at(utc_secs),
-            #[cfg(unix)]
-            Self::Named(NamedZone::Tzif(_, transitions)) => tzif_offset_at(transitions, utc_secs),
-        }
+    /// The zone-local calendar time of a UTC unix timestamp.
+    fn local(&self, utc_secs: i64) -> Option<DateTime<Tz>> {
+        Some(DateTime::<Utc>::from_timestamp(utc_secs, 0)?.with_timezone(&self.0))
     }
 
     /// Convert a UTC unix timestamp to local `(year, month, day, hour, minute, second, weekday_sun0)`.
-    fn to_local_parts(&self, utc_secs: i64) -> Option<(i32, u8, u8, u8, u8, u8, u8)> {
-        let offset = self.offset_at(utc_secs);
-        let fixed = FixedOffset::east_opt(offset)?;
-        let dt_utc = DateTime::<Utc>::from_timestamp(utc_secs, 0)?;
-        let local = dt_utc.with_timezone(&fixed);
-        let dow = match local.weekday() {
-            Weekday::Sun => 0,
-            Weekday::Mon => 1,
-            Weekday::Tue => 2,
-            Weekday::Wed => 3,
-            Weekday::Thu => 4,
-            Weekday::Fri => 5,
-            Weekday::Sat => 6,
-        };
+    fn to_local_parts(self, utc_secs: i64) -> Option<(i32, u8, u8, u8, u8, u8, u8)> {
+        let l = self.local(utc_secs)?;
         Some((
-            local.year(),
-            local.month() as u8,
-            local.day() as u8,
-            local.hour() as u8,
-            local.minute() as u8,
-            local.second() as u8,
-            dow,
+            l.year(),
+            l.month() as u8,
+            l.day() as u8,
+            l.hour() as u8,
+            l.minute() as u8,
+            l.second() as u8,
+            l.weekday().num_days_from_sunday() as u8,
         ))
     }
-}
 
-impl BuiltinDstRule {
-    fn offset_at(self, utc_secs: i64) -> i32 {
-        match self {
-            Self::Fixed(std_off) => std_off,
-            Self::Us(std_off) => {
-                let approx_local =
-                    DateTime::<Utc>::from_timestamp(utc_secs + i64::from(std_off), 0)
-                        .map(|dt| dt.year())
-                        .unwrap_or(2026);
-                let start_utc = nth_weekday_of_month(approx_local, 3, Weekday::Sun, 2)
-                    .and_then(|d| d.and_hms_opt(2, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off))
-                    .unwrap_or(i64::MAX);
-                let end_utc = nth_weekday_of_month(approx_local, 11, Weekday::Sun, 1)
-                    .and_then(|d| d.and_hms_opt(2, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off + 3600))
-                    .unwrap_or(i64::MIN);
-                if utc_secs >= start_utc && utc_secs < end_utc {
-                    std_off + 3600
-                } else {
-                    std_off
-                }
-            }
-            Self::Eu(std_off) => {
-                let year = DateTime::<Utc>::from_timestamp(utc_secs, 0)
-                    .map(|dt| dt.year())
-                    .unwrap_or(2026);
-                let start_utc = last_weekday_of_month(year, 3, Weekday::Sun)
-                    .and_then(|d| d.and_hms_opt(1, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp())
-                    .unwrap_or(i64::MAX);
-                let end_utc = last_weekday_of_month(year, 10, Weekday::Sun)
-                    .and_then(|d| d.and_hms_opt(1, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp())
-                    .unwrap_or(i64::MIN);
-                if utc_secs >= start_utc && utc_secs < end_utc {
-                    std_off + 3600
-                } else {
-                    std_off
-                }
-            }
-            Self::AuSouth(std_off) => {
-                let year = DateTime::<Utc>::from_timestamp(utc_secs + i64::from(std_off), 0)
-                    .map(|dt| dt.year())
-                    .unwrap_or(2026);
-                let end_utc = nth_weekday_of_month(year, 4, Weekday::Sun, 1)
-                    .and_then(|d| d.and_hms_opt(3, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off + 3600))
-                    .unwrap_or(i64::MIN);
-                let start_utc = nth_weekday_of_month(year, 10, Weekday::Sun, 1)
-                    .and_then(|d| d.and_hms_opt(2, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off))
-                    .unwrap_or(i64::MAX);
-                if utc_secs < end_utc || utc_secs >= start_utc {
-                    std_off + 3600
-                } else {
-                    std_off
-                }
-            }
-            Self::Nz(std_off) => {
-                let year = DateTime::<Utc>::from_timestamp(utc_secs + i64::from(std_off), 0)
-                    .map(|dt| dt.year())
-                    .unwrap_or(2026);
-                let end_utc = nth_weekday_of_month(year, 4, Weekday::Sun, 1)
-                    .and_then(|d| d.and_hms_opt(3, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off + 3600))
-                    .unwrap_or(i64::MIN);
-                let start_utc = last_weekday_of_month(year, 9, Weekday::Sun)
-                    .and_then(|d| d.and_hms_opt(2, 0, 0))
-                    .map(|ndt| ndt.and_utc().timestamp() - i64::from(std_off))
-                    .unwrap_or(i64::MAX);
-                if utc_secs < end_utc || utc_secs >= start_utc {
-                    std_off + 3600
-                } else {
-                    std_off
-                }
-            }
-        }
-    }
-}
-
-fn nth_weekday_of_month(year: i32, month: u32, target: Weekday, nth: u32) -> Option<NaiveDate> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
-    let diff = (target.num_days_from_sunday() + 7 - first.weekday().num_days_from_sunday()) % 7;
-    let day = 1 + diff + (nth - 1) * 7;
-    NaiveDate::from_ymd_opt(year, month, day)
-}
-
-fn last_weekday_of_month(year: i32, month: u32, target: Weekday) -> Option<NaiveDate> {
-    let (ny, nm) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let last = NaiveDate::from_ymd_opt(ny, nm, 1)?.pred_opt()?;
-    let diff = (last.weekday().num_days_from_sunday() + 7 - target.num_days_from_sunday()) % 7;
-    NaiveDate::from_ymd_opt(year, month, last.day() - diff)
-}
-
-fn parse_fixed_offset(spec: &str) -> Option<i32> {
-    if let Some(rest) = spec
-        .strip_prefix("Etc/GMT")
-        .or_else(|| spec.strip_prefix("etc/gmt"))
-        && let Some(sign_ch) = rest.chars().next()
-        && let Ok(hours) = rest[1..].parse::<i32>()
-        && (0..=14).contains(&hours)
-    {
-        // POSIX Etc/GMT+N is west of UTC (negative east offset).
-        return match sign_ch {
-            '+' => Some(-hours * 3600),
-            '-' => Some(hours * 3600),
-            _ => None,
+    /// Whether `utc_secs` is the second pass through a wall-clock time that a DST fall-back
+    /// repeats.
+    fn is_repeated_local_time(&self, utc_secs: i64) -> bool {
+        let Some(l) = self.local(utc_secs) else {
+            return false;
         };
-    }
-
-    let (sign, rest) = if let Some(r) = spec.strip_prefix('+') {
-        (1i32, r)
-    } else {
-        let r = spec.strip_prefix('-')?;
-        (-1i32, r)
-    };
-
-    let (hours, mins) = if let Some((h, m)) = rest.split_once(':') {
-        if h.len() > 2 || m.len() != 2 {
-            return None;
-        }
-        (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
-    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
-        (
-            rest[..2].parse::<i32>().ok()?,
-            rest[2..].parse::<i32>().ok()?,
+        matches!(
+            self.0.from_local_datetime(&l.naive_local()),
+            LocalResult::Ambiguous(first, _) if first.timestamp() != utc_secs
         )
-    } else if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
-        (rest.parse::<i32>().ok()?, 0)
-    } else {
-        return None;
-    };
-
-    if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
-        return None;
     }
-    let total = sign * (hours * 3600 + mins * 60);
-    if total.abs() > 86_399 {
-        return None;
-    }
-    Some(total)
 }
 
-fn lookup_builtin_iana(name: &str) -> Option<(&'static str, BuiltinDstRule)> {
-    const H: i32 = 3600;
-    let entry = match name {
-        "America/New_York" | "US/Eastern" => ("America/New_York", BuiltinDstRule::Us(-5 * H)),
-        "America/Toronto" => ("America/Toronto", BuiltinDstRule::Us(-5 * H)),
-        "America/Chicago" | "US/Central" => ("America/Chicago", BuiltinDstRule::Us(-6 * H)),
-        "America/Denver" | "US/Mountain" => ("America/Denver", BuiltinDstRule::Us(-7 * H)),
-        "America/Phoenix" | "US/Arizona" => ("America/Phoenix", BuiltinDstRule::Fixed(-7 * H)),
-        "America/Los_Angeles" | "US/Pacific" => ("America/Los_Angeles", BuiltinDstRule::Us(-8 * H)),
-        "America/Vancouver" => ("America/Vancouver", BuiltinDstRule::Us(-8 * H)),
-        "America/Anchorage" | "US/Alaska" => ("America/Anchorage", BuiltinDstRule::Us(-9 * H)),
-        "Pacific/Honolulu" | "US/Hawaii" => ("Pacific/Honolulu", BuiltinDstRule::Fixed(-10 * H)),
-        "America/Sao_Paulo" => ("America/Sao_Paulo", BuiltinDstRule::Fixed(-3 * H)),
-        "America/Argentina/Buenos_Aires" => (
-            "America/Argentina/Buenos_Aires",
-            BuiltinDstRule::Fixed(-3 * H),
-        ),
-        "America/Mexico_City" => ("America/Mexico_City", BuiltinDstRule::Fixed(-6 * H)),
-        "Europe/London" | "GB" => ("Europe/London", BuiltinDstRule::Eu(0)),
-        "Europe/Dublin" => ("Europe/Dublin", BuiltinDstRule::Eu(0)),
-        "Europe/Lisbon" => ("Europe/Lisbon", BuiltinDstRule::Eu(0)),
-        "Europe/Paris" => ("Europe/Paris", BuiltinDstRule::Eu(H)),
-        "Europe/Berlin" => ("Europe/Berlin", BuiltinDstRule::Eu(H)),
-        "Europe/Madrid" => ("Europe/Madrid", BuiltinDstRule::Eu(H)),
-        "Europe/Rome" => ("Europe/Rome", BuiltinDstRule::Eu(H)),
-        "Europe/Amsterdam" => ("Europe/Amsterdam", BuiltinDstRule::Eu(H)),
-        "Europe/Brussels" => ("Europe/Brussels", BuiltinDstRule::Eu(H)),
-        "Europe/Zurich" => ("Europe/Zurich", BuiltinDstRule::Eu(H)),
-        "Europe/Vienna" => ("Europe/Vienna", BuiltinDstRule::Eu(H)),
-        "Europe/Stockholm" => ("Europe/Stockholm", BuiltinDstRule::Eu(H)),
-        "Europe/Warsaw" => ("Europe/Warsaw", BuiltinDstRule::Eu(H)),
-        "Europe/Athens" => ("Europe/Athens", BuiltinDstRule::Eu(2 * H)),
-        "Europe/Helsinki" => ("Europe/Helsinki", BuiltinDstRule::Eu(2 * H)),
-        "Europe/Istanbul" => ("Europe/Istanbul", BuiltinDstRule::Fixed(3 * H)),
-        "Europe/Moscow" => ("Europe/Moscow", BuiltinDstRule::Fixed(3 * H)),
-        "Africa/Cairo" => ("Africa/Cairo", BuiltinDstRule::Fixed(2 * H)),
-        "Africa/Johannesburg" => ("Africa/Johannesburg", BuiltinDstRule::Fixed(2 * H)),
-        "Africa/Lagos" => ("Africa/Lagos", BuiltinDstRule::Fixed(H)),
-        "Asia/Dubai" => ("Asia/Dubai", BuiltinDstRule::Fixed(4 * H)),
-        "Asia/Kolkata" | "Asia/Calcutta" => ("Asia/Kolkata", BuiltinDstRule::Fixed(5 * H + 1800)),
-        "Asia/Bangkok" => ("Asia/Bangkok", BuiltinDstRule::Fixed(7 * H)),
-        "Asia/Jakarta" => ("Asia/Jakarta", BuiltinDstRule::Fixed(7 * H)),
-        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Taipei" => {
-            ("Asia/Shanghai", BuiltinDstRule::Fixed(8 * H))
-        }
-        "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Manila" => {
-            ("Asia/Singapore", BuiltinDstRule::Fixed(8 * H))
-        }
-        "Asia/Tokyo" => ("Asia/Tokyo", BuiltinDstRule::Fixed(9 * H)),
-        "Asia/Seoul" => ("Asia/Seoul", BuiltinDstRule::Fixed(9 * H)),
-        "Australia/Perth" => ("Australia/Perth", BuiltinDstRule::Fixed(8 * H)),
-        "Australia/Brisbane" => ("Australia/Brisbane", BuiltinDstRule::Fixed(10 * H)),
-        "Australia/Sydney" => ("Australia/Sydney", BuiltinDstRule::AuSouth(10 * H)),
-        "Australia/Melbourne" => ("Australia/Melbourne", BuiltinDstRule::AuSouth(10 * H)),
-        "Pacific/Auckland" => ("Pacific/Auckland", BuiltinDstRule::Nz(12 * H)),
+/// Normalise a fixed-offset spelling (`+5`, `+05`, `+0530`, `+5:30`, `+05:30`) to `±HH:MM`.
+///
+/// Returns `None` for anything else, including minutes above 59 and hours above 23.
+fn canonical_fixed_offset(spec: &str) -> Option<String> {
+    let (&sign, rest) = spec.as_bytes().split_first()?;
+    if sign != b'+' && sign != b'-' {
+        return None;
+    }
+    let (h, m) = match rest {
+        [h] => ([b'0', *h], *b"00"),
+        [h1, h2] => ([*h1, *h2], *b"00"),
+        [h, b':', m1, m2] => ([b'0', *h], [*m1, *m2]),
+        [h1, h2, m1, m2] => ([*h1, *h2], [*m1, *m2]),
+        [h1, h2, b':', m1, m2] => ([*h1, *h2], [*m1, *m2]),
         _ => return None,
     };
-    Some(entry)
-}
-
-#[cfg(unix)]
-fn load_system_tzif(name: &str) -> Option<Vec<(i64, i32)>> {
-    if name.contains("..") || name.starts_with('/') {
+    if !h.iter().chain(&m).all(u8::is_ascii_digit) {
         return None;
     }
-    let path = std::path::Path::new("/usr/share/zoneinfo").join(name);
-    let bytes = std::fs::read(path).ok()?;
-    parse_tzif(&bytes)
-}
-
-#[cfg(unix)]
-fn parse_tzif(bytes: &[u8]) -> Option<Vec<(i64, i32)>> {
-    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
-        return None;
-    }
-    let version = bytes[4];
-    let read_u32 = |off: usize| -> Option<usize> {
-        let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-        Some(u32::from_be_bytes(slice) as usize)
-    };
-    let v1_ttisutcnt = read_u32(20)?;
-    let v1_ttisstdcnt = read_u32(24)?;
-    let v1_leapcnt = read_u32(28)?;
-    let v1_timecnt = read_u32(32)?;
-    let v1_typecnt = read_u32(36)?;
-    let v1_charcnt = read_u32(40)?;
-
-    let v1_data_len = v1_timecnt * 5
-        + v1_typecnt * 6
-        + v1_charcnt
-        + v1_leapcnt * 8
-        + v1_ttisstdcnt
-        + v1_ttisutcnt;
-
-    let (hdr_off, is_64) = if version >= b'2' {
-        let v2_off = 44 + v1_data_len;
-        if bytes.get(v2_off..v2_off + 4) == Some(b"TZif") {
-            (v2_off, true)
-        } else {
-            (0, false)
-        }
-    } else {
-        (0, false)
-    };
-
-    let read_hdr_u32 = |rel: usize| -> Option<usize> {
-        let slice: [u8; 4] = bytes
-            .get(hdr_off + rel..hdr_off + rel + 4)?
-            .try_into()
-            .ok()?;
-        Some(u32::from_be_bytes(slice) as usize)
-    };
-    let timecnt = read_hdr_u32(32)?;
-    let typecnt = read_hdr_u32(36)?;
-    let time_size = if is_64 { 8 } else { 4 };
-    let times_off = hdr_off + 44;
-    let indices_off = times_off + timecnt * time_size;
-    let types_off = indices_off + timecnt;
-
-    if typecnt == 0 || types_off + typecnt * 6 > bytes.len() {
-        return None;
-    }
-
-    let mut type_offsets = Vec::with_capacity(typecnt);
-    for t in 0..typecnt {
-        let off_bytes: [u8; 4] = bytes[types_off + t * 6..types_off + t * 6 + 4]
-            .try_into()
-            .ok()?;
-        type_offsets.push(i32::from_be_bytes(off_bytes));
-    }
-
-    let mut out = Vec::with_capacity(timecnt + 1);
-    // Initial offset before the first transition: first non-DST type or type 0.
-    out.push((i64::MIN, type_offsets[0]));
-    for i in 0..timecnt {
-        let t_off = times_off + i * time_size;
-        let ts = if is_64 {
-            let b: [u8; 8] = bytes[t_off..t_off + 8].try_into().ok()?;
-            i64::from_be_bytes(b)
-        } else {
-            let b: [u8; 4] = bytes[t_off..t_off + 4].try_into().ok()?;
-            i64::from(i32::from_be_bytes(b))
-        };
-        let type_idx = *bytes.get(indices_off + i)? as usize;
-        let offset = *type_offsets.get(type_idx)?;
-        out.push((ts, offset));
-    }
-    Some(out)
-}
-
-#[cfg(unix)]
-fn tzif_offset_at(transitions: &[(i64, i32)], utc_secs: i64) -> i32 {
-    let idx = transitions.partition_point(|&(t, _)| t <= utc_secs);
-    if idx == 0 {
-        transitions.first().map_or(0, |&(_, off)| off)
-    } else {
-        transitions[idx - 1].1
-    }
+    let hours = (h[0] - b'0') * 10 + (h[1] - b'0');
+    let minutes = (m[0] - b'0') * 10 + (m[1] - b'0');
+    (hours <= 23 && minutes <= 59).then(|| format!("{}{hours:02}:{minutes:02}", sign as char))
 }
 
 /// Parsed cron schedule paired with its timezone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CronSchedule {
     seconds: FieldSet,
     minutes: FieldSet,
@@ -468,14 +138,15 @@ impl CronSchedule {
     /// (`sec min hour dom month dow`) expressions as well as `@yearly`,
     /// `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, and `@hourly`.
     ///
+    /// A local time that a DST spring-forward skips never fires. At a fall-back, a schedule with
+    /// a fixed hour fires once, at the first occurrence; with `*` in the hour field it fires
+    /// every real hour.
+    ///
     /// # Errors
     ///
     /// Returns a descriptive error string when the expression or timezone is invalid.
     pub fn parse(expr: &str, timezone: Option<&str>) -> Result<Self, String> {
-        let tz = match timezone {
-            Some(name) => CronTimezone::parse(name)?,
-            None => CronTimezone::Utc,
-        };
+        let tz = CronTimezone::parse(timezone.unwrap_or("UTC"))?;
         let expanded = expand_macro(expr.trim());
         let fields: Vec<&str> = expanded.split_whitespace().collect();
         let (sec_str, min_str, hour_str, dom_str, month_str, dow_str) = match fields.as_slice() {
@@ -503,8 +174,9 @@ impl CronSchedule {
             dow.bits &= !(1u64 << 7);
         }
 
-        // Verify that the DOM/month combination can exist (e.g. Feb 30 is impossible).
-        if !dom.wildcard && !has_possible_month_day(&months, &dom) {
+        // Verify that the DOM/month combination can exist (e.g. Feb 30 is impossible). With
+        // both DOM and DOW restricted the DOW supplies dates in every month (Vixie OR rule).
+        if !dom.wildcard && dow.wildcard && !has_possible_month_day(&months, &dom) {
             return Err(format!(
                 "cron expression '{expr}' matches no calendar date (impossible day-of-month for selected months)"
             ));
@@ -579,20 +251,16 @@ impl CronSchedule {
                 continue;
             }
 
+            // A fall-back repeats a wall-clock hour; a fixed-hour job fires on its first pass only.
+            if !self.hours.wildcard && self.timezone.is_repeated_local_time(utc_secs) {
+                utc_secs += 1;
+                continue;
+            }
+
             return u64::try_from(utc_secs).ok().map(|s| s * 1000);
         }
 
         None
-    }
-
-    /// Compute the delay from `now` until the next fire time.
-    pub fn delay_from(&self, now: SystemTime) -> Option<Duration> {
-        let now_ms = now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let next_ms = self.next_after_ms(now_ms)?;
-        Some(Duration::from_millis(next_ms.saturating_sub(now_ms)))
     }
 }
 
@@ -885,6 +553,106 @@ mod tests {
         assert_eq!(
             parse_timestamp_utc_ms("1700000000000", false).unwrap(),
             1_700_000_000_000
+        );
+    }
+
+    #[test]
+    fn dst_fall_back_fixed_hour_fires_once() {
+        // 01:30 repeats on 2026-11-01 in America/New_York (EDT then EST); only the first fires.
+        let sched = CronSchedule::parse("30 1 * * *", Some("America/New_York")).unwrap();
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 10, 31, 5, 30, 0)),
+            Some(utc_ms(2026, 11, 1, 5, 30, 0))
+        );
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 11, 1, 5, 30, 0)),
+            Some(utc_ms(2026, 11, 2, 6, 30, 0))
+        );
+    }
+
+    #[test]
+    fn dst_fall_back_wildcard_hour_fires_every_real_hour() {
+        let sched = CronSchedule::parse("30 * * * *", Some("America/New_York")).unwrap();
+        let first = sched.next_after_ms(utc_ms(2026, 11, 1, 5, 30, 0));
+        assert_eq!(first, Some(utc_ms(2026, 11, 1, 6, 30, 0)));
+        assert_eq!(
+            sched.next_after_ms(first.unwrap()),
+            Some(utc_ms(2026, 11, 1, 7, 30, 0))
+        );
+    }
+
+    #[test]
+    fn zone_outside_old_table_uses_tzdata() {
+        let sched = CronSchedule::parse("0 9 * * *", Some("America/Halifax")).unwrap();
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 7, 1, 0, 0, 0)),
+            Some(utc_ms(2026, 7, 1, 12, 0, 0))
+        );
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 1, 15, 0, 0, 0)),
+            Some(utc_ms(2026, 1, 15, 13, 0, 0))
+        );
+    }
+
+    #[test]
+    fn africa_cairo_observes_dst() {
+        let sched = CronSchedule::parse("0 9 * * *", Some("Africa/Cairo")).unwrap();
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2025, 7, 1, 0, 0, 0)),
+            Some(utc_ms(2025, 7, 1, 6, 0, 0))
+        );
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2025, 1, 15, 0, 0, 0)),
+            Some(utc_ms(2025, 1, 15, 7, 0, 0))
+        );
+    }
+
+    #[test]
+    fn etc_gmt_zone_and_non_ascii_spec_do_not_panic() {
+        let sched = CronSchedule::parse("0 12 * * *", Some("Etc/GMT+5")).unwrap();
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 5, 1, 0, 0, 0)),
+            Some(utc_ms(2026, 5, 1, 17, 0, 0))
+        );
+        assert!(CronTimezone::parse("Etc/GMT\u{2212}5").is_err());
+        assert!(CronTimezone::parse("+0\u{2212}5:00").is_err());
+    }
+
+    #[test]
+    fn zone_spellings_and_rejections() {
+        let next = |zone: &str| {
+            CronSchedule::parse("0 0 * * *", Some(zone))
+                .unwrap_or_else(|e| panic!("{zone}: {e}"))
+                .next_after_ms(utc_ms(2026, 5, 1, 10, 0, 0))
+        };
+        for utc in ["utc", "Z", "GMT", "Etc/UTC", "+00:00"] {
+            assert_eq!(next(utc), next("UTC"), "{utc}");
+        }
+        for east in ["+0200", "+02", "+2"] {
+            assert_eq!(next(east), next("+02:00"), "{east}");
+        }
+        assert_eq!(next("+5:30"), next("+05:30"));
+        for bad in ["+05:75", "+24:00", "++5:30", "+", "", "america/new_york"] {
+            assert!(CronTimezone::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dom_or_dow_expression_is_accepted() {
+        let sched = CronSchedule::parse("0 0 30 2 MON", None).expect("dom or dow");
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 1, 31, 0, 0, 0)),
+            Some(utc_ms(2026, 2, 2, 0, 0, 0))
+        );
+        assert!(CronSchedule::parse("0 0 30 2 *", None).is_err());
+    }
+
+    #[test]
+    fn search_horizon_spans_the_century_leap_gap() {
+        let sched = CronSchedule::parse("0 0 29 2 *", None).unwrap();
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2096, 3, 1, 0, 0, 0)),
+            Some(utc_ms(2104, 2, 29, 0, 0, 0))
         );
     }
 }

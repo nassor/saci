@@ -101,10 +101,16 @@ run "cron" expr="0 */15 * * *" timezone="America/New_York"
 (`sec min hour dom month dow`) expressions as well as the standard macros
 (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`,
 `@hourly`). `timezone` defaults to `"UTC"` and accepts `"UTC"`, `"GMT"`, `"Z"`,
-fixed offsets such as `"+02:00"` or `"-05:00"`, built-in IANA DST zones, and on
-Unix any zone under `/usr/share/zoneinfo`. When a pass runs past the next tick,
-the runner catches up cleanly on the next future match rather than stacking
-overlapping passes.
+fixed offsets such as `"+02:00"` or `"-05:00"`, and any IANA zone name such as
+`America/New_York` or `Etc/GMT+5` (case-sensitive). Zones resolve from the tz
+database compiled into the binary, so Windows and hosts without tzdata behave
+the same. When a pass runs past the next tick, the runner catches up cleanly on
+the next future match rather than stacking overlapping passes.
+
+At a DST fall-back a fixed-hour schedule fires once, at the first occurrence,
+and a `*` hour fires every real hour. Fire times follow the system clock: a step
+forward past a due tick fires it at once, and a step back waits until the clock
+reaches the tick.
 
 ### Per-workflow run mode overrides
 
@@ -134,7 +140,7 @@ workflow "hourly_rollup" {
 }
 ```
 
-Cluster mode refuses per-workflow `run` overrides (`workflow '<id>' cannot override 'run' in cluster mode`).
+Cluster mode refuses a per-workflow `run` node (``workflow '<id>': mode "cluster" does not take a per-workflow `run` node``).
 
 The wait is skipped when a pass ends backlogged. A pass that spent its
 [flow-control](@/service/operate/flow-control.md) admission credit while a
@@ -197,7 +203,8 @@ These connectors need this mode when they are live. `tcp`, `udp`, `peer` and
 config sets `stop_at_end #true`, and a `kafka` source is live unless it sets
 `stop_at_end #true` or `compacted #true`. A live source never reaches EOF, so
 any other run mode refuses the config rather than looping on a source that
-cannot finish.
+cannot finish. `mode "cluster"` hosts no live source at all, so a cluster DAG
+workflow reads only sources that end.
 
 The rule does not run the other way. Some sources report end of file at the end
 of every drain cycle rather than once: every `postgresql` source read mode, and
@@ -207,12 +214,12 @@ whose last source has left completes and cannot be started again. A batch mode
 reads that same end of file as the end of one cycle and re-enters, so a CDC
 read belongs in `continuous` or `interval` and never in `stream`.
 
-`run` is one setting for the whole config, not one per workflow. A
-never-EOF source and a cycle-EOF source therefore cannot share a config, and a
-service that needs both needs two configs and two processes.
-`examples/integrity/` is that shape: `integrity.kdl` carries the Kafka, NATS
-and channel workflows in `stream`, and `integrity_audit.kdl` carries the
-PostgreSQL `cdc_logical` workflow in `interval`.
+A never-EOF source and a cycle-EOF source can share a config when each sits in
+its own `workflow` with its own `run` node: a `stream` workflow for the live
+source and an `interval` or `cron` workflow for the CDC read.
+`examples/integrity/` keeps them in two files, `integrity.kdl` (Kafka, NATS and
+channel in `stream`) and `integrity_audit.kdl` (PostgreSQL `cdc_logical` in
+`interval`).
 
 ## 3. Persist cursors and priors
 
@@ -231,21 +238,24 @@ store "redb" {
 }
 ```
 
-The file holds three things: the raw pre-substitution config bytes, one state
-blob per processor node, and one cursor per source the stream runner has
-drained. `redb` is the only store kind, and any other id fails the parse.
+The file holds the raw pre-substitution config bytes, one state blob per
+processor node, one cursor per source the stream runner has drained, up to 24
+checkpoints, and the source seeks a cursor reset queued. `redb` is the only
+store kind, and any other id fails the parse.
 
 What a restart picks up:
 
 | `run` | With no `store` block | With `store "redb"` |
 |---|---|---|
-| `"continuous"`, `"interval"`, `"cron"` | every source starts from the beginning | every source still starts from the beginning, because no cursor is written in a batch mode; processor state resumes only with `batch_resume #true` |
+| `"continuous"`, `"interval"`, `"cron"` | every source starts from the beginning | no cursor is written in a batch mode, so a source starts from the beginning unless its connector keeps its own position (Kafka group offsets, a database offset row); `cursor reset` rewinds those. Processor state resumes only with `batch_resume #true` |
 | `"once"` | the pass starts from the beginning | the same for the pass, and the same `batch_resume` rule for state |
 | `"stream"` | cursors and state live in memory and are lost | both are written as items flow, whatever `batch_resume` says: a processor resumes from its last checkpoint, and a source resumes wherever its own connector does |
 
-`store "redb"` also keeps a bounded timestamped history of source cursors and
-processor priors, so you can roll a standalone workflow back to an earlier
-checkpoint with `saci-service cursor reset` or `POST /api/workflows/{id}/cursors/reset`.
+`store "redb"` also keeps up to 24 checkpoints of processor state and source
+positions, at most one every five minutes, so you can roll a workflow back to
+one, and have connectors that can seek re-deliver what came after it, with
+`saci-service cursor reset` or `POST /api/workflows/{id}/cursors/reset`. A
+batch mode takes checkpoints only with `batch_resume #true`.
 See [Workflow lifecycle](@/service/operate/workflows.md#6-historical-backfills-and-cursor-time-travel).
 
 A processor node declaring a `window` block carries its state across passes in
@@ -280,7 +290,7 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 | leading argument | string | `"continuous"` | `"continuous"`, `"once"`, `"interval"`, `"cron"` or `"stream"` |
 | `every_ms` | integer | required with `"interval"` | the idle wait between passes in milliseconds; omitting it under that kind fails the parse, and any other kind refuses it |
 | `expr` (alias `schedule`) | string | required with `"cron"` | 5-field or 6-field cron expression, or `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly` |
-| `timezone` | string | `"UTC"` | `"UTC"`, `"GMT"`, `"Z"`, `+HH:MM`/`-HH:MM` fixed offset, built-in IANA DST zone, or Unix `/usr/share/zoneinfo` zone name; only accepted with `"cron"` |
+| `timezone` | string | `"UTC"` | `"UTC"`, `"GMT"`, `"Z"`, a `+HH:MM` or `-HH:MM` fixed offset, or an IANA zone name from the compiled-in tz database; only accepted with `"cron"` |
 
 ### store
 
@@ -295,12 +305,13 @@ Get-Item C:\saci\state.redb | Select-Object Length, LastWriteTime
 | Message | What to change |
 |---|---|
 | `source connector 'tcp' never reaches EOF; it requires standalone mode with run "stream"` | Set `run "stream"` (at top level or on that `workflow`), or give that source a config that ends (`stop_at_end #true` on `nats`, `kafka`, and `otlp-*` pull sources). |
+| `source connector 'tcp' never reaches EOF; mode "cluster" does not host a live source` | Give that source a config that ends, or move the workflow to a standalone node. |
 | `stream run mode requires at least one 'source' node (0) declared` | Declare a `source` in the workflow, or pick another run kind. |
 | `run "interval" needs every_ms` | Add `every_ms=N` to the `run` node. |
 | `run "cron" needs expr="..."` | Add `expr="..."` (or `schedule="..."`) to `run "cron"`. |
 | `run "cron": specify either expr or schedule, not both` | Keep one of `expr` or `schedule`. |
 | `run "cron": unknown or unsupported timezone '...'` | Pass `"UTC"`, a fixed offset like `"+02:00"`, or a valid IANA zone name. |
-| `workflow 'orders' cannot override 'run' in cluster mode` | Remove `run` from inside the `workflow` block when `mode "cluster"` is active. |
+| ``workflow 'orders': mode "cluster" does not take a per-workflow `run` node`` | Remove `run` from inside the `workflow` block when `mode "cluster"` is active. |
 | `mode "cluster" takes no run node` | Delete the `run` node; a cluster node runs as fast as work arrives. |
 | ``mode "cluster" does not take a `store` block: cluster state lives in node.data_dir`` | Delete the `store` block; a cluster node persists under `node.data_dir`. |
 | `store redb: path must not be empty` | Give `path` a real file path. |

@@ -18,7 +18,7 @@ pub(crate) mod pgoutput;
 use std::sync::Arc;
 
 use crate::error::SaciError;
-use crate::io::Source;
+use crate::io::{SeekOutcome, SeekTarget, Source};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
@@ -110,6 +110,25 @@ impl Source for PostgresSource {
         match &mut self.reader {
             Reader::Cursor(reader) => reader.set_batch_rows(rows),
             Reader::Logical(reader) => reader.set_batch_rows(rows),
+        }
+    }
+
+    /// A `polling` or `cdc_trigger` source rewrites its offset row. A logical
+    /// slot cannot move backwards.
+    async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
+        match &mut self.reader {
+            Reader::Cursor(reader) => reader.seek(target).await,
+            Reader::Logical(_) => Ok(SeekOutcome::Unsupported(
+                "a logical slot starts at the greater of the requested LSN and its \
+                 confirmed_flush_lsn, so it cannot be moved backwards",
+            )),
+        }
+    }
+
+    fn position(&self) -> Option<Vec<u8>> {
+        match &self.reader {
+            Reader::Cursor(reader) => reader.position(),
+            Reader::Logical(_) => None,
         }
     }
 }

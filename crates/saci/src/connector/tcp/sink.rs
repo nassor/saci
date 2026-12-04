@@ -30,6 +30,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -45,21 +46,13 @@ use crate::connector::tcp::TcpSinkConfig;
 use crate::error::SaciError;
 use crate::io::Sink;
 
-/// Client-mode TCP sink: one encoded message out, one length-prefixed frame on
-/// the wire.
-///
-/// [`new`](Self::new) resolves the address and opens nothing, so
-/// `saci-service validate` passes while the peer is down. The socket is dialled
-/// on the first [`write_batch`](Sink::write_batch), which is where an
-/// unreachable peer surfaces.
-///
-/// One connection serves the sink's whole lifetime. There is no reconnect: once
-/// a dial has succeeded and the peer later goes away, every following write
-/// fails on that same socket and the error reaches the runner.
-///
-/// The socket is buffered, and every `write_batch` flushes it once after its
-/// last frame, so a batch's frames reach the kernel in as few writes as the
-/// buffer allows and nothing is left behind when the call returns.
+/// How long the peer gets to complete a TLS handshake after the TCP dial, the
+/// same budget [`TcpSource`](crate::connector::tcp::TcpSource) gives an accepted
+/// socket. Without a bound, a peer that accepts and never answers would stall
+/// the write forever with nothing above the sink to notice.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The dialled socket, plain or wrapped in TLS.
 enum TcpClientStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
@@ -92,6 +85,21 @@ impl AsyncWrite for TcpClientStream {
     }
 }
 
+/// Client-mode TCP sink: one encoded message out, one length-prefixed frame on
+/// the wire.
+///
+/// [`new`](Self::new) resolves the address and opens nothing, so
+/// `saci-service validate` passes while the peer is down. The socket is dialled
+/// on the first [`write_batch`](Sink::write_batch), which is where an
+/// unreachable peer surfaces.
+///
+/// One connection serves the sink's whole lifetime. There is no reconnect: once
+/// a dial has succeeded and the peer later goes away, every following write
+/// fails on that same socket and the error reaches the runner.
+///
+/// The socket is buffered, and every `write_batch` flushes it once after its
+/// last frame, so a batch's frames reach the kernel in as few writes as the
+/// buffer allows and nothing is left behind when the call returns.
 pub struct TcpSink {
     /// `None` until the first batch dials the peer.
     stream: Option<BufWriter<TcpClientStream>>,
@@ -238,12 +246,22 @@ impl Sink for TcpSink {
                 })?;
                 let inner = match &self.tls {
                     Some((connector, name)) => {
-                        let tls = connector.connect(name.clone(), tcp).await.map_err(|e| {
-                            SaciError::generic(format!(
-                                "TcpSink: TLS handshake with {} failed: {e}",
-                                self.peer
-                            ))
-                        })?;
+                        let handshake = connector.connect(name.clone(), tcp);
+                        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
+                            .await
+                            .map_err(|_| {
+                                SaciError::generic(format!(
+                                    "TcpSink: TLS handshake with {} timed out after {} s",
+                                    self.peer,
+                                    TLS_HANDSHAKE_TIMEOUT.as_secs()
+                                ))
+                            })?
+                            .map_err(|e| {
+                                SaciError::generic(format!(
+                                    "TcpSink: TLS handshake with {} failed: {e}",
+                                    self.peer
+                                ))
+                            })?;
                         TcpClientStream::Tls(Box::new(tls))
                     }
                     None => TcpClientStream::Plain(tcp),
@@ -554,5 +572,48 @@ mod tests {
             .expect("v is Int64");
         assert_eq!(&column.values()[..], values.as_slice());
         assert_eq!(decode(&small).num_rows(), 1);
+    }
+
+    /// A peer that accepts the dial and then never answers the ClientHello must
+    /// fail the write, not stall the workflow: nothing above the sink bounds
+    /// the call. The outer timeout only turns a stall into a failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_peer_that_never_answers_the_handshake_times_out() {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed certificate");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, issued.cert.pem()).expect("write ca");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let accept = tokio::spawn(async move {
+            let (peer, _) = listener.accept().await.expect("accept");
+            peer
+        });
+
+        let mut config = TcpSinkConfig::new(addr.to_string());
+        config.tls = Some(crate::tls::ClientTlsConfig {
+            ca_file: Some(ca),
+            server_name: Some("localhost".to_string()),
+            use_platform_roots: false,
+            ..crate::tls::ClientTlsConfig::default()
+        });
+        let mut sink = TcpSink::new(config, test_schema(), arrow_ipc()).expect("build");
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            sink.write_batch(&batch(&[1])),
+        )
+        .await
+        .expect("the handshake must be bounded by the sink itself")
+        .expect_err("a handshake nobody answers cannot succeed");
+        assert!(
+            err.to_string().contains("timed out after 30 s"),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains(&addr.to_string()), "got: {err}");
+
+        drop(accept.await.expect("accept task"));
     }
 }

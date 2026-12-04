@@ -141,6 +141,7 @@ wider `int`. A value that does not fit the declared column is an error rather th
 | `compatibility` | string | `"NONE"` | compatibility mode checked against previous versions: `NONE`, `BACKWARD`, `BACKWARD_TRANSITIVE`, `FORWARD`, `FORWARD_TRANSITIVE`, `FULL`, `FULL_TRANSITIVE` |
 | `apicurio_group` | string | `"default"` | Apicurio artifact group id |
 | `apicurio_eight_byte_id` | bool | `#false` | frame Apicurio messages with `0x00` + 8-byte big-endian ID instead of 4-byte ID |
+| `apicurio_id_kind` | string | `"global"` | the id space an Apicurio payload carries: `"global"` resolves `/ids/globalIds/{id}`, `"content"` resolves `/ids/contentIds/{id}`, which is what the Apicurio serdes write under `use-id=contentId` |
 | `glue_registry_name` | string | `"default-registry"` | AWS Glue registry name |
 | `glue_schema_name` | string | `subject` | AWS Glue schema name |
 | `aws_region` | string | `"us-east-1"` | AWS region used for Glue SigV4 signing (reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`) |
@@ -166,6 +167,10 @@ codec "orders_avro" format="avro" {
 }
 ```
 
+Apicurio numbers one schema twice, as a `globalId` and as a `contentId`, and both start at 1. `apicurio_id_kind` names the space the payloads carry, and an id is looked up in that space alone, with no fallback to the other.
+
+A registry that cannot be reached, or that answers `5xx`, is a retryable error. The read fails and can be retried, and `on_corrupt` does not turn it into a corrupt record. A `4xx` answer, such as an unknown id, stays a corrupt record. A lookup that failed is remembered for 5 seconds, so an unknown id costs one request instead of one per message. A request waits 3 seconds to connect and 15 seconds in all.
+
 ## How it behaves
 
 Three message framings exist alongside the OCF container format:
@@ -185,6 +190,8 @@ headers are accepted when `registry_url` is set.
 
 `compression` applies to the container writer alone and changes nothing on a message.
 
+With `on_corrupt` set on the source, a container file that fails to read ends at that point with one corrupt record. A row the declared schema cannot hold costs only that row, and the corrupt record carries the rejected rows as an Arrow IPC stream. One window of messages may mix framings: each payload decodes under its own framing, and the batches concatenate in arrival order.
+
 ## When it refuses to start
 
 | Message | What to change |
@@ -196,6 +203,7 @@ headers are accepted when `registry_url` is set.
 | `avro: option '{key}' must be a string` | quote the string option value |
 | `avro: option '{key}' must be a boolean` | use `#true` or `#false` |
 | `avro: unknown registry_kind '{other}'; expected confluent, apicurio or glue` | pick one of `confluent`, `apicurio`, or `glue` |
+| `avro: unknown apicurio_id_kind '{other}'; expected global or content` | pick `global` or `content` |
 | `avro: unknown compatibility '{other}'; expected NONE, BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL, or FULL_TRANSITIVE` | pick a supported compatibility level |
 | `avro: the declared schema has no Avro form: {e}` | replace the column type the message names with one Avro can express |
 | `avro: unknown option '{key}'` | remove the unknown key (see [Every option](#every-option)) |

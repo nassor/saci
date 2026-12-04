@@ -9,7 +9,10 @@ use crate::distributed::consensus::types::ConsensusResponse;
 use crate::distributed::partition::MAX_LOG_ENTRY_BYTES;
 
 use super::super::keys::{dec, enc};
-use super::super::records::{BatchStatus, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES};
+use super::super::records::{
+    BatchStatus, KEY_SM_POISONED_BATCHES, MASTER_BATCHES, MasterBatchRecord, PENDING_BATCHES,
+    SM_META_TABLE,
+};
 
 pub(crate) fn apply_register_master_batch(
     db: &Database,
@@ -47,6 +50,19 @@ pub(crate) fn apply_register_master_batch(
     let txn = db
         .begin_write()
         .map_err(|e| SaciError::generic(format!("redb write txn: {e}")))?;
+    // A poisoned id stays poisoned: registering it again would make it
+    // claimable while every listing still calls it poisoned. A live id
+    // registered again is overwritten, so a retried proposal stays harmless.
+    if poisoned_batches_in_txn(&txn)?
+        .binary_search(&batch_id)
+        .is_ok()
+    {
+        return Ok(ConsensusResponse::Error {
+            message: format!(
+                "batch {batch_id} is poisoned; register its data under a new batch id"
+            ),
+        });
+    }
     {
         let mut table = txn
             .open_table(MASTER_BATCHES)
@@ -126,6 +142,8 @@ pub(crate) fn apply_poison_batch(
                 pending_table.remove(batch_id).map_err(|e| {
                     SaciError::generic(format!("remove pending_batches (poison): {e}"))
                 })?;
+                drop(pending_table);
+                record_poisoned_batch(&txn, batch_id)?;
                 ConsensusResponse::BatchPoisoned {
                     batch_id,
                     poisoned_at: now_at_propose,
@@ -136,6 +154,34 @@ pub(crate) fn apply_poison_batch(
     txn.commit()
         .map_err(|e| SaciError::generic(format!("commit (poison): {e}")))?;
     Ok(response)
+}
+
+/// The sorted poisoned-batch list in `arrow_sm_meta`, as `txn` sees it.
+fn poisoned_batches_in_txn(txn: &redb::WriteTransaction) -> SaciResult<Vec<u64>> {
+    let table = txn
+        .open_table(SM_META_TABLE)
+        .map_err(|e| SaciError::generic(format!("open sm_meta (poisoned): {e}")))?;
+    Ok(table
+        .get(KEY_SM_POISONED_BATCHES)
+        .map_err(|e| SaciError::generic(format!("get poisoned batches: {e}")))?
+        .map(|g| dec(g.value()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Add `batch_id` to the sorted poisoned-batch list in `arrow_sm_meta`, inside
+/// `txn`. An id already listed changes nothing.
+fn record_poisoned_batch(txn: &redb::WriteTransaction, batch_id: u64) -> SaciResult<()> {
+    let mut poisoned = poisoned_batches_in_txn(txn)?;
+    if let Err(at) = poisoned.binary_search(&batch_id) {
+        poisoned.insert(at, batch_id);
+        let bytes = enc(&poisoned)?;
+        txn.open_table(SM_META_TABLE)
+            .map_err(|e| SaciError::generic(format!("open sm_meta (poison): {e}")))?
+            .insert(KEY_SM_POISONED_BATCHES, bytes.as_slice())
+            .map_err(|e| SaciError::generic(format!("write poisoned batches: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Increment `MasterBatchRecord.release_attempts` in the given write transaction.
@@ -677,6 +723,65 @@ mod tests {
                 .release_attempts,
             1,
             "new batch starts from zero and counts its first failure as 1"
+        );
+    }
+
+    /// A batch id that was poisoned cannot be registered again: the data
+    /// would run under a poisoned id the claim path refuses, while every
+    /// listing keeps calling it poisoned. A live batch id registered twice
+    /// stays an idempotent no-op, so a retried proposal is harmless.
+    #[test]
+    fn re_registering_a_poisoned_batch_is_refused() {
+        use crate::distributed::consensus::state_machine::read_poisoned_batches;
+
+        let (db, _path) = temp_db();
+        let register = |batch_id: u64| {
+            apply(
+                &db,
+                ConsensusCommand::RegisterMasterBatch {
+                    batch_id,
+                    component: "orders".to_string(),
+                    schema_id: 1,
+                    ipc_bytes: small_ipc(),
+                    total_rows: 10,
+                    now_at_propose: 0,
+                },
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            register(5),
+            ConsensusResponse::MasterBatchRegistered { batch_id: 5 }
+        ));
+        assert!(
+            matches!(
+                register(5),
+                ConsensusResponse::MasterBatchRegistered { batch_id: 5 }
+            ),
+            "a retried registration of a live batch stays Ok"
+        );
+        apply(
+            &db,
+            ConsensusCommand::PoisonBatch {
+                batch_id: 5,
+                now_at_propose: 100,
+            },
+        )
+        .unwrap();
+
+        match register(5) {
+            ConsensusResponse::Error { message } => assert_eq!(
+                message,
+                "batch 5 is poisoned; register its data under a new batch id"
+            ),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        let record = read_master_batch(&db, 5).unwrap().unwrap();
+        assert_eq!(record.status, BatchStatus::Poisoned);
+        assert_eq!(read_poisoned_batches(&db).unwrap(), vec![5]);
+        assert!(
+            find_first_pending_batch(&db).unwrap().is_none(),
+            "the poisoned batch stays unclaimable"
         );
     }
 }
