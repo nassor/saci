@@ -1,6 +1,6 @@
 //! Integration round-trip tests for SACI layered encryption:
 //!
-//! 1. Transport TLS and mutual TLS (`saci::tls` / `rustls` `ring` provider) across
+//! 1. Transport TLS and mutual TLS (`saci::tls` / `rustls` `aws-lc-rs` provider) across
 //!    `peer`, `tcp`, `http-listen`, and `otlp-metrics`.
 //! 2. Whole-payload AEAD encryption via `EncryptedCodec` across all five codecs
 //!    (`arrow-ipc`, `avro`, `csv`, `ndjson`, `parquet`).

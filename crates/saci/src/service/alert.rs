@@ -659,7 +659,7 @@ fn check_cooldown(
 }
 
 async fn run_delivery_loop(inner: Arc<DispatcherInner>, mut rx: mpsc::Receiver<AlertEvent>) {
-    crate::service::install_ring_provider();
+    crate::service::install_aws_lc_rs_provider();
     let client = reqwest::Client::new();
 
     while let Some(event) = rx.recv().await {
@@ -1059,7 +1059,7 @@ workflow "w" {
 
     #[tokio::test]
     async fn send_error_text_has_no_url() {
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         // A closed port: the connection is refused and reqwest's error would name the URL.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
@@ -1074,7 +1074,7 @@ workflow "w" {
 
     #[tokio::test]
     async fn flush_returns_after_delivery_and_counts_cooled_down_events() {
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let rec = Arc::clone(&received);
         let app = Router::new().route(

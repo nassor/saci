@@ -313,6 +313,14 @@
   `apache-avro` and `parquet`. `connector-s3` pulls `flate2`, `zstd`, `brotli`, `roaring`,
   `apache-avro` and `parquet`, and enables `object_store`'s `gcp` and `azure` features. `crypto`
   pulls `ring`, `zeroize`, `tempfile` and `base64`.
+- TLS: the `tls` helpers and the connectors that speak TLS (`http`, `peer`, `tcp`, `otlp-*`,
+  `postgresql`, `mariadb`, `clickhouse`, `nats`, and the `avro` registry client) run rustls on
+  `aws-lc-rs` instead of `ring`, and `saci` no longer enables rustls's `ring` feature. With rustls
+  0.23.48 a handshake offers the X25519MLKEM768 post-quantum hybrid key exchange first. A server
+  that cannot parse the larger ClientHello fails the handshake. A build that links rustls compiles
+  `aws-lc-sys`, which needs a C compiler; on Windows x86-64 it uses prebuilt NASM objects when
+  `nasm` is absent. `ring` stays a dependency of `crypto` and `codec-avro` for their AEAD, HMAC and
+  digest code.
 
 ### Fixed
 
@@ -413,6 +421,8 @@
   an `election_timeout_ms` at or below `heartbeat_interval_ms` (previously refused only by
   `serve`), an `election_timeout_ms` above `u64::MAX / 2`, and an enabled `http.bind` on this
   node's Raft peer port.
+- `service`: `install_ring_provider` is renamed `install_aws_lc_rs_provider` and installs the
+  `aws-lc-rs` provider.
 
 ## 0.3.1 - 2026-11-21
 

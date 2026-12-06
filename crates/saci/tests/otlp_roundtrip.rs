@@ -524,7 +524,7 @@ async fn post_encoded(
     content_encoding: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    install_ring();
+    install_aws_lc_rs();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?
@@ -714,16 +714,16 @@ async fn a_span_with_a_wrong_length_id_is_reported_as_rejected() {
     assert_eq!(received.num_rows(), 1, "only the valid span is delivered");
 }
 
-/// Install the workspace's `ring` crypto provider, once per process.
+/// Install the workspace's `aws-lc-rs` crypto provider, once per process.
 ///
 /// `reqwest` is built with `rustls-no-provider`, so its client refuses to build
 /// until a provider is installed. The connector installs one in `lib.rs` before
 /// every client it builds; this helper stands in for the raw client the cases
 /// below build themselves, which never reaches the connector's own install.
-fn install_ring() {
+fn install_aws_lc_rs() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -733,7 +733,7 @@ async fn post(
     content_type: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    install_ring();
+    install_aws_lc_rs();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?

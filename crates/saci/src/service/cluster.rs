@@ -2951,7 +2951,7 @@ mod tests {
         use crate::distributed::consensus::transport::{forward_pool_held, request_membership};
         use crate::service::{ClusterSlot, ServiceModeLabel, ServiceState, build_router};
 
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let dir1 = TempDir::new().unwrap();
         let (listener, addr1) = bind_local().await;
         let node1 = serve_node(

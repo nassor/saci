@@ -92,7 +92,7 @@ workflow "wf1" {
 
     #[tokio::test]
     async fn lineage_endpoints_serve_graphs_and_404_on_unknown_workflow() {
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let cfg = test_config();
         let dispatcher = Arc::new(LineageDispatcher::new(&cfg, None));
         let state = ServiceState {

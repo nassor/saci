@@ -88,10 +88,10 @@ cargo build -p saci-plugin-smoketest                                      # skil
 ```
 
 Which tests need each and why a plain `cargo build` yields a finished component are in those
-two skills. Kafka's cmake, C toolchain and libcurl needs: skill `saci-connectors`. The dashboard
-bundle and the excluded `saci-service-ui` crate's own fmt and clippy gates: skill
-`saci-service`. Quick Start components and the Arrow IPC conformance corpus: skill
-`saci-processors`.
+two skills. Kafka's cmake, C toolchain and libcurl needs, and the C compiler `aws-lc-sys` needs:
+skill `saci-connectors`. The dashboard bundle and the excluded `saci-service-ui` crate's own fmt and
+clippy gates: skill `saci-service`. Quick Start components and the Arrow IPC conformance corpus:
+skill `saci-processors`.
 
 ### Testing
 
@@ -333,8 +333,9 @@ Connectors and formats: `connector-<name>` compiles `saci::connector::<name>`,
 that need nothing installed or already running (`channel`, `file`, `redb`, `http`, `tcp`, `udp`,
 `peer`); `codecs` enables all five formats. `connector-kafka`, `connector-nats` and
 `connector-udp` imply `codec-ndjson`, `connector-tcp` implies `codec-arrow-ipc`.
-`connector-mariadb` and `connector-clickhouse` compile rustls themselves.
-`connector-kafka` needs `cmake` and a C toolchain for vendored librdkafka.
+`connector-mariadb` and `connector-clickhouse` compile rustls themselves. Every rustls build compiles
+`aws-lc-sys`, which needs a C compiler and nothing else. `connector-kafka` needs `cmake` and a C
+toolchain for vendored librdkafka.
 
 Host: `service` (KDL config, Registry, runners, HTTP control plane, the `saci-service` binary),
 `wasm-host` and `plugin-host` (the two processor hosts, `saci::wasm_host` and

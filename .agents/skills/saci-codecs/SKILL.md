@@ -131,7 +131,7 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   factory under its `format` name. `codecs` enables all five. `codec::arrow_ipc` also compiles
   under `service` alone, because the dead letter queue names it directly; its registration still
   needs `codec-arrow-ipc`. `codec-avro` also turns on `tls`, which here only supplies the `rustls`
-  dependency: its schema registry client is a `reqwest` client that installs the `ring` provider
+  dependency: its schema registry client is a `reqwest` client that installs the `aws-lc-rs` provider
   itself and calls none of `saci::tls`'s helpers. It also pulls `reqwest`, `ring`, `hex`, `uuid`
   and `chrono`.
 - `codec-api` compiles the contract. `connector-api` compiles the connector contract.

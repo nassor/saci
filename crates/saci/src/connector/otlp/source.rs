@@ -413,7 +413,7 @@ fn bind_listener(
     schema: Arc<Schema>,
     decode: Arc<DecodeSignalFn>,
 ) -> Result<PushListener, SaciError> {
-    crate::connector::otlp::install_ring();
+    crate::connector::otlp::install_aws_lc_rs();
     let tls = push
         .tls
         .as_ref()
@@ -464,7 +464,7 @@ struct PushListener {
 
 /// Build the pull mode's client and state.
 fn pull_state(what: &'static str, pull: &PullMode) -> Result<PullState, SaciError> {
-    crate::connector::otlp::install_ring();
+    crate::connector::otlp::install_aws_lc_rs();
     let mut headers = HeaderMap::with_capacity(pull.headers.len());
     for (name, value) in &pull.headers {
         let name = header::HeaderName::try_from(name.as_str()).map_err(|e| {

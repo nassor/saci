@@ -30,7 +30,7 @@ SACI separates encryption into three layers you can turn on together or independ
             <rect class="hd hd-bnd" x="234" y="42" width="192" height="20" rx="8"/>
             <rect class="hd hd-bnd" x="234" y="54" width="192" height="8"/>
             <text class="t-lbl t-bnd" x="244" y="57">transport TLS / mTLS</text>
-            <text class="t-sm" x="244" y="88">rustls (ring provider)</text>
+            <text class="t-sm" x="244" y="88">rustls (aws-lc-rs)</text>
             <text class="t-sm" x="244" y="110">peer, tcp, http, otlp-*,</text>
             <text class="t-sm" x="244" y="128">postgresql, mariadb, nats</text>
             <path class="arw arw-ctl" d="M426 98 H460" marker-end="url(#enc-c)"/>
@@ -158,7 +158,7 @@ For formats that carry text rather than raw binary bytes (such as `csv` or `ndjs
 
 ## 4. Enable transport TLS and mutual TLS
 
-Connectors that speak TLS share `rustls` with the `ring` crypto provider and keep certificate verification on at all times. Client connectors accept `tls` with `ca_file`, `cert_file`, `key_file`, `server_name`, and `use_platform_roots`; server listeners accept `tls` with `cert_file`, `key_file`, and `client_ca_file`.
+Connectors that speak TLS share `rustls` with the `aws-lc-rs` crypto provider and keep certificate verification on at all times. Handshakes offer the X25519MLKEM768 post-quantum hybrid key exchange first, then P-384, X25519 and P-256. Client connectors accept `tls` with `ca_file`, `cert_file`, `key_file`, `server_name`, and `use_platform_roots`; server listeners accept `tls` with `cert_file`, `key_file`, and `client_ca_file`.
 
 | Connector | Where TLS lives | Mutual TLS | Page |
 |---|---|---|---|

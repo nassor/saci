@@ -7,7 +7,7 @@
 //! [`crate::tls`] every connector shares.
 //!
 //! The HTTP/3 client's rustls configuration is built by [`crate::tls`] too, with
-//! the `ring` provider rather than `ClientConfig::builder`, so a process where
+//! the `aws-lc-rs` provider rather than `ClientConfig::builder`, so a process where
 //! another dependency installed a different default provider cannot make this
 //! connector panic or silently link the wrong backend. Its verifier is
 //! `rustls_platform_verifier`, which is what reqwest's own rustls path uses:
