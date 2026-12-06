@@ -735,7 +735,7 @@ rather than leaving it undefined, and `rdkafka_conf.c` gates its `#include <curl
 `#ifdef`, so that header is
 compiled even though the build is configured with `-DWITH_CURL=0`. Windows builds escape it
 because `WITHOUT_WIN32_CONFIG` leaves the macro undefined. No other repository build step needs
-any of these.
+cmake or libcurl's headers.
 
 Every build that links rustls (`tls` and the connectors that imply it, `service`,
 `connector-mariadb`, `connector-clickhouse`, `connector-nats`, `connector-s3`, `connector-turso`)
@@ -743,7 +743,8 @@ compiles `aws-lc-sys`, the C library under `aws-lc-rs`. It needs a C compiler an
 cmake, Go and bindgen belong to the FIPS build, which saci does not enable. On Windows x86-64 the
 assembly is built with NASM when `nasm` is on `PATH` and from the crate's prebuilt NASM objects
 otherwise (rustls's `aws_lc_rs` feature enables `prebuilt-nasm`), so MSVC Build Tools are enough.
-`ubuntu-latest` carries gcc, so CI installs nothing for it.
+On Windows ARM64 (`aarch64-pc-windows-msvc`) the compiler must be `clang-cl`. `ubuntu-latest`
+carries gcc, so CI installs nothing for it.
 
 ## Examples and configs
 

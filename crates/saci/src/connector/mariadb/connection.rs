@@ -911,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tls_ssl_mode_leaves_a_ring_crypto_provider_installed_for_the_driver() {
+    fn a_tls_ssl_mode_leaves_an_aws_lc_rs_crypto_provider_installed_for_the_driver() {
         let mut cfg = base();
         cfg.ssl_mode = SslModeConfig::VerifyIdentity;
         let _ = connector(&cfg);
