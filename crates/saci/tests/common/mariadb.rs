@@ -171,7 +171,7 @@ fn connect_opts(dsn: &str, tls: bool) -> OptsBuilder {
         // connections, and the harness's direct ones need the same.
         #[allow(
             deprecated,
-            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum suites; saci pins ring"
+            reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); the test installs the ring provider"
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         opts.ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(true))

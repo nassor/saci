@@ -76,19 +76,19 @@ pub mod runtime;
 #[cfg(feature = "engine")]
 pub mod io;
 
-/// The `ring` [`CryptoProvider`](rustls::crypto::CryptoProvider) every rustls
-/// user in this crate builds on: the TLS helpers, the service's HTTP clients and
-/// the connectors that bring their own rustls configuration.
+/// The `ring` provider as a [`CryptoProvider`](rustls::crypto::CryptoProvider).
 ///
-/// The one place that names `rustls::crypto::ring::default_provider`, which
-/// rustls 0.23.48 deprecated because the `ring` backend carries no post-quantum
-/// key exchange. The crate stays on `ring` on purpose, since `aws-lc-rs` would
-/// add a C toolchain to every TLS build, so the lint is silenced here and
-/// nowhere else.
+/// Called by the helpers in `tls`, the service's HTTP client setup, and the
+/// avro registry, http, otlp, mariadb and postgresql code that builds a rustls
+/// configuration.
+///
+/// rustls deprecates `ring::default_provider` from 0.23.48 because the `ring`
+/// backend has no post-quantum key exchange. This is the only place in `src/`
+/// that names it.
 #[cfg(any(feature = "tls", feature = "service", feature = "connector-mariadb"))]
 #[allow(
     deprecated,
-    reason = "the ring backend is chosen deliberately, see above"
+    reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); this is the crate's one call to it"
 )]
 #[inline]
 pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {

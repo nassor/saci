@@ -1493,7 +1493,7 @@ impl TlsClientPaths {
     fn mysql_ssl_opts(&self) -> Result<mysql_async::SslOpts, String> {
         #[allow(
             deprecated,
-            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum suites; saci pins ring"
+            reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); the test installs the ring provider"
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let pem = std::fs::read(&self.ca_file)
