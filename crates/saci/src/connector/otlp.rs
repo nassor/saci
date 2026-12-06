@@ -75,19 +75,19 @@ pub use traces::{
 
 use std::sync::LazyLock;
 
-/// The workspace's `ring` crypto provider, installed on first force.
+/// The workspace's `aws-lc-rs` crypto provider, installed on first force.
 ///
 /// Process global and idempotent: a provider another crate installed first, or
 /// a racing install from another thread, is left in place.
-static RING_PROVIDER: LazyLock<()> = LazyLock::new(|| {
-    let _ = crate::ring_provider().install_default();
+static AWS_LC_RS_PROVIDER: LazyLock<()> = LazyLock::new(|| {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 });
 
-/// Install the `ring` provider, once per process.
+/// Install the `aws-lc-rs` provider, once per process.
 ///
 /// Every rustls-backed client this crate builds goes through here first, so
 /// reqwest's "no process-level CryptoProvider" panic, which its
 /// `rustls-no-provider` feature leaves reachable, cannot be.
-pub(crate) fn install_ring() {
-    LazyLock::force(&RING_PROVIDER);
+pub(crate) fn install_aws_lc_rs() {
+    LazyLock::force(&AWS_LC_RS_PROVIDER);
 }

@@ -275,7 +275,7 @@ impl Service {
 /// A client whose per-request timeout is short enough that a stuck socket does
 /// not eat the whole budget in one attempt.
 fn probe_client() -> reqwest::Client {
-    saci::service::install_ring_provider();
+    saci::service::install_aws_lc_rs_provider();
     reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .build()
@@ -291,7 +291,7 @@ fn probe_client() -> reqwest::Client {
 /// `POST` answered after half a second on an oversubscribed runner is slow, not wrong.
 #[cfg(all(feature = "connector-file", feature = "codec-csv"))]
 fn control_client() -> reqwest::Client {
-    saci::service::install_ring_provider();
+    saci::service::install_aws_lc_rs_provider();
     reqwest::Client::builder()
         .timeout(STARTUP_BUDGET)
         .build()

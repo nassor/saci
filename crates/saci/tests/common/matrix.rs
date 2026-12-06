@@ -1491,11 +1491,7 @@ impl TlsClientPaths {
     }
 
     fn mysql_ssl_opts(&self) -> Result<mysql_async::SslOpts, String> {
-        #[allow(
-            deprecated,
-            reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); the test installs the ring provider"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let pem = std::fs::read(&self.ca_file)
             .map_err(|e| format!("read mariadb ssl_ca {}: {e}", self.ca_file.display()))?;
         Ok(mysql_async::SslOpts::default().with_root_certs(vec![pem.into()]))
@@ -1605,7 +1601,7 @@ impl MatrixTls {
         )
         .map_err(|e| format!("matrix local client tls: {e}"))?;
 
-        saci::service::install_ring_provider();
+        saci::service::install_aws_lc_rs_provider();
         let mut identity_pem = Vec::new();
         identity_pem.extend_from_slice(cli_cert_pem.as_bytes());
         identity_pem.extend_from_slice(cli_key_pem.as_bytes());

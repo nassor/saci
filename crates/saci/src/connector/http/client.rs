@@ -8,10 +8,10 @@
 //!
 //! reqwest 0.13's `rustls-no-provider` links rustls without a crypto provider
 //! and panics when a `Client` is built before one is installed, so
-//! [`install_ring`] installs `ring` first. That is the backend the rest of the
-//! workspace links (the `postgresql` connector's TLS path, the service's own
-//! client), and the install is process global and idempotent, so a host that
-//! already installed one keeps it.
+//! [`install_aws_lc_rs`] installs `aws-lc-rs` first. That is the provider the
+//! rest of the workspace builds on (every [`crate::tls`] configuration, the
+//! service's own client), and the install is process global and idempotent, so
+//! a host that already installed one keeps it.
 //!
 //! Response bodies arrive chunk by chunk through [`Body::next_chunk`], never as
 //! one whole-body `Bytes`: a document body is spooled to a temp file as it
@@ -134,21 +134,21 @@ impl Body {
     }
 }
 
-/// The workspace's `ring` crypto provider, installed on first force.
+/// The workspace's `aws-lc-rs` crypto provider, installed on first force.
 ///
 /// Process global and idempotent: a provider another crate installed first, or
 /// a racing install from another thread, is left in place.
-static RING_PROVIDER: LazyLock<()> = LazyLock::new(|| {
-    let _ = crate::ring_provider().install_default();
+static AWS_LC_RS_PROVIDER: LazyLock<()> = LazyLock::new(|| {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 });
 
-/// Install the `ring` provider, once per process.
+/// Install the `aws-lc-rs` provider, once per process.
 ///
 /// Every client and listener build in this crate goes through here before it
 /// touches rustls, so reqwest's "no process-level CryptoProvider" panic cannot
 /// be reached.
-pub(crate) fn install_ring() {
-    LazyLock::force(&RING_PROVIDER);
+pub(crate) fn install_aws_lc_rs() {
+    LazyLock::force(&AWS_LC_RS_PROVIDER);
 }
 
 impl HttpClient {
@@ -161,7 +161,7 @@ impl HttpClient {
     /// `tls` file is missing or malformed, or when HTTP/3's rustls
     /// configuration cannot be built.
     pub(crate) fn build(options: ClientOptions<'_>) -> Result<Self, SaciError> {
-        install_ring();
+        install_aws_lc_rs();
         let what = options.what;
         let loaded = tls::load_client(what, options.tls)?;
 

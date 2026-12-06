@@ -65,7 +65,7 @@ Each module sits under `crates/saci/src/`. A module exists only when its feature
 | `saci::partition` (re-exported at the crate root) | always | `PartitionMode`, `partition_batch` and `KeyPartition`: split a batch by hash key, round-robin, broadcast or gather. |
 | `saci::inspector` | `inspector` | The in-process telemetry behind the `/ui` dashboard. |
 | `saci::metrics` | `metrics` | The OpenTelemetry instruments. |
-| `saci::tls` | `tls` | Shared `rustls` (`ring` provider) client and server TLS / mutual-TLS configuration loaders (`ClientTlsConfig`, `ServerTlsConfig`). |
+| `saci::tls` | `tls` | Shared `rustls` (`aws-lc-rs` provider) client and server TLS / mutual-TLS configuration loaders (`ClientTlsConfig`, `ServerTlsConfig`). |
 | `saci::crypto` | `crypto` | Whole-payload and field-level AEAD encryption (`Cipher`, `Algorithm`, `KeyMaterial`, `StaticKeyProvider`, `EncryptedCodec`, `EncryptingSink`, `DecryptingSource`). |
 | `saci::service` | `service` | The host: HTTP control plane, config loading, declarative `operator` builder, `cron` scheduling, `alerts`, `lineage`, backfill/cursor rollback, live hot-reload, the connector `Registry`, the runners, and `saci::service::cli`, the `saci-service` command line. It ships no `Source`, `Sink` or `Codec` of its own. |
 
@@ -88,7 +88,7 @@ authoring SDK.
 - `metrics`: the OpenTelemetry instruments in `src/metrics.rs` and the `inspector_wire` types.
   Stands alone, so a library embedder can compile the writers without the HTTP control plane.
 - `trace-context`: trace context carried across a `connector-peer` link (implies `tracing`).
-- `tls`: shared `rustls` (`ring` provider) client and server TLS/mTLS loaders in `saci::tls`.
+- `tls`: shared `rustls` (`aws-lc-rs` provider) client and server TLS/mTLS loaders in `saci::tls`.
 - `crypto`: AES-256-GCM and ChaCha20-Poly1305 AEAD envelopes, `EncryptedCodec`, field/payload batch transforms, and `EncryptingSink` / `DecryptingSource` in `saci::crypto` (kept out of `processor`).
 - `processor`: the wasm processor SDK targeting WASI 0.3 (`wasm32-wasip3`) and Component Model
   Async. Build with `--no-default-features --features processor` so tokio stays out.

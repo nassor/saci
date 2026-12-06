@@ -141,7 +141,7 @@ prost         = { version = "0.14" }
 redb          = { version = "5.0.0" }
 
 # The MariaDB/MySQL driver the `mariadb` connector uses. `binlog` adds the
-# replication stream; TLS is chosen by the connector crate (rustls + ring).
+# replication stream; TLS is chosen by the connector crate (rustls + aws-lc-rs).
 mysql_async   = { version = "0.37.1", default-features = false, features = ["minimal-rust", "binlog"] }
 # Same release mysql_async 0.37.1 depends on, so the two unify; named directly
 # for `Sid`, `GnoInterval`, `Tag` and the binlog event types.

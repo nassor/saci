@@ -259,7 +259,7 @@ mod listen {
     use saci::service::ServiceBuilder;
     use saci::service::ServiceConfig;
     use saci::service::WorkflowStats;
-    use saci::service::install_ring_provider;
+    use saci::service::install_aws_lc_rs_provider;
 
     use super::{COMPONENT, build_pipeline, column, config_path_text, schema, serve};
 
@@ -368,7 +368,7 @@ observability log_level="warn"
             .run_until(async move {
                 // reqwest 0.13's `rustls-no-provider` refuses to build a
                 // client until a crypto provider is installed.
-                install_ring_provider();
+                install_aws_lc_rs_provider();
                 let client = reqwest::Client::new();
                 for document in documents() {
                     let response = client

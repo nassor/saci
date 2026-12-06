@@ -98,7 +98,7 @@ impl HttpExporter {
             })?;
             headers.append(name, value);
         }
-        crate::connector::otlp::install_ring();
+        crate::connector::otlp::install_aws_lc_rs();
         let builder = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms));
         let client = crate::connector::otlp::config::apply_reqwest_tls(what, builder, tls)?
             .build()

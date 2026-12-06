@@ -76,25 +76,6 @@ pub mod runtime;
 #[cfg(feature = "engine")]
 pub mod io;
 
-/// The `ring` provider as a [`CryptoProvider`](rustls::crypto::CryptoProvider).
-///
-/// Called by the helpers in `tls`, the service's HTTP client setup, and the
-/// avro registry, http, otlp, mariadb and postgresql code that builds a rustls
-/// configuration.
-///
-/// rustls deprecates `ring::default_provider` from 0.23.48 because the `ring`
-/// backend has no post-quantum key exchange. This is the only place in `src/`
-/// that names it.
-#[cfg(any(feature = "tls", feature = "service", feature = "connector-mariadb"))]
-#[allow(
-    deprecated,
-    reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); this is the crate's one call to it"
-)]
-#[inline]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 #[cfg(feature = "tls")]
 pub mod tls;
 

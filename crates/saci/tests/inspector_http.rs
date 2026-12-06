@@ -144,7 +144,7 @@ async fn serve(state: ServiceState) -> (String, CancellationToken) {
     let cancel = CancellationToken::new();
     // The tests drive the router with a reqwest client, which 0.13 refuses to
     // build without an installed crypto provider.
-    saci::service::install_ring_provider();
+    saci::service::install_aws_lc_rs_provider();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");

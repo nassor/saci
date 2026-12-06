@@ -182,7 +182,7 @@ valid `field`.
   `ServerTlsConfig { cert_file, key_file, client_ca_file }` (the one server-side type: `tcp`,
   `peer`, `otlp` push, and `HttpListenConfig::tls` all hold it, and there is no `http::ServerTls`),
   `load_client_config`, `load_server_config`, and `resolve_server_name`, all pinned to
-  `rustls::crypto::ring::default_provider()`. The pub(crate) helpers (`read_pem`, `parse_certs`,
+  `rustls::crypto::aws_lc_rs::default_provider()`. The pub(crate) helpers (`read_pem`, `parse_certs`,
   `parse_private_key`, `load_client_identity`, `build_client_config`) take the option name as the
   user wrote it, so an error says `tls.ca_file`, or `connection.sslkey` for `postgresql`, never a
   `tls` block the connector lacks; the HTTP/3 client builds its configuration through the same
@@ -279,7 +279,7 @@ valid `field`.
   there is no h2c upgrade; `"2"` is prior knowledge, so it is h2c on an http url, and `"3"` needs
   an https one. `tls { ca_file cert_file key_file }` adds a private CA as an extra root and
   presents a client certificate on the two dialling halves. Every rustls configuration is built on
-  the `ring` provider, so nothing here reaches `aws-lc-rs`. No request at build.
+  the `aws-lc-rs` provider. No request at build.
   - `mode kind` is the source's read shape. `document` is one GET spooled to a temp file and read
     through the codec's stream surface; it reports EOF at the end of that stream and re-arms,
     so `interval` re-reads the resource on every tick. `lines` reads a body that never ends as
@@ -421,7 +421,7 @@ valid `field`.
   next call takes that batch back out (`recover`); the session is reused, because tokio-postgres
   queues a `ROLLBACK` for a dropped transaction and fails a dropped `COPY` ahead of the next request.
 - `connector::mariadb`: `MariadbSource`, `MariadbSink`, one native client (`mysql_async`, rustls on
-  ring) for both MariaDB and MySQL servers; `Flavor::{Mariadb, Mysql}` is detected per connection from
+  aws-lc-rs) for both MariaDB and MySQL servers; `Flavor::{Mariadb, Mysql}` is detected per connection from
   `SELECT VERSION()` and only the SQL spelling differs (statement timeout, upsert tail). No codec:
   rows arrive typed. Source modes: `polling` (cursor column, optional tiebreak); `cdc_trigger`, either an
   operator outbox or `install_triggers #true`, where the connector creates the three row triggers and
@@ -736,6 +736,14 @@ rather than leaving it undefined, and `rdkafka_conf.c` gates its `#include <curl
 compiled even though the build is configured with `-DWITH_CURL=0`. Windows builds escape it
 because `WITHOUT_WIN32_CONFIG` leaves the macro undefined. No other repository build step needs
 any of these.
+
+Every build that links rustls (`tls` and the connectors that imply it, `service`,
+`connector-mariadb`, `connector-clickhouse`, `connector-nats`, `connector-s3`, `connector-turso`)
+compiles `aws-lc-sys`, the C library under `aws-lc-rs`. It needs a C compiler and nothing else:
+cmake, Go and bindgen belong to the FIPS build, which saci does not enable. On Windows x86-64 the
+assembly is built with NASM when `nasm` is on `PATH` and from the crate's prebuilt NASM objects
+otherwise (rustls's `aws_lc_rs` feature enables `prebuilt-nasm`), so MSVC Build Tools are enough.
+`ubuntu-latest` carries gcc, so CI installs nothing for it.
 
 ## Examples and configs
 

@@ -444,12 +444,14 @@ fn build_client_config(
         let _ = roots.add_parsable_certificates(loaded.certs);
     }
 
-    let builder = rustls::ClientConfig::builder_with_provider(crate::ring_provider().into())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            SaciError::configuration(format!("{what}: cannot build a rustls configuration: {e}"))
-        })?
-        .with_root_certificates(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| {
+        SaciError::configuration(format!("{what}: cannot build a rustls configuration: {e}"))
+    })?
+    .with_root_certificates(roots);
 
     let identity = crate::tls::load_client_identity(
         what,

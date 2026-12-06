@@ -394,7 +394,7 @@ mod tests {
 
     /// Bind the router on an ephemeral port and answer its base URL.
     async fn serve(state: ServiceState) -> String {
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");

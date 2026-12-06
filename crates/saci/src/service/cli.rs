@@ -82,7 +82,7 @@ where
         let parsed = Cli::parse();
         // `status`/`cluster status` build a reqwest client; reqwest 0.13's
         // `rustls-no-provider` needs the crypto provider installed first.
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let result = match &parsed.cmd {
             Command::Serve(args) => commands::serve::run(&parsed.global, args, &customize).await,
             Command::Validate(args) => {

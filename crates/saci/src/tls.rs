@@ -1,8 +1,8 @@
-//! Shared `rustls` (`ring` provider) TLS and mutual-TLS configuration helpers.
+//! Shared `rustls` (`aws-lc-rs` provider) TLS and mutual-TLS configuration helpers.
 //!
 //! Every connector that speaks TLS over raw TCP, Peer Arrow IPC, HTTP, or OTLP
 //! shares [`ClientTlsConfig`], [`ServerTlsConfig`], and the loaders here. All
-//! configurations are built explicitly with the `ring` provider
+//! configurations are built explicitly with [`rustls::crypto::aws_lc_rs::default_provider`]
 //! so a process-global crypto provider installed by another dependency cannot
 //! panic or swap backends silently.
 
@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls::RootCertStore;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SaciError;
-use crate::ring_provider;
 
 fn default_true() -> bool {
     true
@@ -151,7 +151,7 @@ pub(crate) fn load_client_identity(
     }
 }
 
-/// Build a `rustls::ClientConfig` using the `ring` provider and `alpn` protocols.
+/// Build a `rustls::ClientConfig` using the `aws-lc-rs` provider and `alpn` protocols.
 ///
 /// # Errors
 ///
@@ -189,7 +189,7 @@ pub(crate) fn build_client_config(
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, SaciError> {
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(default_provider());
 
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -266,7 +266,7 @@ fn extra_roots_verifier(
     )))
 }
 
-/// Build a `rustls::ServerConfig` using the `ring` provider and `alpn` protocols.
+/// Build a `rustls::ServerConfig` using the `aws-lc-rs` provider and `alpn` protocols.
 ///
 /// When `cfg.client_ca_file` is present, mutual TLS is enforced against that CA
 /// bundle.
@@ -280,7 +280,7 @@ pub fn load_server_config(
     cfg: &ServerTlsConfig,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, SaciError> {
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(default_provider());
     let cert_pem = read_pem(what, "tls.cert_file", &cfg.cert_file)?;
     let chain = parse_certs(what, "tls.cert_file", &cfg.cert_file, &cert_pem)?;
     let key_pem = read_pem(what, "tls.key_file", &cfg.key_file)?;
@@ -468,5 +468,62 @@ mod tests {
         let ovr =
             resolve_server_name("PeerSink", "127.0.0.1:9700", Some("svc.local")).expect("override");
         assert!(matches!(ovr, ServerName::DnsName(_)));
+    }
+
+    /// Move everything `from` has queued into `to`.
+    fn flight(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+        let mut wire = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut wire).expect("flight is written");
+        }
+        let mut unread = wire.as_slice();
+        while !unread.is_empty() {
+            to.read_tls(&mut unread).expect("flight is read");
+            to.process_new_packets().expect("flight is accepted");
+        }
+    }
+
+    /// The configs offer `X25519MLKEM768` first, so two `saci` endpoints agree on the
+    /// post-quantum hybrid and not on a classical curve.
+    #[test]
+    fn a_handshake_negotiates_the_hybrid_post_quantum_key_exchange() {
+        let (_dir, cert, key) = cert_pair("localhost");
+        let server = load_server_config(
+            "PeerSource",
+            &ServerTlsConfig {
+                cert_file: cert.clone(),
+                key_file: key,
+                client_ca_file: None,
+            },
+            &[],
+        )
+        .expect("server config builds");
+        let client = load_client_config(
+            "PeerSink",
+            &ClientTlsConfig {
+                ca_file: Some(cert),
+                use_platform_roots: false,
+                ..ClientTlsConfig::default()
+            },
+            &[],
+        )
+        .expect("client config builds");
+
+        let name = ServerName::try_from("localhost").expect("server name");
+        let mut client =
+            rustls::Connection::from(rustls::ClientConnection::new(client, name).expect("client"));
+        let mut server =
+            rustls::Connection::from(rustls::ServerConnection::new(server).expect("server"));
+        while client.is_handshaking() || server.is_handshaking() {
+            flight(&mut client, &mut server);
+            flight(&mut server, &mut client);
+        }
+
+        for side in [&client, &server] {
+            assert_eq!(
+                side.negotiated_key_exchange_group().map(|kx| kx.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
     }
 }

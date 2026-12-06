@@ -166,14 +166,10 @@ fn connect_opts(dsn: &str, tls: bool) -> OptsBuilder {
     let opts = OptsBuilder::from_opts(Opts::from_url(dsn).expect("the harness DSN parses"))
         .prefer_socket(false);
     if tls {
-        // A workspace build unifies both rustls backends, so rustls cannot pick
-        // a process default itself; the connector installs ring on its own
-        // connections, and the harness's direct ones need the same.
-        #[allow(
-            deprecated,
-            reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); the test installs the ring provider"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // `mysql_async` builds its rustls configuration from the process default
+        // provider; the connector installs aws-lc-rs on its own connections, and
+        // the harness's direct ones need the same.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         opts.ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(true))
     } else {
         opts

@@ -3113,12 +3113,8 @@ fn serve_h3(certificate: &Certificate, status: u16, body: Vec<u8>) -> (String, q
     let signing: rustls_pki_types::PrivateKeyDer<'static> =
         rustls_pki_types::pem::PemObject::from_pem_slice(&key[..]).expect("key pem");
 
-    #[allow(
-        deprecated,
-        reason = "rustls 0.23.48 deprecates `ring::default_provider` (no post-quantum key exchange); the test installs the ring provider"
-    )]
     let mut config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
     .expect("versions")

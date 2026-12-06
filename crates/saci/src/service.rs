@@ -41,22 +41,22 @@ pub mod cli;
 #[cfg(feature = "service")]
 mod operator_builder;
 
-/// Install the workspace's `ring` crypto provider for reqwest's rustls.
+/// Install the workspace's `aws-lc-rs` crypto provider for reqwest's rustls.
 ///
 /// reqwest 0.13's `rustls-no-provider` feature links rustls without a crypto
 /// provider and refuses to build a `Client` until one is installed. The
-/// workspace standardises on `ring` (the TLS backend the `postgresql` connector
-/// links), so every reqwest user (the CLI's `status`/`cluster` commands and
-/// the HTTP test clients) calls this before constructing a client.
+/// workspace standardises on `aws-lc-rs`, the provider every connector's TLS
+/// path is built on, so every reqwest user (the CLI's `status`/`cluster`
+/// commands and the HTTP test clients) calls this before constructing a client.
 /// Idempotent and process-global: a provider another caller installed, or a
 /// racing install from another thread, is left in place.
 #[cfg(feature = "service")]
-pub fn install_ring_provider() {
+pub fn install_aws_lc_rs_provider() {
     use std::sync::OnceLock;
 
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let _ = crate::ring_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 #[cfg(feature = "service-cluster")]
