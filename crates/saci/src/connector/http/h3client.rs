@@ -1,10 +1,8 @@
-//! The direct HTTP/3 client: `h3` over `h3-quinn` over `quinn`, on `ring`.
+//! The direct HTTP/3 client: `h3` over `h3-quinn` over `quinn`, on `aws-lc-rs`.
 //!
 //! reqwest 0.13 does carry an `http3` feature, but it is `compile_error!`-gated
-//! behind `--cfg reqwest_unstable` and implies `rustls`, which implies
-//! `aws-lc-rs`. The workspace links `ring` and keeps `aws-lc-rs` out of every
-//! bundle, so HTTP/3 is spoken here instead of through reqwest, and the shape
-//! above this module is the same either way: one
+//! behind `--cfg reqwest_unstable`, so HTTP/3 is spoken here instead of through
+//! reqwest, and the shape above this module is the same either way: one
 //! [`Exchange`](crate::connector::http::client::Exchange) per request.
 //!
 //! One connection is kept and reused across requests to the same authority, the
@@ -311,7 +309,7 @@ mod tests {
     use crate::connector::http::tls::{self, TlsFiles};
 
     fn client() -> Client {
-        crate::connector::http::client::install_ring();
+        crate::connector::http::client::install_aws_lc_rs();
         let loaded = tls::load_client("HttpSource", &TlsFiles::default()).expect("no files");
         Client::new(
             "HttpSource",

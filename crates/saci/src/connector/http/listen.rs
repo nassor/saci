@@ -246,7 +246,7 @@ impl HttpListenSource {
             )));
         }
 
-        client::install_ring();
+        client::install_aws_lc_rs();
         let (tcp_tls, quic_tls) = match &tls {
             None => (None, None),
             Some(files) => {

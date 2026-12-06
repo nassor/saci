@@ -176,9 +176,9 @@ impl ToxiproxyClient {
     pub fn new(api_port: u16) -> Self {
         // reqwest's `rustls-no-provider` refuses to build a client until a
         // crypto provider is installed. The chaos binaries also build without
-        // `service`, so `saci::service::install_ring_provider` is not always
+        // `service`, so `saci::service::install_aws_lc_rs_provider` is not always
         // there; a second install is a no-op.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Self { api_port }
     }
 

@@ -239,7 +239,7 @@ workflow "plain" {
     async fn serve(state: ServiceState) -> String {
         // The tests drive the router with a reqwest client, which refuses to
         // build without an installed crypto provider.
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");

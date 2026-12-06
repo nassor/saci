@@ -406,12 +406,12 @@ fn init_statements(sink: bool, flavor: Flavor, statement_timeout_ms: u64) -> Vec
     statements
 }
 
-/// The workspace's `ring` crypto provider, installed on first force.
+/// The workspace's `aws-lc-rs` crypto provider, installed on first force.
 ///
 /// Process global and idempotent: a provider another crate installed first, or
 /// a racing install from another thread, is left in place.
-static RING_PROVIDER: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+static AWS_LC_RS_PROVIDER: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 });
 
 /// The TLS options `ssl_mode` and `ssl_ca` ask for, or `None` for `disabled`.
@@ -433,7 +433,7 @@ fn ssl_opts(what: &str, cfg: &ConnectionConfig) -> Result<Option<mysql_async::Ss
     };
     // `mysql_async` builds its rustls configuration without naming a provider,
     // so one must be the process default before the first handshake.
-    std::sync::LazyLock::force(&RING_PROVIDER);
+    std::sync::LazyLock::force(&AWS_LC_RS_PROVIDER);
     if let Some(path) = &cfg.ssl_ca {
         let pem = std::fs::read(path).map_err(|e| {
             SaciError::configuration(format!(
@@ -911,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tls_ssl_mode_leaves_a_ring_crypto_provider_installed_for_the_driver() {
+    fn a_tls_ssl_mode_leaves_an_aws_lc_rs_crypto_provider_installed_for_the_driver() {
         let mut cfg = base();
         cfg.ssl_mode = SslModeConfig::VerifyIdentity;
         let _ = connector(&cfg);

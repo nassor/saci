@@ -640,10 +640,10 @@ pub(crate) struct SchemaRegistryClient {
 }
 
 impl SchemaRegistryClient {
-    /// Construct a client from `config`, installing the rustls `ring` provider if
+    /// Construct a client from `config`, installing the rustls `aws-lc-rs` provider if
     /// none is active yet.
     pub(crate) fn new(config: SchemaRegistryConfig) -> Result<Self, SaciError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         if config.endpoint.trim().is_empty() {
             return Err(SaciError::configuration(
                 "avro registry: 'registry_url' must not be empty",

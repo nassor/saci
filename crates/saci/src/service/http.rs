@@ -683,7 +683,7 @@ mod tests {
         let cancel = CancellationToken::new();
         // Every test in this module drives the server with a reqwest client,
         // which 0.13 refuses to build without an installed crypto provider.
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
 
@@ -903,7 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn serve_http_on_serves_on_the_listener_it_is_handed() {
-        crate::service::install_ring_provider();
+        crate::service::install_aws_lc_rs_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();

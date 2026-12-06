@@ -261,7 +261,7 @@ impl Harness {
     }
 
     async fn start_with_builder(config_path: &std::path::Path, builder: ServiceBuilder) -> Self {
-        saci::service::install_ring_provider();
+        saci::service::install_aws_lc_rs_provider();
         let config = ServiceConfig::load(config_path).expect("config loads");
 
         let mut factory = builder.into_factory(&config);

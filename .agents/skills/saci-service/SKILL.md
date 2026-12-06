@@ -77,7 +77,7 @@ and `service-cluster` stay opt-in because a cluster node is a deliberate deploym
   feature is a library module.
   `tls` is enabled by the connectors that speak rustls (`connector-http`, `connector-peer`,
   `connector-tcp`, `connector-otlp`, `connector-postgresql`) and by `codec-avro`, which takes only
-  its `rustls` dependency (the registry client is a `reqwest` client that installs the `ring`
+  its `rustls` dependency (the registry client is a `reqwest` client that installs the `aws-lc-rs`
   provider itself and uses none of `saci::tls`'s helpers), while `connector-mariadb` and
   `connector-clickhouse` compile rustls
   directly. `crypto` enables `saci::crypto` (whole-payload and field-level AEAD) and is included

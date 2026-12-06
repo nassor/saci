@@ -1,7 +1,7 @@
 //! End-to-end demonstration of SACI layered encryption:
 //!
 //! 1. **Transport mTLS + field-level AEAD (`PeerSink` -> `PeerSource`)**:
-//!    mutual TLS over `rustls` (`ring` provider) combined with selective
+//!    mutual TLS over `rustls` (`aws-lc-rs` provider) combined with selective
 //!    field-level AEAD (`EncryptingSink` / `DecryptingSource`) that encrypts
 //!    sensitive columns before serialization and restores their exact Arrow
 //!    types on receipt.

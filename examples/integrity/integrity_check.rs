@@ -2285,7 +2285,7 @@ struct Prepared {
 async fn prepare(args: &Args, cancel: &CancellationToken) -> Result<Prepared, String> {
     // reqwest 0.13's `rustls-no-provider` refuses to build a client until a
     // crypto provider is installed.
-    saci::service::install_ring_provider();
+    saci::service::install_aws_lc_rs_provider();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

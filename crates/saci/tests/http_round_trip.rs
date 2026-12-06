@@ -3114,7 +3114,7 @@ fn serve_h3(certificate: &Certificate, status: u16, body: Vec<u8>) -> (String, q
         rustls_pki_types::pem::PemObject::from_pem_slice(&key[..]).expect("key pem");
 
     let mut config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
     .expect("versions")

@@ -155,7 +155,7 @@
 //! crate ever logs a DSN, user or password: every message names the target as
 //! `host:port/db` only.
 //!
-//! TLS is rustls on the `ring` provider.
+//! TLS is rustls on the `aws-lc-rs` provider.
 //!
 //! # Cargo features
 //!

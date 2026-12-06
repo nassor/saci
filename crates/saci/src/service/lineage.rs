@@ -1451,7 +1451,7 @@ impl LineageDispatcher {
         let api_key = cfg.api_key.clone();
         let timeout = Duration::from_millis(cfg.timeout_ms.max(1));
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            crate::service::install_ring_provider();
+            crate::service::install_aws_lc_rs_provider();
             let client = reqwest::Client::builder().timeout(timeout).build().ok();
             let (tx, mut rx) = mpsc::channel::<WorkerMsg>(256);
             *slot = Some(tx);
