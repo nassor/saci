@@ -2,15 +2,15 @@
 //!
 //! Every connector that speaks TLS over raw TCP, Peer Arrow IPC, HTTP, or OTLP
 //! shares [`ClientTlsConfig`], [`ServerTlsConfig`], and the loaders here. All
-//! configurations are built explicitly with [`rustls::crypto::ring::default_provider`]
+//! configurations are built explicitly with the `ring` provider
 //! so a process-global crypto provider installed by another dependency cannot
 //! panic or swap backends silently.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::ring_provider;
 use rustls::RootCertStore;
-use rustls::crypto::ring::default_provider;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -189,7 +189,7 @@ pub(crate) fn build_client_config(
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, SaciError> {
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(ring_provider());
 
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
@@ -280,7 +280,7 @@ pub fn load_server_config(
     cfg: &ServerTlsConfig,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, SaciError> {
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(ring_provider());
     let cert_pem = read_pem(what, "tls.cert_file", &cfg.cert_file)?;
     let chain = parse_certs(what, "tls.cert_file", &cfg.cert_file, &cert_pem)?;
     let key_pem = read_pem(what, "tls.key_file", &cfg.key_file)?;

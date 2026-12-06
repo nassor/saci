@@ -139,7 +139,7 @@ impl Body {
 /// Process global and idempotent: a provider another crate installed first, or
 /// a racing install from another thread, is left in place.
 static RING_PROVIDER: LazyLock<()> = LazyLock::new(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 });
 
 /// Install the `ring` provider, once per process.

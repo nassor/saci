@@ -411,7 +411,7 @@ fn init_statements(sink: bool, flavor: Flavor, statement_timeout_ms: u64) -> Vec
 /// Process global and idempotent: a provider another crate installed first, or
 /// a racing install from another thread, is left in place.
 static RING_PROVIDER: std::sync::LazyLock<()> = std::sync::LazyLock::new(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider().install_default();
 });
 
 /// The TLS options `ssl_mode` and `ssl_ca` ask for, or `None` for `disabled`.

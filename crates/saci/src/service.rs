@@ -56,7 +56,7 @@ pub fn install_ring_provider() {
 
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider().install_default();
     });
 }
 #[cfg(feature = "service-cluster")]

@@ -723,6 +723,7 @@ async fn a_span_with_a_wrong_length_id_is_reported_as_rejected() {
 fn install_ring() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        #[allow(deprecated, reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum suites; saci pins ring")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

@@ -178,6 +178,10 @@ impl ToxiproxyClient {
         // crypto provider is installed. The chaos binaries also build without
         // `service`, so `saci::service::install_ring_provider` is not always
         // there; a second install is a no-op.
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum suites; saci pins ring"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Self { api_port }
     }

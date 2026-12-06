@@ -1491,6 +1491,10 @@ impl TlsClientPaths {
     }
 
     fn mysql_ssl_opts(&self) -> Result<mysql_async::SslOpts, String> {
+        #[allow(
+            deprecated,
+            reason = "rustls 0.23.48 deprecates the ring provider for lacking post-quantum suites; saci pins ring"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let pem = std::fs::read(&self.ca_file)
             .map_err(|e| format!("read mariadb ssl_ca {}: {e}", self.ca_file.display()))?;
