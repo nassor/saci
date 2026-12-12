@@ -5,6 +5,10 @@ on:
       branches: [ "main" ]
   pull_request:
       branches: [ "main" ]
+  # Cargo.lock is not committed, so each run resolves the newest compatible dependencies.
+  # The daily run reports a break caused by a new upstream release on the day it appears.
+  schedule:
+    - cron: "17 5 * * *"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
