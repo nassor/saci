@@ -528,6 +528,32 @@ impl RedbSharedStore {
         }
     }
 
+    /// Every table of this node's replica, as
+    /// [`dump_state`](crate::distributed::consensus::state_machine::dump_state)
+    /// returns it: master batches, claims, checkpoints, instances and metadata.
+    /// A blocking read of the whole replica, meant for diagnostics and tests
+    /// that wait on committed state rather than on a processor having run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local replica cannot be read.
+    pub fn dump_state(
+        &self,
+    ) -> SaciResult<crate::distributed::consensus::state_machine::DumpedState> {
+        use crate::distributed::consensus::state_machine::dump_state;
+        match self {
+            Self::SingleNode(s) => dump_state(&s.db),
+            #[cfg(feature = "distributed-raft")]
+            Self::MultiNode(m) => {
+                let db = m
+                    .read_db
+                    .lock()
+                    .map_err(|_| SaciError::store("read DB mutex poisoned"))?;
+                dump_state(&db)
+            }
+        }
+    }
+
     /// Lease, in milliseconds, that this store grants a claim it hands out.
     ///
     /// Set by [`with_lease_ttl_millis`](Self::with_lease_ttl_millis), otherwise
