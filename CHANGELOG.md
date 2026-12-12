@@ -7,6 +7,9 @@
 
 ### Added
 
+- `RedbSharedStore::dump_state` reads every table of the node's replica (master batches, claims,
+  checkpoints, instances, metadata), the shape `state_machine::dump_state` returns, so a caller can
+  wait on committed claim state rather than on a processor having run.
 - `connector-udp`: the source's `multicast_interface` key names the local IPv4 address of the
   interface to join `multicast_group` on, e.g. `"127.0.0.1"`; without it the OS picks the
   interface of its multicast route, as before.
