@@ -27,7 +27,9 @@ description: Use when writing, building, hosting, testing or documenting a SACI 
   drift gate, config delivery, and cross-batch state.
 - `saci-macros`: the proc-macro crate, `#[derive(Component)]` (`component.rs`), `#[transform]` and
   `#[fold]` (`system.rs`), `#[processor]` (`processor.rs`) and `#[plugin]` (`plugin.rs`),
-  re-exported at the `saci` root, so an authoring crate never depends on it directly.
+  re-exported at the `saci` root, so an authoring crate never depends on it directly. A `Vec<u8>`
+  field is a `List` of `UInt8`; put `#[serde(with = "serde_bytes")]` on it (with `serde_bytes` as a
+  direct dependency) for one `Binary` cell per row.
 
 `crates/saci/wit/pipeline.wit` is the canonical `saci:pipeline@0.4.0` WIT package. The processor
 exports two functions:

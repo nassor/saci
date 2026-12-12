@@ -285,7 +285,8 @@ replicates:
   idempotent); `read_removed_members` and `read_rebalanced_width` read both keys.
   `PoisonBatch` sets `BatchStatus::Poisoned` and, in the same transaction, adds the id to
   `KEY_SM_POISONED_BATCHES` (same shape), read by `read_poisoned_batches` and
-  `RedbSharedStore::poisoned_batches`. A poisoned batch is never claimable:
+  `RedbSharedStore::poisoned_batches` (`RedbSharedStore::dump_state` reads the whole replica the
+  same way). A poisoned batch is never claimable:
   `find_first_pending_claim` skips it, `apply_claim_row_range` answers `batch_id {id} is
   poisoned` (which `claim_next_batch` turns into `Ok(None)`), and `restore_state` re-queues only
   `Active` batches. `RegisterMasterBatch` of a poisoned id answers `ConsensusResponse::Error`

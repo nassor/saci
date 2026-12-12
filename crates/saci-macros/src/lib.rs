@@ -56,6 +56,9 @@ const PIPELINE_WIT: &str = include_str!("../wit/pipeline.wit");
 ///   per process, pinned to the 32-bit offset forms (`Utf8`, `List`, `Binary`)
 ///   that every non-Rust SACI codec assumes. Field order is declaration order,
 ///   which is what the schema fingerprint hashes.
+///   A `Vec<u8>` field is a `List` of `UInt8`; put
+///   `#[serde(with = "serde_bytes")]` on it (with `serde_bytes` as a direct
+///   dependency) for one `Binary` cell per row.
 ///
 /// It also declares one `FieldRef` constant per field, named after the field
 /// in upper case (`usd_amount` → `Order::USD_AMOUNT`) and pointing at the

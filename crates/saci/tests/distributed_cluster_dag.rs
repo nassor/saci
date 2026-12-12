@@ -5056,8 +5056,10 @@ async fn sender_crash_mid_shuffle_rereads_without_loss() {
 /// The leader stops while the cluster works through 30 registered batches:
 /// the survivors elect a new leader and finish every batch, and the replica
 /// holds every batch's claim as completed and nothing poisoned. The lease
-/// outlasts the election, so a claim in flight when the leader stops retries
-/// its writes until the new leader answers rather than waiting out the lease.
+/// outlasts the election, so a claim in flight on a survivor when the leader
+/// stops retries its writes until the new leader answers rather than waiting
+/// out the lease. A batch the stopped leader itself ran but never acknowledged
+/// waits out its lease and runs again on a survivor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_stop_mid_registered_batches_completes_every_batch() {
     use saci::distributed::consensus::state_machine::dump_state;
@@ -5127,9 +5129,31 @@ async fn leader_stop_mid_registered_batches_completes_every_batch() {
             seen.len() == 1 && seen.first().is_some_and(|l| l.is_some_and(|l| l != leader))
         })
         .await;
-        wait_until("every batch finished", Duration::from_secs(60), || {
-            total_finished() >= BATCHES as usize
-        })
+        // A batch the stopped leader ran but never acknowledged has run, yet
+        // its claim stays open until the lease runs out and a survivor runs
+        // it again: wait for the survivors' replicas to commit every batch's
+        // claim as completed, not for the processors' counters.
+        let all_completed = |c: &ClusterController| {
+            let Ok((batches, claims, _, _, _)) = c.store().dump_state() else {
+                return false;
+            };
+            let ids: BTreeSet<u64> = batches.iter().map(|b| b.batch_id).collect();
+            let completed: BTreeSet<u64> = claims
+                .iter()
+                .filter(|(_, claim)| claim.status == ClaimStatus::Completed)
+                .map(|(_, claim)| claim.batch_id)
+                .collect();
+            ids.len() == BATCHES as usize
+                && completed == ids
+                && claims
+                    .iter()
+                    .all(|(_, claim)| claim.status == ClaimStatus::Completed)
+        };
+        wait_until(
+            "every batch's claim completed",
+            Duration::from_secs(90),
+            || rest.iter().all(|c| all_completed(c)),
+        )
         .await;
         // `finished` counts the processor, which runs before the ack: let the
         // last acks commit before the survivors, the quorum, stop together.
