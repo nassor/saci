@@ -122,7 +122,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     # The narrowest runnable service plus the channel connector the service unit
     # tests drive. It carries neither processor host and no windowing engine,
@@ -165,7 +165,7 @@ jobs:
       run: cargo nextest run --workspace --lib
 
     # The `server` bundle, which is what `cargo install saci --features
-    # server` produces. It registers 12 of the 28 connector type names in
+    # server` produces. It registers 8 of the 18 connector type names in
     # `BUILTIN_CONNECTOR_FEATURES` (the channel, file, HTTP, TCP, UDP, peer
     # and redb connectors), a partial set neither neighbouring step reaches:
     # the reduced build above registers only the channel connector, the
@@ -253,7 +253,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     - name: Build smoketest WASM component
       run: cargo build --release -p saci-processor-smoketest --target wasm32-wasip3
@@ -303,7 +303,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     # One of two #[ignore]d tests in crates/: a five-node Raft cluster behind
     # Toxiproxy, chaos-injecting latency/bandwidth/reset-peer/partition
@@ -358,7 +358,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     # Only the flavour under test gets an image variable: the harness reads
     # an empty one as a value, not as unset.
@@ -411,7 +411,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     - name: Build smoketest WASM component
       run: cargo build --release -p saci-processor-smoketest --target wasm32-wasip3
@@ -471,7 +471,7 @@ jobs:
     - name: Install cargo-nextest
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-nextest@0.9.143
+        tool: cargo-nextest@0.9.152
 
     - uses: actions/download-artifact@v5
       with:
@@ -591,7 +591,7 @@ jobs:
     - name: Install component tooling
       uses: taiki-e/install-action@v2
       with:
-        tool: wasm-tools@1.246.2,cargo-nextest@0.9.143
+        tool: wasm-tools@1.246.2,cargo-nextest@0.9.152
 
     # Go version pinned in examples/plugins/settle-go/PINS.md.
     - uses: actions/setup-go@v6

@@ -241,7 +241,7 @@ parquet       = { workspace = true, optional = true }
 
 # Connectors
 reqwest       = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
-rustls        = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls        = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
@@ -250,8 +250,8 @@ http-body-util = { version = "0.1", optional = true }
 hyper         = { version = "1", features = ["server", "http1", "http2"], optional = true }
 hyper-util    = { version = "0.1", features = ["server-auto", "tokio"], optional = true }
 tokio-rustls  = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"], optional = true }
-h3            = { version = "0.0.8", optional = true }
-h3-quinn      = { version = "0.0.10", optional = true }
+h3            = { version = "0.0.9", optional = true }
+h3-quinn      = { version = "0.0.12", optional = true }
 quinn         = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 brotli        = { version = "9.1.3", optional = true }
 flate2        = { version = "1", optional = true }
@@ -274,7 +274,7 @@ clickhouse    = { workspace = true, optional = true }
 url           = { version = "2", optional = true }
 turso         = { workspace = true, optional = true }
 object_store  = { version = "0.14.2", default-features = false, features = ["aws", "gcp", "azure"], optional = true }
-roaring       = { version = "0.11.5", optional = true }
+roaring       = { version = "0.12.0", optional = true }
 apache-avro   = { version = "0.23.0", features = ["snappy", "zstandard"], optional = true }
 chrono        = { version = "0.4.45", default-features = false, features = ["clock", "std"], optional = true }
 redb          = { workspace = true, optional = true }
@@ -320,7 +320,7 @@ base64        = { workspace = true }
 clickhouse    = { workspace = true }
 criterion     = { workspace = true }
 # The reference engine the `vs_datafusion_q6` bench measures against.
-datafusion    = { version = "55", default-features = false, features = ["sql", "parquet"] }
+datafusion    = { version = "56", default-features = false, features = ["sql", "parquet"] }
 dotenvy       = { workspace = true }
 futures       = { workspace = true }
 libc          = { workspace = true }
@@ -340,14 +340,14 @@ redb          = { workspace = true }
 reqwest       = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "blocking"] }
 # The provider the dev-dependency reqwest needs: `rustls-no-provider` refuses
 # to build a client until one is installed, whatever features the build names.
-rustls        = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls        = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde         = { workspace = true }
 serde_arrow   = { workspace = true }
 serde_json    = { workspace = true }
 sha3          = { workspace = true }
 socket2       = { workspace = true }
 tempfile      = { workspace = true }
-testcontainers = { version = "0.28", default-features = false, features = ["aws-lc-rs"] }
+testcontainers = { version = "0.29.2", default-features = false, features = ["aws-lc-rs"] }
 tokio         = { workspace = true, features = ["fs"] }
 tokio-postgres = "0.7.18"
 tokio-util    = { workspace = true }
