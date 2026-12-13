@@ -580,7 +580,7 @@ where
                 {
                     Ok(_) => {}
                     Err(e) => {
-                        self.release_and_count(&claim, progress).await;
+                        self.release_after_renewal(&claim, &e, progress).await;
                         return Err(SaciError::generic(format!(
                             "lease renewal failed for claim {}: {e}",
                             claim.claim_id
@@ -619,9 +619,7 @@ where
                             error = %e,
                             "mid-execution lease renewal failed; cancelling run_batch"
                         );
-                        #[cfg(not(feature = "tracing"))]
-                        let _ = e;
-                        return;
+                        return e;
                     }
                 }
             };
@@ -634,7 +632,7 @@ where
 
             enum RunOutcome {
                 Ran(SaciResult<RuntimeOutput>),
-                RenewalFailed,
+                RenewalFailed(SaciError),
             }
             let runtime = &*self.runtime;
             // The contextual parent of whatever the runtime opens: `pipeline.run`
@@ -659,7 +657,7 @@ where
             let outcome = tokio::select! {
                 biased;
                 result = run => RunOutcome::Ran(result),
-                () = renewal_branch => RunOutcome::RenewalFailed,
+                e = renewal_branch => RunOutcome::RenewalFailed(e),
             };
 
             #[cfg(feature = "tracing")]
@@ -673,9 +671,9 @@ where
 
             let run_result: SaciResult<RuntimeOutput> = match outcome {
                 RunOutcome::Ran(r) => r,
-                RunOutcome::RenewalFailed => {
+                RunOutcome::RenewalFailed(e) => {
                     self.workflow_metrics.pass_error();
-                    self.release_and_count(&claim, progress).await;
+                    self.release_after_renewal(&claim, &e, progress).await;
                     if !self.back_off(progress, &shutdown).await {
                         return Ok(processed);
                     }
@@ -971,6 +969,23 @@ where
         }
 
         Ok(processed)
+    }
+
+    /// Release `claim` after its lease renewal failed with `error`. A renewal
+    /// still leaderless when the lease ran out (`SaciError::Distributed`) is
+    /// not the batch's fault, so, as for a save, the release is not counted
+    /// toward poisoning; any other failure is.
+    async fn release_after_renewal(
+        &self,
+        claim: &BatchClaim,
+        error: &SaciError,
+        progress: &mut RunProgress,
+    ) {
+        if matches!(error, SaciError::Distributed(_)) {
+            Self::release_with_log(&self.store, claim).await;
+        } else {
+            self.release_and_count(claim, progress).await;
+        }
     }
 
     /// Release `claim` and count the release against its batch; poison the
@@ -1585,6 +1600,91 @@ mod tests {
             result.is_err(),
             "expected lease expiry error, got {result:?}"
         );
+    }
+
+    /// A partition source whose renewals always find no leader, on a short
+    /// lease, and which counts `poison_batch` calls.
+    struct LeaderlessRenewalSource {
+        inner: MemoryStore,
+        poisoned: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PartitionSource for LeaderlessRenewalSource {
+        async fn claim_next_batch(&self, id: Uuid) -> SaciResult<Option<BatchClaim>> {
+            Ok(self
+                .inner
+                .claim_next_batch(id)
+                .await?
+                .map(|claim| BatchClaim {
+                    lease_expires_at: now_millis() + 300,
+                    lease_ttl_millis: 300,
+                    ..claim
+                }))
+        }
+        async fn renew_claim(&self, _claim_id: Uuid, _instance_id: Uuid) -> SaciResult<u64> {
+            Err(SaciError::distributed("no leader"))
+        }
+        async fn ack_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.inner.ack_claim(claim_id, instance_id).await
+        }
+        async fn release_claim(&self, claim_id: Uuid, instance_id: Uuid) -> SaciResult<()> {
+            self.inner.release_claim(claim_id, instance_id).await
+        }
+        async fn poison_batch(&self, _batch_id: u64) -> SaciResult<()> {
+            self.poisoned.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+        fn should_renew(&self, _claim: &BatchClaim) -> bool {
+            true
+        }
+    }
+
+    #[async_trait]
+    impl CheckpointStore for LeaderlessRenewalSource {
+        async fn save_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+            ipc_bytes: Vec<u8>,
+            schema_id: u32,
+        ) -> SaciResult<()> {
+            self.inner
+                .save_checkpoint(claim_id, stage_idx, ipc_bytes, schema_id)
+                .await
+        }
+        async fn load_checkpoint(
+            &self,
+            claim_id: Uuid,
+            stage_idx: u32,
+        ) -> SaciResult<Option<Checkpoint>> {
+            self.inner.load_checkpoint(claim_id, stage_idx).await
+        }
+    }
+
+    /// A renewal still leaderless when the lease runs out releases the claim
+    /// without counting it toward poisoning, as a leaderless save does.
+    #[tokio::test]
+    async fn a_leaderless_renewal_is_not_counted_toward_poisoning() {
+        let inner = MemoryStore::new();
+        inner.register(0, 10);
+        let poisoned = Arc::new(AtomicUsize::new(0));
+        let source = LeaderlessRenewalSource {
+            inner,
+            poisoned: Arc::clone(&poisoned),
+        };
+        let pipeline =
+            Pipeline::new("test").system(system_fn(SystemMeta::new("noop"), |_data| Ok(())));
+        let config = RunnerConfig {
+            max_batches: Some(1),
+            max_claim_releases: 1,
+            checkpoint_strategy: CheckpointStrategy::None,
+            ..Default::default()
+        };
+        let runner = DistributedRunner::new(source, Box::new(pipeline), config);
+        let result = runner.run(empty_data).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(poisoned.load(AtomicOrdering::SeqCst), 0);
     }
 
     /// Partition source that counts `release_claim` and `ack_claim` calls and delegates

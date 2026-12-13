@@ -3094,4 +3094,65 @@ mod tests {
             assert!(err.message().contains("column mapping"), "{err}");
         }
     }
+
+    /// The snapshot of a table that holds only its creating commit.
+    async fn created(
+        protocol: Json,
+        schema_string: &str,
+        config: &[(&str, &str)],
+    ) -> TableSnapshot {
+        let dir = TempDir::new().expect("temp dir");
+        write_commit(
+            dir.path(),
+            0,
+            &[protocol, metadata_line(schema_string, &[], config)],
+        );
+        load(&LocalTableStorage::new(dir.path()), None, None)
+            .await
+            .expect("snapshot")
+    }
+
+    #[tokio::test]
+    async fn write_refusals_by_name() {
+        let text = schema_to_string(&schema()).expect("schema string");
+        let refusal = |snap: &TableSnapshot, op: TableOp| {
+            check_writable(snap, op)
+                .expect_err("not writable")
+                .message()
+                .to_string()
+        };
+
+        let snap = created(protocol_line(1, 4), &text, &[]).await;
+        let e = refusal(&snap, TableOp::Append);
+        assert!(e.contains("minWriterVersion 4"), "{e}");
+
+        let features = json!({"protocol": {
+            "minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["rowTracking"],
+        }});
+        let snap = created(features, &text, &[]).await;
+        let e = refusal(&snap, TableOp::Append);
+        assert!(e.contains("writer feature 'rowTracking'"), "{e}");
+
+        let snap = created(protocol_line(1, 2), &text, &[("delta.appendOnly", "true")]).await;
+        for op in [TableOp::Overwrite, TableOp::Merge] {
+            let e = refusal(&snap, op);
+            assert!(e.contains("append-only"), "{op:?}: {e}");
+        }
+        check_writable(&snap, TableOp::Compact).expect("compaction changes no data");
+        check_writable(&snap, TableOp::Append).expect("an append-only table takes appends");
+
+        let config = [("delta.enableChangeDataFeed", "true")];
+        let snap = created(protocol_line(1, 2), &text, &config).await;
+        let e = refusal(&snap, TableOp::Append);
+        assert!(e.contains("enableChangeDataFeed"), "{e}");
+
+        let invariant = json!({"type": "struct", "fields": [{
+            "name": "id", "type": "long", "nullable": false,
+            "metadata": {"delta.invariants": "{\"expression\":{\"expression\":\"id > 0\"}}"},
+        }]})
+        .to_string();
+        let snap = created(protocol_line(1, 2), &invariant, &[]).await;
+        let e = refusal(&snap, TableOp::Append);
+        assert!(e.contains("delta.invariants"), "{e}");
+    }
 }

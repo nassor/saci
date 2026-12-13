@@ -15,7 +15,7 @@ also on.
 
 ```toml,name=One dependency, one feature per connector
 # From crates.io.
-saci = { version = "0.1", default-features = false, features = ["connector-file", "codec-csv"] }
+saci = { version = "0.4", default-features = false, features = ["connector-file", "codec-csv"] }
 
 # In a clone of the repository.
 saci = { path = "crates/saci", default-features = false, features = ["connector-file", "codec-csv"] }

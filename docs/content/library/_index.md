@@ -193,10 +193,10 @@ All of them share one `saci::pipeline::Pipeline`.
 
 ```toml,name=Two dependency shapes
 # The engine alone: no wasmtime, no HTTP.
-saci = "0.1"
+saci = "0.4"
 
 # The engine plus the runners, the registry and the wasm host.
-saci = { version = "0.1", features = ["service", "wasm-host"] }
+saci = { version = "0.4", features = ["service", "wasm-host"] }
 ```
 
 Add `connector-file` plus a `codec-*` feature for each format you

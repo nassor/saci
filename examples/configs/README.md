@@ -362,7 +362,7 @@ with the features it needs:
 
 ```toml
 [dependencies]
-saci = { version = "0.1", default-features = false, features = ["service", "wasm-host", "connector-file", "codec-csv"] }
+saci = { version = "0.4", default-features = false, features = ["service", "wasm-host", "connector-file", "codec-csv"] }
 ```
 
 Its `main` calls `saci::service::cli::main_with`. The closure receives the `ServiceBuilder` that

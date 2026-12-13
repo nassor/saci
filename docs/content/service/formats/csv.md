@@ -120,7 +120,7 @@ Writing takes the columns of each batch it is handed and stores no schema of its
 | `quote` | string | `"\""` | quoting character byte |
 | `escape` | string | none | escape byte inside quoted fields: one ASCII byte that differs from `quote` |
 | `comment` | string | none | comment line prefix byte: one ASCII byte |
-| `null_value` | string | none | literal string written and parsed as null |
+| `null_value` | string | none | literal string written as null, and parsed as null on read only when `null_regex` is unset |
 | `null_regex` | string | none | regex pattern matching null cells on read |
 | `truncated_rows` | bool | `#false` | permit short trailing rows on read |
 

@@ -47,7 +47,7 @@ refusal below as an `Err` from that one call.
 
 Across workflows, `ServiceConfig::validate` adds:
 
-- Cluster mode declares exactly one workflow.
+- At least one workflow is declared.
 - Workflow ids are unique.
 - Every declared id, `codec` ids included, is unique across all workflows.
   The metric attribution keys are bare node ids, so an overlap would double

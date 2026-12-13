@@ -25,6 +25,17 @@ boundary. A patch-release drift here can silently corrupt `Dataset` round-trips
 between host and processor. Do NOT relax this pin without running the
 `wasm_processor` round-trip gate.
 
+## Other exact pins
+
+The workspace `Cargo.toml` pins two more crates exactly:
+
+- `parquet = "=60.2.0"` moves with the arrow crates. The workspace links one
+  arrow release line, and the Parquet checkpoint format behind the
+  `parquet-checkpoint` feature is written with it.
+- `turso = "=0.8.4"` is an embedded pre-1.0 database engine. Bump it on
+  purpose, with the `turso_source_polling` and `turso_synced_roundtrip` suites
+  green.
+
 ## WIT smoke check
 
 Run from the repo root to confirm the WIT parses cleanly:

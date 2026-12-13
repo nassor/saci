@@ -69,7 +69,11 @@ pub enum LineageEmitMode {
 #[serde(deny_unknown_fields)]
 pub struct LineageConfig {
     /// Enable lineage collection and emission.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "crate::service::config::flexible::de_bool_flexible"
+    )]
     pub enabled: bool,
     /// Optional OpenLineage collector HTTP endpoint (for example `http://localhost:5000/api/v1/lineage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +96,8 @@ pub struct LineageConfig {
     /// HTTP request timeout in milliseconds (default `5000`).
     #[serde(
         default = "default_timeout_ms",
-        skip_serializing_if = "is_default_timeout"
+        skip_serializing_if = "is_default_timeout",
+        deserialize_with = "crate::service::config::flexible::de_u64_flexible"
     )]
     pub timeout_ms: u64,
 }
@@ -117,7 +122,7 @@ impl LineageConfig {
     /// # Errors
     ///
     /// Returns [`SaciError::Configuration`] when `namespace` is empty, `endpoint`
-    /// is empty, or `timeout_ms == 0`.
+    /// is empty or not an `http`/`https` URL, or `timeout_ms == 0`.
     pub fn validate(&self) -> SaciResult<()> {
         if self.namespace.trim().is_empty() {
             return Err(SaciError::configuration(
@@ -130,6 +135,9 @@ impl LineageConfig {
             return Err(SaciError::configuration(
                 "lineage: 'endpoint' must not be empty when set",
             ));
+        }
+        if let Some(ep) = &self.endpoint {
+            crate::service::alert::check_http_url("lineage", "'endpoint'", ep)?;
         }
         if self.timeout_ms == 0 {
             return Err(SaciError::configuration(
@@ -918,8 +926,17 @@ fn propagate_operator_lineage(
                 .and_then(|m| m.get("right_prefix"))
                 .and_then(ConfigValue::as_str)
                 .unwrap_or("right_");
+            // Semi and anti joins emit only the left side's columns.
+            let left_only = cfg
+                .and_then(|m| m.get("join_type"))
+                .and_then(ConfigValue::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("semi") || t.eq_ignore_ascii_case("anti"));
             let l_prov = provenance.get(left).cloned().unwrap_or_default();
-            let r_prov = provenance.get(right).cloned().unwrap_or_default();
+            let r_prov = if left_only {
+                Default::default()
+            } else {
+                provenance.get(right).cloned().unwrap_or_default()
+            };
             let mut merged = l_prov;
             for (k, v) in r_prov {
                 let target_name = if merged.contains_key(&k) {
@@ -932,7 +949,11 @@ fn propagate_operator_lineage(
             provenance.insert(into.to_string(), merged);
             if !comp_schemas.contains_key(into) {
                 let l_fields = comp_schemas.get(left).cloned().unwrap_or_default();
-                let r_fields = comp_schemas.get(right).cloned().unwrap_or_default();
+                let r_fields = if left_only {
+                    Vec::new()
+                } else {
+                    comp_schemas.get(right).cloned().unwrap_or_default()
+                };
                 let mut merged_fields = l_fields;
                 for mut f in r_fields {
                     if merged_fields.iter().any(|lf| lf.name == f.name) {
@@ -1173,11 +1194,18 @@ fn extract_string_list(val: Option<&ConfigValue>) -> Vec<String> {
     }
 }
 
+/// Output column name the `group_by` operator gives an unaliased aggregate
+/// expression; the expression text itself when it does not parse.
+fn aggregate_output_name(expr: &str) -> String {
+    crate::service::operator_builder::parse_aggregate_string(expr, "lineage")
+        .map_or_else(|_| expr.trim().to_string(), |spec| spec.output_name())
+}
+
 fn push_aggregate_spec(raw: &str, out: &mut Vec<(String, Option<String>, String)>) {
     for part in split_top_level_commas(raw) {
         let (expr_s, alias_opt) = split_select_alias(part);
         let col = extract_first_paren_arg(expr_s);
-        let alias = alias_opt.unwrap_or_else(|| expr_s.trim().to_string());
+        let alias = alias_opt.unwrap_or_else(|| aggregate_output_name(expr_s));
         out.push((alias, col, part.trim().to_string()));
     }
 }
@@ -1199,9 +1227,11 @@ fn extract_aggregate_refs(val: &ConfigValue) -> Vec<(String, Option<String>, Str
                             .or_else(|| obj.get("name"))
                             .and_then(ConfigValue::as_str)
                             .map(str::to_string)
-                            .unwrap_or_else(|| match &field {
-                                Some(f) => format!("{op}_{f}"),
-                                None => op.to_string(),
+                            .unwrap_or_else(|| {
+                                aggregate_output_name(&format!(
+                                    "{op}({})",
+                                    field.as_deref().unwrap_or("*")
+                                ))
                             });
                         out.push((alias, field, op.to_string()));
                     }
@@ -1471,15 +1501,13 @@ impl LineageDispatcher {
                                     #[cfg(feature = "tracing")]
                                     tracing::warn!(
                                         status = %resp.status(),
-                                        endpoint = %endpoint,
                                         "openlineage event POST returned non-success status"
                                     );
                                 }
                                 Err(_e) => {
                                     #[cfg(feature = "tracing")]
                                     tracing::warn!(
-                                        error = %_e,
-                                        endpoint = %endpoint,
+                                        error = %_e.without_url(),
                                         "openlineage event POST failed"
                                     );
                                 }
@@ -1872,8 +1900,7 @@ workflow "orders_etl" {
                 let mut buf = vec![0u8; 16_384];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-                let _ = done_tx.send(body).await;
+                let _ = done_tx.send(raw).await;
                 let _ = sock
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await;
@@ -1884,7 +1911,7 @@ workflow "orders_etl" {
             r#"
 mode "standalone"
 node id=1 data_dir="/tmp/saci-lineage-http"
-lineage enabled=#true endpoint="http://{addr}/api/v1/lineage" namespace="ns" emit_on="pass"
+lineage enabled=#true endpoint="http://{addr}/api/v1/lineage" namespace="ns" emit_on="pass" api_key="k1"
 workflow "w" {{
     source "in" connector="noop" component="X"
     sink "out" connector="noop" component="X"
@@ -1907,11 +1934,107 @@ workflow "w" {{
             .expect("complete received")
             .unwrap();
         assert!(ev1.contains("\"START\""), "{ev1}");
+        for raw in [&ev1, &ev2] {
+            assert!(
+                raw.to_ascii_lowercase()
+                    .contains("authorization: bearer k1"),
+                "{raw}"
+            );
+        }
+        let snapshot = serde_json::to_string(&dispatcher.snapshot()).expect("snapshot json");
+        assert!(!snapshot.contains("k1"), "{snapshot}");
         assert!(
             ev2.contains("\"COMPLETE\"") && ev2.contains("\"rowCount\":40"),
             "{ev2}"
         );
         assert_eq!(dispatcher.snapshot().recent_events.len(), 2);
+    }
+
+    #[test]
+    fn lineage_names_unaliased_aggregates_and_drops_the_right_side_of_semi_joins() {
+        let kdl = r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-names"
+lineage enabled=#true namespace="analytics"
+
+workflow "w" {
+    source "s_orders" connector="file" component="Orders" {
+        config path="/data/orders.csv" {
+            field "cust_id" type="int64" nullable=#false
+            field "amount" type="float64" nullable=#false
+        }
+    }
+    source "s_cust" connector="file" component="Customers" {
+        config path="/data/customers.csv" {
+            field "id" type="int64" nullable=#false
+            field "tier" type="utf8" nullable=#false
+        }
+    }
+    operator "semi" kind="join" left="Orders" right="Customers" into="Known" {
+        config on="cust_id=id" join_type="semi"
+    }
+    operator "agg" kind="group_by" component="Known" into="Totals" {
+        config keys="cust_id" {
+            aggregates "sum(amount)"
+        }
+    }
+    sink "out" connector="noop" component="Totals"
+    link from="s_orders" to="semi"
+    link from="s_cust" to="semi"
+    link from="semi" to="agg"
+    link from="agg" to="out"
+}
+"#;
+        let cfg = parse(kdl).expect("parse");
+        let g = build_workflow_lineage(&cfg, &cfg.workflows[0], None);
+        let col = g.outputs[0]
+            .facets
+            .column_lineage
+            .as_ref()
+            .expect("column lineage present");
+        assert!(
+            col.fields.contains_key("sum_amount"),
+            "{:?}",
+            col.fields.keys()
+        );
+        assert!(!col.fields.contains_key("sum(amount)"));
+        assert!(
+            col.fields
+                .values()
+                .flat_map(|f| &f.input_fields)
+                .all(|i| i.name != "/data/customers.csv"),
+            "a semi join keeps no right-side column"
+        );
+    }
+
+    #[test]
+    fn lineage_settings_accept_variable_strings_and_refuse_non_http_endpoints() {
+        let cfg = parse(
+            r#"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-lineage-vars"
+lineage enabled="true" timeout_ms="250" endpoint="http://127.0.0.1:1/x"
+workflow "w" {
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out"
+}
+"#,
+        )
+        .expect("parse");
+        assert!(cfg.lineage.enabled);
+        assert_eq!(cfg.lineage.timeout_ms, 250);
+        let bad = LineageConfig {
+            endpoint: Some("ftp://host/x".to_string()),
+            ..LineageConfig::default()
+        };
+        let err = bad.validate().expect_err("ftp refused").to_string();
+        assert!(err.contains("http or https"), "{err}");
+        let bad = LineageConfig {
+            endpoint: Some("not a url".to_string()),
+            ..LineageConfig::default()
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]

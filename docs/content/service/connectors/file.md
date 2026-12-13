@@ -165,6 +165,11 @@ source "events_in" connector="file" component="Event" codec="events_json" {
 }
 ```
 
+Without `glob`, `path` may hold the pattern itself: `path="/data/incoming/*.csv"` reads every
+`.csv` file in `/data/incoming`. The directory part before the first segment with a `*`, `?` or `[`
+is the root, and the rest is matched like a `glob`. A `path` that names an existing file or
+directory is read as it is, so a file called `report[1].csv` is not taken for a pattern.
+
 A compressed file may expand to `max_decompressed_bytes` (16 GiB by default). A file that expands
 further fails the read, so a compression bomb cannot fill the disk.
 
@@ -228,8 +233,14 @@ See `examples/configs/lakehouse_delta.kdl` for a complete end-to-end Delta Lake 
 `overwrite` replaces the files of the partitions it writes, or every file of an unpartitioned table.
 `compact_min_files` compacts a partition that holds that many files smaller than
 `compact_target_bytes`, packing them into files of up to that size. A compaction or checkpoint that
-fails never fails the commit that triggered it. `max_commit_retries` bounds the retries after a
-commit loses a race with another writer.
+fails never fails the commit that triggered it. `max_commit_retries` is the number of retries after
+the first attempt when another writer takes the version: `0` tries once.
+
+A table sink commits once, when it finishes; `merge` holds every incoming row in memory until then.
+A merge matches an incoming row only against the rows of its own partition, so `merge_keys` must
+name every `partition_by` column, and every key must be a declared `field`. To delete, declare a
+string `__op` field: a row whose `__op` is `D` or `DELETE`, in any case, deletes the rows with its
+key. `__op` is a column like any other, so the table stores it.
 
 ### Delta Lake
 
@@ -374,7 +385,7 @@ Source:
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `path` | string | required | file path or base directory |
+| `path` | string | required | file path or base directory, or a glob pattern when no `glob` is set and nothing exists at that path |
 | `glob` | string | none | glob pattern relative to `path` (e.g. `"**/*.parquet"`) |
 | `compression` | string | `"none"` | `"none"`, `"auto"`, `"gzip"`, `"zstd"`, or `"br"` |
 | `hive_partitioning` | bool | `#false` | parse `col=val` directory segments into columns |
@@ -417,8 +428,11 @@ An unrecognised key inside `config` is a configuration error naming the key, so 
 | `FileSink: table_format kind="delta" writes Parquet data files; format "csv" is not supported (use format="parquet")` | declare the sink's codec with `format="parquet"` |
 | `FileSink: table_format kind="delta" data files are plain Parquet; remove 'compression'` | drop the sink's `compression`, and set Parquet's own `compression` on the codec |
 | `FileSink: table_format write_mode="merge" requires non-empty 'merge_keys'` | name the key columns in `merge_keys` |
+| `FileSink: table_format: merge_keys column '{key}' is not in the sink schema` | declare a `field` for the key, or fix its spelling |
+| `FileSink: table_format: write_mode "merge" needs every partition_by column in merge_keys; '{column}' is missing` | add the column to `merge_keys` |
+| `FileSource: table_format kind="delta" data files are plain Parquet; remove 'compression'` | drop the source's `compression` |
 
 ## Next
 
 - [csv](@/service/formats/csv.md), the format this page declares.
-- [Sources and sinks](@/service/connectors/_index.md), the other nine transports.
+- [Sources and sinks](@/service/connectors/_index.md), the other connectors.

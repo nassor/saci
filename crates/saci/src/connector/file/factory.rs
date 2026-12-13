@@ -18,20 +18,14 @@ use crate::connector::file::{FileSink, FileSinkConfig, FileSource, FileSourceCon
 
 /// The local-file connector: a `file` node of either role.
 ///
-/// The source `config` table is [`FileSourceConfig`]:
-/// - `path` (string, required): the file to read.
+/// The source `config` table deserialises into [`FileSourceConfig`], whose
+/// fields are the source keys. Beside it, `field` entries (optional) declare
+/// the Arrow schema: required by `csv`, a projection target for `parquet`,
+/// `avro` and `arrow-ipc`, and inferred by `ndjson` when absent.
 ///
-/// Beside it, `field` entries (optional) declare the Arrow schema.
-/// Required by `csv`, a projection target for `parquet`, `avro` and
-/// `arrow-ipc`, and inferred by `ndjson` when absent.
-///
-/// The sink `config` table is [`FileSinkConfig`]:
-/// - `path` (string, required): the file to write.
-/// - `truncate` (bool, optional, default `false`): replace the file rather
-///   than append to it.
-///
-/// Beside it, `field` entries (at least one, required) declare the Arrow
-/// schema for the output file.
+/// The sink `config` table deserialises into [`FileSinkConfig`], whose fields
+/// are the sink keys. Beside it, `field` entries (at least one, required)
+/// declare the Arrow schema for the output file.
 ///
 /// The byte format is whatever codec the node's `codec` key names; see
 /// [`ConnectorContext::codec`].

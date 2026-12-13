@@ -28,7 +28,11 @@ otherwise). A new writer implementation sets both.
 `drain_corrupt(&mut self) -> Vec<CorruptRecord>` (`codec::CorruptRecord`, re-exported from
 `io::CorruptRecord`) for source-side bad-record isolation (`on_corrupt="drop"|"dlq"`). Implemented
 with per-line/per-payload isolation in `ndjson`, `csv`, and `avro` (`AvroBatchReader` and
-`AvroMessageDecoder`).
+`AvroMessageDecoder`). A message decoder's record may surface on a later `push` or at `flush`
+(Avro casts a banked batch), so a caller maps records to payloads by `CorruptRecord::payload`;
+the Kafka compacted snapshot does. `ServiceBuilder` refuses `on_corrupt` other than `fail` on a
+source whose bound codec is none of `ndjson`, `csv`, `avro` and has no `encryption` block, unless
+the source has a `decrypt` block.
 
 A connector moves bytes and a codec turns bytes into `RecordBatch`es and back, so transport and
 format are separate modules. A byte-carrying source or sink node names a declared `codec`
@@ -69,9 +73,17 @@ config key it does not read with `"{format}: unknown option '{key}'"`.
   consumer schema via `EvolutionPolicy::compatible()`. `SchemaRegistryClient` serializes
   `current_thread` Tokio `block_on` calls so concurrent worker cache misses cannot panic. Its HTTP
   client gives up a connection after 3 seconds and a request after 15. A registry that cannot be
-  reached is a retryable error (`SaciError::is_retryable`), never a corrupt record: with
+  reached, or answers `5xx`, 401, 403, 408, 429 or a Glue 400 `ThrottlingException`, is a
+  retryable error (`SaciError::is_retryable`), never a corrupt record: with
   `set_skip_corrupt(true)` the decoder still returns it, so the source retries the window, and only
-  a non-retryable error such as an unknown id (404) is isolated. A failed lookup is remembered for 5
+  a non-retryable error such as an unknown id (404) or a 422 is isolated. The factory refuses a
+  registry option without `registry_url` (`avro: option '{key}' needs 'registry_url'`), the
+  `auth_*` options under `registry_kind "glue"`, and a Glue registry when `AWS_ACCESS_KEY_ID` or
+  `AWS_SECRET_ACCESS_KEY` is unset. With both static SigV4 keys set only the static session token
+  is used; otherwise the whole set comes from the environment. Glue registration falls back to
+  `CreateSchema` only on `EntityNotFoundException`, a version in `FAILURE` is an error, and
+  `ListSchemaVersions` follows `NextToken`. `RegistryAuth`'s `Debug` prints secrets as
+  `[REDACTED]`. A failed lookup is remembered for 5
   seconds (at most 1024 ids), so an outage or an unknown id costs one request per id, and the
   remembered error keeps its retryability.
 - `codec::csv`: `CsvCodec::new().has_headers(false)` (default `true`) plus `.delimiter(...)`,

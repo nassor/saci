@@ -103,6 +103,23 @@ impl ChannelSlot {
         true
     }
 
+    /// Whether nothing holds or awaits this slot's channels: no half is live,
+    /// no sender is parked and every queued run has ended with nothing left.
+    fn is_idle(&self) -> bool {
+        if self.sink_active.load(Ordering::SeqCst) || self.source_active.load(Ordering::SeqCst) {
+            return false;
+        }
+        let ep = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ep.parked_tx.is_none()
+            && ep
+                .unclaimed
+                .iter()
+                .all(|rx| rx.is_closed() && rx.is_empty())
+    }
+
     /// Called on `ChannelSink::drop`. The sink's own sender drops with it, so
     /// the slot has nothing to release but the active flag.
     pub(crate) fn release_sink(&self) {
@@ -158,6 +175,51 @@ fn buffer_mismatch(name: &str, buffer: usize, other: usize) -> SaciError {
     ))
 }
 
+impl ChannelRegistry {
+    /// The slot for `name`, with the half `active` picks marked live.
+    ///
+    /// An idle slot whose schema or buffer differs is replaced by one built
+    /// from the new pair, so a reload may change both. The whole claim runs
+    /// under the registry lock, so no half can claim a slot that is being
+    /// replaced.
+    fn claim(
+        &self,
+        name: &str,
+        schema: &Arc<Schema>,
+        buffer: usize,
+        active: fn(&ChannelSlot) -> &AtomicBool,
+        half: &str,
+    ) -> Result<Arc<ChannelSlot>, SaciError> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = entries
+            .entry(name.to_string())
+            .and_modify(|slot| {
+                if (slot.schema != *schema || slot.buffer != buffer) && slot.is_idle() {
+                    *slot = Arc::new(ChannelSlot::new(Arc::clone(schema), buffer));
+                }
+            })
+            .or_insert_with(|| Arc::new(ChannelSlot::new(Arc::clone(schema), buffer)));
+        if slot.schema != *schema {
+            return Err(schema_mismatch(name));
+        }
+        if slot.buffer != buffer {
+            return Err(buffer_mismatch(name, buffer, slot.buffer));
+        }
+        if active(slot)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(SaciError::configuration(format!(
+                "channel '{name}': more than one {half} declared"
+            )));
+        }
+        Ok(Arc::clone(slot))
+    }
+}
+
 impl ChannelBridge for ChannelRegistry {
     fn sink(
         &self,
@@ -165,32 +227,7 @@ impl ChannelBridge for ChannelRegistry {
         schema: Arc<Schema>,
         buffer: usize,
     ) -> Result<Box<dyn Sink>, SaciError> {
-        let slot = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(ChannelSlot::new(schema.clone(), buffer)))
-                .clone()
-        };
-        if slot.schema != schema {
-            return Err(schema_mismatch(name));
-        }
-        if slot.buffer != buffer {
-            return Err(buffer_mismatch(name, buffer, slot.buffer));
-        }
-        if slot
-            .sink_active
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(SaciError::configuration(format!(
-                "channel '{name}': more than one ChannelSink declared"
-            )));
-        }
-
+        let slot = self.claim(name, &schema, buffer, |s| &s.sink_active, "ChannelSink")?;
         let tx = {
             let mut ep = slot
                 .endpoints
@@ -211,32 +248,7 @@ impl ChannelBridge for ChannelRegistry {
         schema: Arc<Schema>,
         buffer: usize,
     ) -> Result<Box<dyn Source>, SaciError> {
-        let slot = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(ChannelSlot::new(schema.clone(), buffer)))
-                .clone()
-        };
-        if slot.schema != schema {
-            return Err(schema_mismatch(name));
-        }
-        if slot.buffer != buffer {
-            return Err(buffer_mismatch(name, buffer, slot.buffer));
-        }
-        if slot
-            .source_active
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(SaciError::configuration(format!(
-                "channel '{name}': more than one ChannelSource declared"
-            )));
-        }
-
+        let slot = self.claim(name, &schema, buffer, |s| &s.source_active, "ChannelSource")?;
         let rx = {
             let mut ep = slot
                 .endpoints
@@ -357,6 +369,36 @@ mod tests {
             .expect("mismatched buffer must be rejected");
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("buffer 8 differs from"));
+    }
+
+    #[test]
+    fn an_idle_channel_is_rebuilt_with_a_new_schema_and_buffer() {
+        let registry = ChannelRegistry::default();
+        drop(registry.sink("bridge", schema(), 4).expect("sink half"));
+        drop(registry.source("bridge", schema(), 4).expect("source half"));
+
+        let other_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let _sink = registry
+            .sink("bridge", Arc::clone(&other_schema), 8)
+            .expect("an idle slot takes the new schema and buffer");
+        let _source = registry
+            .source("bridge", other_schema, 8)
+            .expect("the source pairs with the rebuilt slot");
+    }
+
+    #[tokio::test]
+    async fn a_channel_with_queued_batches_keeps_its_schema() {
+        let registry = ChannelRegistry::default();
+        let mut sink = registry.sink("bridge", schema(), 4).expect("sink half");
+        sink.write_batch(&batch(schema())).await.expect("write");
+        drop(sink);
+
+        let other_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let err = registry
+            .source("bridge", other_schema, 4)
+            .err()
+            .expect("queued batches carry the old schema");
+        assert!(err.message().contains("declare different schemas"));
     }
 
     #[test]

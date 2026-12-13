@@ -7,7 +7,7 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::rand::{SecureRandom as _, SystemRandom};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::SaciError;
 
@@ -17,10 +17,12 @@ pub(crate) const MAX_KEY_ID_BYTES: usize = 64;
 /// Supported AEAD symmetric encryption algorithms.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Algorithm {
-    /// AES-256-GCM (12-byte random nonce, 16-byte authentication tag).
+    /// AES-256-GCM (12-byte counter nonce under a per-sealer derived key, 16-byte
+    /// authentication tag).
     #[default]
     Aes256Gcm,
-    /// ChaCha20-Poly1305 (12-byte random nonce, 16-byte authentication tag).
+    /// ChaCha20-Poly1305 (12-byte counter nonce under a per-sealer derived key, 16-byte
+    /// authentication tag).
     ChaCha20Poly1305,
 }
 
@@ -144,16 +146,26 @@ impl KeyMaterial {
     /// Returns [`SaciError::Configuration`] when decoding fails or the decoded
     /// length is not 32 bytes.
     pub fn from_base64(encoded: &str) -> Result<Self, SaciError> {
-        let decoded = STANDARD
-            .decode(encoded.trim())
-            .map_err(|e| SaciError::configuration(format!("crypto: invalid base64 key: {e}")))?;
-        let bytes: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+        let decoded =
+            Zeroizing::new(STANDARD.decode(encoded.trim()).map_err(|e| {
+                SaciError::configuration(format!("crypto: invalid base64 key: {e}"))
+            })?);
+        Self::from_slice(&decoded).ok_or_else(|| {
             SaciError::configuration(format!(
                 "crypto: base64 key must decode to 32 bytes, got {}",
-                v.len()
+                decoded.len()
             ))
-        })?;
-        Ok(Self(bytes))
+        })
+    }
+
+    /// Copy exactly 32 bytes into a key, `None` for any other length.
+    fn from_slice(bytes: &[u8]) -> Option<Self> {
+        let mut key = Self([0u8; 32]);
+        if bytes.len() != key.0.len() {
+            return None;
+        }
+        key.0.copy_from_slice(bytes);
+        Some(key)
     }
 
     /// Load a key from a file containing raw 32 bytes, 64 hex chars, or base64.
@@ -163,15 +175,14 @@ impl KeyMaterial {
     /// Returns [`SaciError::Configuration`] when the file cannot be read or
     /// does not hold a valid 256-bit key.
     pub fn from_file(path: &Path) -> Result<Self, SaciError> {
-        let bytes = std::fs::read(path).map_err(|e| {
+        let bytes = Zeroizing::new(std::fs::read(path).map_err(|e| {
             SaciError::configuration(format!(
                 "crypto: cannot read key file '{}': {e}",
                 path.display()
             ))
-        })?;
-        if bytes.len() == 32 {
-            let arr: [u8; 32] = bytes.try_into().expect("length checked");
-            return Ok(Self(arr));
+        })?);
+        if let Some(key) = Self::from_slice(&bytes) {
+            return Ok(key);
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             SaciError::configuration(format!(

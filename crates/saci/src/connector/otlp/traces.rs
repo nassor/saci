@@ -24,7 +24,7 @@ use crate::connector::otlp::config::Encoding;
 pub use crate::connector::otlp::config::{OtlpTracesSinkConfig, OtlpTracesSourceConfig};
 use crate::connector::otlp::schema::{
     Cell, ColumnReader, Grouped, RejectedPoints, ResourceView, ScopeView, attributes_to_json_from,
-    build_column, cell_into_json, finite_attributes_at, id_hex, id_is_valid, json_into_any_value,
+    build_column, cell_into_any_value, finite_attributes_at, id_hex, id_is_valid,
     json_into_attribute_list, json_into_attributes, json_to_cell, non_empty,
     normalize_int64_strings, now_unix_nanos, number_column, object_cell, object_text, parse_hex_id,
     parse_object_at, primitive_column, service_name_attribute, take_scope, text_at, text_column,
@@ -233,6 +233,7 @@ fn json_to_events(row: usize, raw: &str) -> Result<Vec<Event>, SaciError> {
             .map(json_into_attributes)
             .unwrap_or_default();
         crate::connector::otlp::schema::finite_attributes(
+            SINK_WHAT,
             &format!("row {row}'s event '{name}' attributes"),
             &attrs,
         )?;
@@ -320,6 +321,7 @@ fn json_to_links(row: usize, raw: &str) -> Result<Vec<Link>, SaciError> {
             .map(json_into_attributes)
             .unwrap_or_default();
         crate::connector::otlp::schema::finite_attributes(
+            SINK_WHAT,
             &format!("row {row}'s link attributes"),
             &attrs,
         )?;
@@ -454,8 +456,9 @@ fn trace_column(field: &Field, rows: &[TraceRow<'_>]) -> Result<ArrayRef, SaciEr
 /// Convert an [`ExportTraceServiceRequest`] into a [`RecordBatch`] projected to
 /// `target` (or [`traces_schema`]).
 ///
-/// A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8 is left
-/// out; [`OtlpTracesSource`] reports how many in `partial_success`.
+/// A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8, or
+/// whose id is all zero bytes, is left out; [`OtlpTracesSource`] reports how
+/// many in `partial_success`.
 ///
 /// # Errors
 ///
@@ -495,7 +498,7 @@ pub(crate) fn traces_onto(
         for scope_spans in &resource_spans.scope_spans {
             let scope = ScopeView::new(scope_spans.scope.as_ref());
             for span in &scope_spans.spans {
-                if id_is_valid(&span.trace_id, 16) && id_is_valid(&span.span_id, 8) {
+                if span_id_is_valid(&span.trace_id, 16) && span_id_is_valid(&span.span_id, 8) {
                     rows.push(trace_row(span, resource, &scope, wants_attributes_json));
                 } else {
                     rejected += 1;
@@ -514,10 +517,18 @@ pub(crate) fn traces_onto(
     let rejected = (rejected > 0).then(|| RejectedPoints {
         count: rejected,
         reason: format!(
-            "{rejected} span(s) left out: a trace_id must be 16 bytes and a span_id 8 bytes"
+            "{rejected} span(s) left out: a trace_id must be 16 bytes and a span_id 8 bytes, \
+             and neither may be all zero"
         ),
     });
     Ok((batch, rejected))
+}
+
+/// Whether a span's own `trace_id` or `span_id` is valid: exactly `len` bytes,
+/// at least one of them non-zero. OTLP gives an empty or all-zero id no
+/// meaning, unlike a parent or log id, where empty means absent.
+fn span_id_is_valid(bytes: &[u8], len: usize) -> bool {
+    bytes.len() == len && bytes.iter().any(|&byte| byte != 0)
 }
 
 fn synthetic_trace_id(seed: u64, row: usize) -> Vec<u8> {
@@ -678,12 +689,12 @@ pub fn record_batch_to_trace_request(
             if cell != Cell::Null && !attributes.iter().any(|existing| existing.key == *name) {
                 attributes.push(KeyValue {
                     key: (*name).to_string(),
-                    value: Some(json_into_any_value(cell_into_json(cell))),
+                    value: Some(cell_into_any_value(cell)),
                     key_strindex: 0,
                 });
             }
         }
-        finite_attributes_at(row, column::ATTRIBUTES, &attributes)?;
+        finite_attributes_at(SINK_WHAT, row, column::ATTRIBUTES, &attributes)?;
 
         let raw_resource = text_at(columns.resource_attributes, row);
         let resource = grouped.resource(raw_resource, || {
@@ -701,7 +712,7 @@ pub fn record_batch_to_trace_request(
             {
                 attributes.push(service_name_attribute(service));
             }
-            finite_attributes_at(row, column::RESOURCE_ATTRIBUTES, &attributes)?;
+            finite_attributes_at(SINK_WHAT, row, column::RESOURCE_ATTRIBUTES, &attributes)?;
             Ok(attributes)
         })?;
 
@@ -1271,6 +1282,42 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(text(&batch, column::NAME).value(0), "good");
         record_batch_to_trace_request(&batch, None).expect("the batch forwards");
+    }
+
+    #[test]
+    fn an_empty_or_all_zero_span_id_is_rejected_and_counted() {
+        use prost::Message as _;
+
+        let request = trace_request(
+            vec![
+                span(vec![], vec![2; 8], "empty trace id"),
+                span(vec![0; 16], vec![2; 8], "zero trace id"),
+            ],
+            None,
+        );
+        let (batch, rejected) = traces_onto(&request, &traces_schema()).expect("to batch");
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(rejected.expect("both are rejected").count, 2);
+
+        let response = ExportTraceServiceResponse::decode(
+            traces_decoder()(
+                SOURCE_WHAT,
+                Encoding::Protobuf,
+                &request.encode_to_vec(),
+                &traces_schema(),
+            )
+            .expect("decodes")
+            .1
+            .as_slice(),
+        )
+        .expect("a response");
+        assert_eq!(
+            response
+                .partial_success
+                .expect("partial success")
+                .rejected_spans,
+            2
+        );
     }
 
     #[test]

@@ -1232,6 +1232,37 @@ mod tests {
         )
     }
 
+    /// Real time with a 1 ms backoff: the alert goes out over HTTP, which a
+    /// paused clock would time out.
+    #[tokio::test]
+    async fn heal_exhausted_emits_alert() {
+        let (alerts, received) = crate::service::alert::capturing_dispatcher().await;
+        let script = Script::new(0);
+        let rebuilder = rebuilder(&script);
+        let inner = rebuilder.build_source().expect("first instance builds");
+        let heal = HealSettings {
+            after_failures: 1,
+            base_delay_ms: 1,
+            max_delay_ms: 1,
+            jitter: 0.0,
+            max_attempts: 1,
+            ..HealSettings::default()
+        };
+        let mut source =
+            HealingSource::new(inner, rebuilder, heal, "wf", "src").with_alerts(alerts.clone());
+
+        assert!(source.next_batch().await.is_err(), "the handle is dead");
+        script.build_fails.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(source.next_batch().await.is_err(), "the one rebuild fails");
+
+        assert!(alerts.flush(Duration::from_secs(5)).await);
+        let bodies = received.lock().expect("receiver lock");
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["event"], "heal_exhausted");
+        assert_eq!(bodies[0]["node"], "src");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_source_is_rebuilt_only_after_its_threshold_and_only_past_its_deadline() {
         let script = Script::new(1);

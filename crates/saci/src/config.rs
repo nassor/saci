@@ -131,6 +131,49 @@ pub fn from_kdl_str_with_vars(
     from_kdl_str(&substituted).map_err(|error| with_substitution_context(error, raw, declared))
 }
 
+/// [`from_kdl_str_with_vars`] with `literals` resolved first: a placeholder
+/// named in `literals`, in the text or in a declared value, is replaced by
+/// that value with `\` and `"` escaped for a KDL quoted string, and the
+/// value is never expanded again, so a `${..}` inside it stays as written.
+///
+/// # Errors
+///
+/// As [`from_kdl_str_with_vars`].
+pub(crate) fn from_kdl_str_with_literals(
+    raw: &str,
+    declared: &HashMap<String, String>,
+    literals: &HashMap<String, String>,
+) -> SaciResult<ConfigValue> {
+    fn resolve(
+        name: &str,
+        declared: &HashMap<String, String>,
+        literals: &HashMap<String, String>,
+        stack: &mut Vec<String>,
+    ) -> SaciResult<Option<String>> {
+        if let Some(value) = literals.get(name) {
+            return Ok(Some(value.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
+        if let Some(value) = declared.get(name) {
+            if stack.iter().any(|on_stack| on_stack == name) {
+                return Err(SaciError::configuration(format!(
+                    "cyclic variable reference: ${{{name}}}"
+                )));
+            }
+            stack.push(name.to_string());
+            let expanded = substitute_with(value, &mut |inner| {
+                resolve(inner, declared, literals, stack)
+            })?;
+            stack.pop();
+            return Ok(Some(expanded));
+        }
+        Ok(std::env::var(name).ok())
+    }
+    let substituted = substitute_with(raw, &mut |name| {
+        resolve(name, declared, literals, &mut Vec::new())
+    })?;
+    from_kdl_str(&substituted)
+}
+
 /// Write `value` as KDL text: the inverse of [`from_kdl_str`].
 ///
 /// `value` must be a table. The document is built from `kdl` nodes, so

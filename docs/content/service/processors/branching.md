@@ -259,9 +259,26 @@ workflow "order_routing" {
         }
     }
 
-    sink "out_vip"      connector="file" component="VipSummary" codec="ndjson" { config path="vip.ndjson" }
-    sink "out_high"     connector="file" component="Order"      codec="ndjson" { config path="high.ndjson" }
-    sink "out_standard" connector="file" component="Order"      codec="ndjson" { config path="standard.ndjson" }
+    sink "out_vip" connector="file" component="VipSummary" codec="ndjson" {
+        config path="vip.ndjson" {
+            field "id" type="int64" nullable=#true
+            field "fee" type="float64" nullable=#true
+        }
+    }
+    sink "out_high" connector="file" component="Order" codec="ndjson" {
+        config path="high.ndjson" {
+            field "id" type="int64" nullable=#false
+            field "priority" type="utf8" nullable=#false
+            field "amount" type="float64" nullable=#false
+        }
+    }
+    sink "out_standard" connector="file" component="Order" codec="ndjson" {
+        config path="standard.ndjson" {
+            field "id" type="int64" nullable=#false
+            field "priority" type="utf8" nullable=#false
+            field "amount" type="float64" nullable=#false
+        }
+    }
 
     link from="in"             to="router"
     link from="router"         to="vip_projection" branch="vip"

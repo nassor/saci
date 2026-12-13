@@ -22,7 +22,7 @@ The workspace also holds crates that are not published: `saci-processor-smoketes
 `saci-plugin-smoketest`, the crates under `examples/`, `xtask`, and `saci-service-ui`, the
 dashboard, which compiles `crates/saci/src/inspector_wire.rs` into itself by path.
 
-Depend on `saci` with `saci = "0.3"`, or by path inside a clone of the repository.
+Depend on `saci` with `saci = "0.4"`, or by path inside a clone of the repository.
 
 ## Modules and their features
 
@@ -235,7 +235,7 @@ A binary crate that depends on `saci` with the server features it needs is a com
 
 ```toml
 [dependencies]
-saci = { version = "0.3", default-features = false, features = ["service", "connector-file", "codec-csv"] }
+saci = { version = "0.4", default-features = false, features = ["service", "connector-file", "codec-csv"] }
 ```
 
 ```rust
@@ -259,7 +259,7 @@ An embedder names the features it uses and nothing else:
 
 ```toml
 [dependencies]
-saci = { version = "0.3", features = ["connector-file", "codec-csv"] }
+saci = { version = "0.4", features = ["connector-file", "codec-csv"] }
 ```
 
 A wasm processor crate depends on the SDK feature alone, with the default features off, and gets
@@ -267,7 +267,7 @@ the derive and attribute macros from `saci::prelude`:
 
 ```toml
 [dependencies]
-saci = { version = "0.3", default-features = false, features = ["processor"] }
+saci = { version = "0.4", default-features = false, features = ["processor"] }
 ```
 
 Inside this workspace the dependency is `saci = { workspace = true, features = ["processor"] }`.

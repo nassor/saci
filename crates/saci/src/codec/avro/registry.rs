@@ -161,7 +161,9 @@ impl CompatibilityMode {
 }
 
 /// Authentication mechanism for an external schema registry.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// `Debug` prints every password, token and AWS secret as `[REDACTED]`.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum RegistryAuth {
     /// Unauthenticated HTTP(S) access.
     #[default]
@@ -189,6 +191,41 @@ pub enum RegistryAuth {
         /// AWS signing region (for example `us-east-1`).
         region: String,
     },
+}
+
+impl std::fmt::Debug for RegistryAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Bearer { .. } => f
+                .debug_struct("Bearer")
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::AwsSigV4 {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                region,
+            } => f
+                .debug_struct("AwsSigV4")
+                .field("access_key_id", access_key_id)
+                .field(
+                    "secret_access_key",
+                    &secret_access_key.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field(
+                    "session_token",
+                    &session_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("region", region)
+                .finish(),
+        }
+    }
 }
 
 /// Configuration for connecting [`AvroCodec`](super::AvroCodec) to an external
@@ -1045,10 +1082,9 @@ impl SchemaRegistryClient {
 
         if self.config.compatibility != CompatibilityMode::None {
             let mut checked_any = false;
-            if self.config.compatibility.is_transitive()
-                && let Ok(versions) =
-                    self.glue_list_schema_versions(&self.config.glue_registry_name, schema_name)
-            {
+            if self.config.compatibility.is_transitive() {
+                let versions =
+                    self.glue_list_schema_versions(&self.config.glue_registry_name, schema_name)?;
                 for existing in &versions {
                     check_avro_compatibility(schema_json, existing, self.config.compatibility)?;
                     checked_any = true;
@@ -1073,18 +1109,23 @@ impl SchemaRegistryClient {
                 "SchemaId": schema_id_obj,
                 "SchemaDefinition": schema_json,
             });
-            match self.send_glue("AWSGlue.RegisterSchemaVersion", &register_req) {
-                Ok(b) => b,
-                Err(_) => {
-                    let create_req = json!({
-                        "RegistryId": { "RegistryName": self.config.glue_registry_name },
-                        "SchemaName": schema_name,
-                        "DataFormat": "AVRO",
-                        "Compatibility": self.config.compatibility.glue_str(),
-                        "SchemaDefinition": schema_json,
-                    });
-                    self.send_glue("AWSGlue.CreateSchema", &create_req)?
-                }
+            let (status, text) =
+                self.send_glue_raw("AWSGlue.RegisterSchemaVersion", &register_req)?;
+            if (200..300).contains(&status) {
+                text
+            } else if glue_error_type(&text) == Some("EntityNotFoundException") {
+                // The schema itself does not exist yet: create it with this
+                // definition as its first version.
+                let create_req = json!({
+                    "RegistryId": { "RegistryName": self.config.glue_registry_name },
+                    "SchemaName": schema_name,
+                    "DataFormat": "AVRO",
+                    "Compatibility": self.config.compatibility.glue_str(),
+                    "SchemaDefinition": schema_json,
+                });
+                self.send_glue("AWSGlue.CreateSchema", &create_req)?
+            } else {
+                return Err(http_status_error(status, &self.glue_url(), &text));
             }
         } else {
             let lookup_req = json!({
@@ -1097,6 +1138,18 @@ impl SchemaRegistryClient {
         let val: Value = serde_json::from_str(&body).map_err(|e| {
             SaciError::generic(format!("avro registry: invalid Glue response JSON: {e}"))
         })?;
+        // `RegisterSchemaVersion` answers `Status`, `CreateSchema` answers
+        // `SchemaVersionStatus`; a version in `FAILURE` will never become usable.
+        let version_status = val
+            .get("Status")
+            .or_else(|| val.get("SchemaVersionStatus"))
+            .and_then(Value::as_str);
+        if version_status == Some("FAILURE") {
+            return Err(SaciError::generic(format!(
+                "avro registry: Glue rejected the new version of schema '{schema_name}' \
+                 (status FAILURE)"
+            )));
+        }
         let raw_uuid = val
             .get("SchemaVersionId")
             .and_then(Value::as_str)
@@ -1120,51 +1173,95 @@ impl SchemaRegistryClient {
             "RegistryName": registry_name,
             "SchemaName": schema_name,
         });
-        let list_req = json!({
-            "SchemaId": schema_id_obj,
-            "MaxResults": 100,
-        });
-        let list_body = self.send_glue("AWSGlue.ListSchemaVersions", &list_req)?;
-        let list_val: Value = serde_json::from_str(&list_body).map_err(|e| {
-            SaciError::generic(format!("avro registry: invalid Glue list response: {e}"))
-        })?;
-        let Some(entries) = list_val.get("Schemas").and_then(Value::as_array) else {
-            return Ok(Vec::new());
-        };
         let mut versions = Vec::new();
-        for entry in entries {
-            let available = entry
-                .get("Status")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s == "AVAILABLE");
-            if !available {
-                continue;
+        let mut next_token: Option<String> = None;
+        loop {
+            let mut list_req = json!({
+                "SchemaId": schema_id_obj,
+                "MaxResults": 100,
+            });
+            if let Some(token) = &next_token {
+                list_req["NextToken"] = Value::String(token.clone());
             }
-            if let Some(ver_num) = entry.get("VersionNumber").and_then(Value::as_u64) {
+            let (status, list_body) =
+                self.send_glue_raw("AWSGlue.ListSchemaVersions", &list_req)?;
+            if !(200..300).contains(&status) {
+                // A schema that does not exist yet has no versions to check against.
+                if glue_error_type(&list_body) == Some("EntityNotFoundException") {
+                    return Ok(Vec::new());
+                }
+                return Err(http_status_error(status, &self.glue_url(), &list_body));
+            }
+            let list_val: Value = serde_json::from_str(&list_body).map_err(|e| {
+                SaciError::generic(format!("avro registry: invalid Glue list response: {e}"))
+            })?;
+            let entries = list_val
+                .get("Schemas")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for entry in entries {
+                let available = entry
+                    .get("Status")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s == "AVAILABLE");
+                if !available {
+                    continue;
+                }
+                let Some(ver_num) = entry.get("VersionNumber").and_then(Value::as_u64) else {
+                    continue;
+                };
                 let get_req = json!({
                     "SchemaId": schema_id_obj,
                     "SchemaVersionNumber": { "VersionNumber": ver_num },
                 });
-                if let Ok(ver_body) = self.send_glue("AWSGlue.GetSchemaVersion", &get_req)
-                    && let Ok(ver_val) = serde_json::from_str::<Value>(&ver_body)
-                    && let Some(def) = ver_val.get("SchemaDefinition").and_then(Value::as_str)
-                {
-                    versions.push(def.to_string());
-                }
+                let ver_body = self.send_glue("AWSGlue.GetSchemaVersion", &get_req)?;
+                let def = serde_json::from_str::<Value>(&ver_body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("SchemaDefinition")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .ok_or_else(|| {
+                        SaciError::generic(format!(
+                            "avro registry: Glue version {ver_num} of schema '{schema_name}' \
+                             has no 'SchemaDefinition'"
+                        ))
+                    })?;
+                versions.push(def);
+            }
+            next_token = list_val
+                .get("NextToken")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            if next_token.is_none() {
+                return Ok(versions);
             }
         }
-        Ok(versions)
+    }
+
+    fn glue_url(&self) -> String {
+        format!("{}/", self.config.endpoint)
     }
 
     fn send_glue(&self, target: &str, payload: &Value) -> Result<String, SaciError> {
+        let (status, text) = self.send_glue_raw(target, payload)?;
+        if !(200..300).contains(&status) {
+            return Err(http_status_error(status, &self.glue_url(), &text));
+        }
+        Ok(text)
+    }
+
+    fn send_glue_raw(&self, target: &str, payload: &Value) -> Result<(u16, String), SaciError> {
         let body = serde_json::to_string(payload)
             .map_err(|e| SaciError::generic(format!("avro registry: serialize Glue body: {e}")))?;
-        let url = format!("{}/", self.config.endpoint);
         let extra = [
             ("X-Amz-Target", target),
             ("Content-Type", "application/x-amz-json-1.1"),
         ];
-        self.send_json(Method::POST, &url, Some(body), &extra)
+        self.send_raw(Method::POST, &self.glue_url(), Some(body), &extra)
     }
 
     fn send_json(
@@ -1176,9 +1273,7 @@ impl SchemaRegistryClient {
     ) -> Result<String, SaciError> {
         let (status, text) = self.send_raw(method, url, body, extra_headers)?;
         if !(200..300).contains(&status) {
-            return Err(SaciError::generic(format!(
-                "avro registry HTTP {status} from {url}: {text}"
-            )));
+            return Err(http_status_error(status, url, &text));
         }
         Ok(text)
     }
@@ -1193,6 +1288,7 @@ impl SchemaRegistryClient {
         let http = self.http.clone();
         let rt = &self.rt;
         let auth = self.config.auth.clone();
+        let is_glue = self.config.kind == SchemaRegistryKind::Glue;
         let url_owned = url.to_string();
         let headers_owned: Vec<(String, String)> = extra_headers
             .iter()
@@ -1262,9 +1358,14 @@ impl SchemaRegistryClient {
                                     "avro registry body error: {e}"
                                 ))
                             })?;
-                            // A server error is the registry being unavailable, not an answer
-                            // about the schema: the lookup is worth repeating.
-                            if status >= 500 {
+                            // A server error, a refused credential, a timeout or throttling is
+                            // the registry being unavailable to us, not an answer about the
+                            // schema: the lookup is worth repeating. 404 and 422 are answers.
+                            let throttled = is_glue
+                                && status == 400
+                                && glue_error_type(&text) == Some("ThrottlingException");
+                            if status >= 500 || matches!(status, 401 | 403 | 408 | 429) || throttled
+                            {
                                 return Err(SaciError::system_execution(format!(
                                     "avro registry HTTP {status} from {url_owned}: {text}"
                                 )));
@@ -1276,6 +1377,70 @@ impl SchemaRegistryClient {
                     .map_err(|_| SaciError::generic("avro registry thread panicked"))?
             })
         })
+    }
+}
+
+/// The error for a registry answer outside `2xx` that `send_raw` did not
+/// already turn into a retryable one.
+fn http_status_error(status: u16, url: &str, text: &str) -> SaciError {
+    SaciError::generic(format!("avro registry HTTP {status} from {url}: {text}"))
+}
+
+/// The exception name of a Glue error body, the part of `__type` after any `#`.
+fn glue_error_type(text: &str) -> Option<&str> {
+    let start = text.find("\"__type\"")?;
+    let rest = &text[start + "\"__type\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let value = &rest[..rest.find('"')?];
+    Some(value.rsplit('#').next().unwrap_or(value))
+}
+
+/// AWS credentials a SigV4 signature is made with.
+struct AwsCredentials {
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+}
+
+/// Pick the credentials: both static keys with only the static session
+/// token, or else the whole set from `env` (`AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`). One static key
+/// without the other is a configuration error; a key missing from the
+/// environment is retryable, because it may be set by the time of the next
+/// attempt.
+fn resolve_aws_credentials(
+    access_key: Option<&str>,
+    secret_key: Option<&str>,
+    session_token: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<AwsCredentials, SaciError> {
+    match (access_key, secret_key) {
+        (Some(access_key), Some(secret_key)) => Ok(AwsCredentials {
+            access_key: access_key.to_string(),
+            secret_key: secret_key.to_string(),
+            session_token: session_token.map(str::to_string),
+        }),
+        (None, None) => {
+            let access_key = env("AWS_ACCESS_KEY_ID").ok_or_else(|| {
+                SaciError::system_execution(
+                    "avro registry: AWS SigV4 access key not set (set credentials or AWS_ACCESS_KEY_ID)",
+                )
+            })?;
+            let secret_key = env("AWS_SECRET_ACCESS_KEY").ok_or_else(|| {
+                SaciError::system_execution(
+                    "avro registry: AWS SigV4 secret key not set (set credentials or AWS_SECRET_ACCESS_KEY)",
+                )
+            })?;
+            Ok(AwsCredentials {
+                access_key,
+                secret_key,
+                session_token: env("AWS_SESSION_TOKEN"),
+            })
+        }
+        _ => Err(SaciError::configuration(
+            "avro registry: set both access_key_id and secret_access_key, or neither",
+        )),
     }
 }
 
@@ -1328,25 +1493,13 @@ fn sign_aws_sigv4(
     secret_key_opt: Option<&str>,
     session_token_opt: Option<&str>,
 ) -> Result<Vec<(String, String)>, SaciError> {
-    let access_key = access_key_opt
-        .map(str::to_string)
-        .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-        .ok_or_else(|| {
-            SaciError::configuration(
-                "avro registry: AWS SigV4 access key not set (set credentials or AWS_ACCESS_KEY_ID)",
-            )
-        })?;
-    let secret_key = secret_key_opt
-        .map(str::to_string)
-        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-        .ok_or_else(|| {
-            SaciError::configuration(
-                "avro registry: AWS SigV4 secret key not set (set credentials or AWS_SECRET_ACCESS_KEY)",
-            )
-        })?;
-    let session_token = session_token_opt
-        .map(str::to_string)
-        .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+    let AwsCredentials {
+        access_key,
+        secret_key,
+        session_token,
+    } = resolve_aws_credentials(access_key_opt, secret_key_opt, session_token_opt, |name| {
+        std::env::var(name).ok()
+    })?;
 
     let parsed = reqwest::Url::parse(url).map_err(|e| {
         SaciError::configuration(format!("avro registry: invalid URL '{url}': {e}"))
@@ -2004,6 +2157,266 @@ mod tests {
             register(ApicurioIdKind::Content),
             RegistrySchemaId::Id32(42)
         );
+    }
+
+    #[test]
+    fn auth_throttling_and_timeouts_are_retryable_and_answers_are_not() {
+        // The mock answers each id with that status, so the id picks the answer.
+        let (endpoint, _) = spawn_mock_server(|_, path, _| {
+            let status = path
+                .trim_start_matches("/schemas/ids/")
+                .parse()
+                .unwrap_or(500);
+            (status, "{}".to_string())
+        });
+        let client = SchemaRegistryClient::new(SchemaRegistryConfig::confluent(endpoint)).unwrap();
+        for status in [401, 403, 408, 429] {
+            let err = client.fetch_schema_by_id32(status).expect_err("refused");
+            assert!(err.is_retryable(), "{status}: {err}");
+        }
+        for status in [404, 422] {
+            let err = client.fetch_schema_by_id32(status).expect_err("refused");
+            assert!(!err.is_retryable(), "{status}: {err}");
+        }
+    }
+
+    fn static_glue(endpoint: &str) -> SchemaRegistryConfig {
+        SchemaRegistryConfig::glue(endpoint, "us-east-1")
+            .with_glue_names("reg", "orders")
+            .with_auth(RegistryAuth::AwsSigV4 {
+                access_key_id: Some("AKIAEXAMPLE".to_string()),
+                secret_access_key: Some("secret".to_string()),
+                session_token: None,
+                region: "us-east-1".to_string(),
+            })
+    }
+
+    #[test]
+    fn glue_throttling_is_retryable_and_other_400s_are_not() {
+        let (endpoint, _) = spawn_mock_server(|_, _, body| {
+            let kind = if body.contains("00000000-0000-0000-0000-000000000001") {
+                "ThrottlingException"
+            } else {
+                "InvalidInputException"
+            };
+            (400, format!(r#"{{"__type":"com.amazonaws.glue#{kind}"}}"#))
+        });
+        let client = SchemaRegistryClient::new(static_glue(&endpoint)).unwrap();
+        let throttled = client
+            .fetch_schema_by_uuid(Uuid::from_u128(1))
+            .expect_err("throttled");
+        assert!(throttled.is_retryable(), "got: {throttled}");
+        let invalid = client
+            .fetch_schema_by_uuid(Uuid::from_u128(2))
+            .expect_err("invalid input");
+        assert!(!invalid.is_retryable(), "got: {invalid}");
+    }
+
+    /// Serve `status` and `body` to every request and keep each raw request,
+    /// headers included.
+    fn capturing_server(status: u16, body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[test]
+    fn bearer_and_basic_credentials_reach_the_registry() {
+        let schema = serde_json::to_string(orders_v1_json()).unwrap();
+        for (auth, expected) in [
+            (
+                RegistryAuth::Bearer {
+                    token: "t".to_string(),
+                },
+                "authorization: bearer t",
+            ),
+            (
+                RegistryAuth::Basic {
+                    username: "u".to_string(),
+                    password: "p".to_string(),
+                },
+                "authorization: basic dtpw",
+            ),
+        ] {
+            let (endpoint, seen) = capturing_server(200, format!(r#"{{"schema":{schema}}}"#));
+            let client = SchemaRegistryClient::new(
+                SchemaRegistryConfig::confluent(endpoint).with_auth(auth),
+            )
+            .unwrap();
+            client.fetch_schema_by_id32(1).expect("fetch");
+            let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+            assert!(request.contains(expected), "got: {request}");
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_every_secret() {
+        let shown = format!(
+            "{:?}{:?}{:?}",
+            RegistryAuth::Basic {
+                username: "u".to_string(),
+                password: "hunter2".to_string(),
+            },
+            RegistryAuth::Bearer {
+                token: "tok-123".to_string(),
+            },
+            RegistryAuth::AwsSigV4 {
+                access_key_id: Some("AKIAEXAMPLE".to_string()),
+                secret_access_key: Some("aws-secret".to_string()),
+                session_token: Some("sts-token".to_string()),
+                region: "us-east-1".to_string(),
+            }
+        );
+        for secret in ["hunter2", "tok-123", "aws-secret", "sts-token"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(shown.contains("[REDACTED]"), "got: {shown}");
+        assert!(
+            shown.contains("AKIAEXAMPLE"),
+            "the key id stays visible: {shown}"
+        );
+    }
+
+    #[test]
+    fn static_aws_keys_take_only_the_static_session_token() {
+        let env = |name: &str| Some(format!("env-{name}"));
+        let creds = resolve_aws_credentials(Some("ak"), Some("sk"), None, env).unwrap();
+        assert_eq!(creds.access_key, "ak");
+        assert_eq!(creds.secret_key, "sk");
+        assert_eq!(
+            creds.session_token, None,
+            "no session token from the environment"
+        );
+
+        let creds = resolve_aws_credentials(None, None, None, env).unwrap();
+        assert_eq!(creds.access_key, "env-AWS_ACCESS_KEY_ID");
+        assert_eq!(creds.secret_key, "env-AWS_SECRET_ACCESS_KEY");
+        assert_eq!(
+            creds.session_token.as_deref(),
+            Some("env-AWS_SESSION_TOKEN")
+        );
+
+        let err = resolve_aws_credentials(Some("ak"), None, None, env)
+            .err()
+            .expect("half a static key pair");
+        assert_eq!(err.category(), "configuration");
+
+        let err = resolve_aws_credentials(None, None, None, |_| None)
+            .err()
+            .expect("no keys anywhere");
+        assert!(err.is_retryable(), "a key may be set later: {err}");
+    }
+
+    #[test]
+    fn glue_creates_the_schema_only_when_it_does_not_exist() {
+        let version = Uuid::from_u128(7);
+        for (register_error, creates) in [
+            ("EntityNotFoundException", true),
+            ("AccessDeniedException", false),
+        ] {
+            let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&created);
+            let (endpoint, _) = spawn_mock_server(move |_, _, body| {
+                if body.contains("DataFormat") {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (200, format!(r#"{{"SchemaVersionId":"{version}"}}"#))
+                } else {
+                    (400, format!(r#"{{"__type":"{register_error}"}}"#))
+                }
+            });
+            let client = SchemaRegistryClient::new(static_glue(&endpoint)).unwrap();
+            let outcome = client.resolve_or_register_for_write(orders_v1_json());
+            if creates {
+                assert_eq!(outcome.unwrap(), RegistrySchemaId::GlueUuid(version));
+            } else {
+                let err = outcome.expect_err("the original error");
+                assert!(err.message().contains("AccessDenied"), "got: {err}");
+            }
+            assert_eq!(created.load(Ordering::SeqCst), usize::from(creates));
+        }
+    }
+
+    #[test]
+    fn a_glue_version_in_failure_is_an_error_naming_the_schema() {
+        let (endpoint, _) = spawn_mock_server(|_, _, _| {
+            (
+                200,
+                format!(
+                    r#"{{"SchemaVersionId":"{}","Status":"FAILURE"}}"#,
+                    Uuid::from_u128(9)
+                ),
+            )
+        });
+        let client = SchemaRegistryClient::new(static_glue(&endpoint)).unwrap();
+        let err = client
+            .resolve_or_register_for_write(orders_v1_json())
+            .expect_err("a failed version");
+        assert!(!err.is_retryable(), "got: {err}");
+        assert!(err.message().contains("'orders'"), "got: {err}");
+    }
+
+    #[test]
+    fn glue_transitive_checks_follow_next_token_and_fail_on_an_unfetchable_version() {
+        let v1 = r#"{"type":"record","name":"Ev","fields":[{"name":"id","type":"int"}]}"#;
+        let v2 = r#"{"type":"record","name":"Ev","fields":[{"name":"id","type":"int"},{"name":"mid","type":"string","default":"ok"}]}"#;
+        let v3 = r#"{"type":"record","name":"Ev","fields":[{"name":"id","type":"int"},{"name":"mid","type":"string"}]}"#;
+        let glue = |endpoint: &str| {
+            SchemaRegistryClient::new(
+                static_glue(endpoint).with_compatibility(CompatibilityMode::BackwardTransitive),
+            )
+            .unwrap()
+        };
+
+        // v3 is compatible with v2 on the first page and not with v1 on the second.
+        let (endpoint, _) = spawn_mock_server(move |_, _, body| {
+            let reply = if body.contains("MaxResults") && body.contains("page-2") {
+                json!({ "Schemas": [{ "VersionNumber": 1, "Status": "AVAILABLE" }] })
+            } else if body.contains("MaxResults") {
+                json!({
+                    "Schemas": [{ "VersionNumber": 2, "Status": "AVAILABLE" }],
+                    "NextToken": "page-2"
+                })
+            } else if body.contains("\"VersionNumber\":1") {
+                json!({ "SchemaDefinition": v1 })
+            } else {
+                json!({ "SchemaDefinition": v2 })
+            };
+            (200, reply.to_string())
+        });
+        let err = glue(&endpoint)
+            .resolve_or_register_for_write(v3)
+            .expect_err("v1 on the second page breaks v3");
+        assert!(err.message().contains("mid"), "got: {err}");
+
+        let (endpoint, _) = spawn_mock_server(|_, _, body| {
+            if body.contains("MaxResults") {
+                let page = json!({ "Schemas": [{ "VersionNumber": 1, "Status": "AVAILABLE" }] });
+                (200, page.to_string())
+            } else {
+                (400, r#"{"__type":"AccessDeniedException"}"#.to_string())
+            }
+        });
+        let err = glue(&endpoint)
+            .resolve_or_register_for_write(v3)
+            .expect_err("a version that cannot be fetched");
+        assert!(err.message().contains("AccessDenied"), "got: {err}");
     }
 
     #[test]

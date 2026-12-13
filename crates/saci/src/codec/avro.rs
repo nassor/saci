@@ -22,16 +22,22 @@
 //! `bzip2` or `xz` fails on read naming the codec.
 //!
 //! Message framing is detected per payload rather than fixed by config. A
-//! payload starting `0xC3` is Avro single-object encoding, one starting `0x00`
-//! is Confluent-framed. Single-object framing is always accepted; Confluent
-//! framing is accepted only when `schema_id` names the registry id to resolve,
-//! and rejected naming that option otherwise. One stream may therefore carry
-//! both, though every record inside one payload shares that payload's framing.
+//! payload starting `0xC3 0x01` is Avro single-object encoding and is always
+//! accepted. One starting `0x00` carries a registry id: with `registry_url` set
+//! it is a Confluent id (`0x00` and a 4-byte id) or an Apicurio one (`0x00` and
+//! a 4- or 8-byte id) whose writer schema is fetched from the registry, and
+//! with only `schema_id` set it is decoded under the declared schema; with
+//! neither it is rejected naming both options. With `registry_url` set, a
+//! payload starting `0x03 0x00` is AWS Glue framing, a 16-byte schema version
+//! UUID after those two bytes. One stream may mix framings, though every
+//! record inside one payload shares that payload's framing.
 //!
-//! `schema_id` also picks what writing emits: Confluent framing under that id
-//! when set, single-object framing with a Rabin fingerprint of the schema
-//! otherwise. A single-object producer and its consumer must declare the same
-//! columns, because the fingerprint is over the schema itself.
+//! Writing emits registry framing under the id the registry returns for the
+//! batch's schema when `registry_url` is set, Confluent framing under
+//! `schema_id` when only that is set, and single-object framing with a Rabin
+//! fingerprint of the schema otherwise. A single-object producer and its
+//! consumer must declare the same columns, because the fingerprint is over the
+//! schema itself.
 //!
 //! ```kdl
 //! codec "avro_fmt" format="avro" {

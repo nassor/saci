@@ -144,7 +144,7 @@ wider `int`. A value that does not fit the declared column is an error rather th
 | `apicurio_id_kind` | string | `"global"` | the id space an Apicurio payload carries: `"global"` resolves `/ids/globalIds/{id}`, `"content"` resolves `/ids/contentIds/{id}`, which is what the Apicurio serdes write under `use-id=contentId` |
 | `glue_registry_name` | string | `"default-registry"` | AWS Glue registry name |
 | `glue_schema_name` | string | `subject` | AWS Glue schema name |
-| `aws_region` | string | `"us-east-1"` | AWS region used for Glue SigV4 signing (reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`) |
+| `aws_region` | string | `"us-east-1"` | AWS region used for Glue SigV4 signing (reads `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, both required when the codec is built, and optional `AWS_SESSION_TOKEN`) |
 | `auth_basic_user` | string | absent | HTTP Basic username (e.g. Confluent Cloud API key) |
 | `auth_basic_password` | string | `""` | HTTP Basic password / secret |
 | `auth_bearer_token` | string | absent | HTTP `Authorization: Bearer` token |
@@ -169,7 +169,7 @@ codec "orders_avro" format="avro" {
 
 Apicurio numbers one schema twice, as a `globalId` and as a `contentId`, and both start at 1. `apicurio_id_kind` names the space the payloads carry, and an id is looked up in that space alone, with no fallback to the other.
 
-A registry that cannot be reached, or that answers `5xx`, is a retryable error. The read fails and can be retried, and `on_corrupt` does not turn it into a corrupt record. A `4xx` answer, such as an unknown id, stays a corrupt record. A lookup that failed is remembered for 5 seconds, so an unknown id costs one request instead of one per message. A request waits 3 seconds to connect and 15 seconds in all.
+A registry that cannot be reached, or that answers `5xx`, `401`, `403`, `408` or `429`, is a retryable error, and so is a Glue `400` whose `__type` is `ThrottlingException`. The read fails and can be retried, and `on_corrupt` does not turn it into a corrupt record. Any other `4xx` answer, such as `404` for an unknown id or `422`, stays a corrupt record. A lookup that failed is remembered for 5 seconds, so an unknown id costs one request instead of one per message. A request waits 3 seconds to connect and 15 seconds in all.
 
 ## How it behaves
 
@@ -207,6 +207,9 @@ With `on_corrupt` set on the source, a container file that fails to read ends at
 | `avro: unknown compatibility '{other}'; expected NONE, BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL, or FULL_TRANSITIVE` | pick a supported compatibility level |
 | `avro: the declared schema has no Avro form: {e}` | replace the column type the message names with one Avro can express |
 | `avro: unknown option '{key}'` | remove the unknown key (see [Every option](#every-option)) |
+| `avro: option '{key}' needs 'registry_url'` | set `registry_url`, or remove the registry option |
+| `avro: option '{key}' does not apply to registry_kind "glue", which signs requests with AWS SigV4` | remove the `auth_*` option; Glue reads the AWS keys from the environment |
+| `avro: registry_kind "glue" signs requests with AWS SigV4; {key} is not set` | set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the service's environment |
 
 Some errors wait for a payload or registry round-trip rather than the static option check:
 `avro: payload carries the Confluent prefix; set option 'schema_id' or 'registry_url'`,

@@ -107,6 +107,12 @@ database compiled into the binary, so Windows and hosts without tzdata behave
 the same. When a pass runs past the next tick, the runner catches up cleanly on
 the next future match rather than stacking overlapping passes.
 
+When both day fields are restricted, a day matches either one, as in Vixie
+cron: `0 0 15 * FRI` fires on the 15th and on every Friday. A day field that
+starts with `*`, including a step such as `*/2`, counts as unrestricted, so the
+two are intersected: `0 0 */2 * MON` fires only on Mondays that fall on an odd
+day of the month.
+
 At a DST fall-back a fixed-hour schedule fires once, at the first occurrence,
 and a `*` hour fires every real hour. Fire times follow the system clock: a step
 forward past a due tick fires it at once, and a step back waits until the clock

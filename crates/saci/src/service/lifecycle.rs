@@ -14,9 +14,9 @@
 //!   controllable workflow, each a `watch` of the published
 //!   [`WorkflowStatus`] plus the channel its supervisor listens on.
 //!
-//! Cluster mode has none of this. `ServiceConfig::validate` allows exactly one
-//! workflow there and stopping it is stopping the node, so `serve` leaves
-//! `ServiceState::lifecycle` at `None` and the routes are never mounted.
+//! Cluster mode has none of this. Stopping a workflow on a cluster node is
+//! stopping the node, so `serve` leaves `ServiceState::lifecycle` at `None`
+//! and the routes are never mounted.
 //!
 //! ## Desired state is process-local
 //!
@@ -284,8 +284,10 @@ pub enum LifecycleError {
     BackfillFailed(String),
     /// Inspecting or resetting source cursors failed.
     CursorError(String),
-    /// Hot-reloading the service configuration failed.
+    /// Hot-reloading the service configuration failed before anything changed.
     ReloadFailed(String),
+    /// A hot reload was applied, but some of its later steps failed.
+    ReloadPartial(String),
     /// The requested capability is not available on this service (e.g. no store).
     Unavailable(String),
     /// The request clashes with work already under way: a backfill that is running, a backfill
@@ -310,6 +312,7 @@ impl std::fmt::Display for LifecycleError {
             Self::BackfillFailed(msg) => write!(f, "backfill failed: {msg}"),
             Self::CursorError(msg) => write!(f, "cursor operation failed: {msg}"),
             Self::ReloadFailed(msg) => write!(f, "reload failed: {msg}"),
+            Self::ReloadPartial(msg) => write!(f, "reload applied with errors: {msg}"),
             Self::Unavailable(msg) | Self::Conflict(msg) => write!(f, "{msg}"),
         }
     }
@@ -323,7 +326,31 @@ pub(crate) type StandaloneEntry = (String, WorkflowRunState, Option<Arc<RwLock<W
 /// Live reload request delivered from the HTTP control plane to the service loop.
 pub(crate) struct ReloadEnvelope {
     pub(crate) kdl: Option<String>,
-    pub(crate) reply: oneshot::Sender<Result<ReloadReport, String>>,
+    pub(crate) reply: oneshot::Sender<Result<ReloadReport, ReloadError>>,
+}
+
+/// Why a hot reload did not fully succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReloadError {
+    /// Refused before anything changed: the running workflows are as they were.
+    Rejected(String),
+    /// Committed: the new configuration is live, but a later step failed.
+    Applied(String),
+}
+
+impl From<String> for ReloadError {
+    fn from(msg: String) -> Self {
+        Self::Rejected(msg)
+    }
+}
+
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) => write!(f, "{msg}"),
+            Self::Applied(msg) => write!(f, "reload applied with errors: {msg}"),
+        }
+    }
 }
 
 /// Internal supervisor message: lifecycle verb, hot reload, or ad-hoc backfill.
@@ -439,6 +466,7 @@ pub struct LifecycleRegistryBuilder {
     state_client: Option<Arc<RedbStateClient>>,
     reload_tx: Option<mpsc::UnboundedSender<ReloadEnvelope>>,
     raw_kdl: Option<String>,
+    reload_body: bool,
 }
 
 impl LifecycleRegistryBuilder {
@@ -456,6 +484,13 @@ impl LifecycleRegistryBuilder {
     /// Attach the raw (pre-substitution) KDL configuration text for parameterized backfills.
     pub(crate) fn raw_kdl(mut self, raw: Option<String>) -> Self {
         self.raw_kdl = raw;
+        self
+    }
+
+    /// Allow `POST /api/reload` to carry a configuration body
+    /// (`http { reload_body #true }`). Read once at startup; a reload does not change it.
+    pub(crate) fn reload_body(mut self, allowed: bool) -> Self {
+        self.reload_body = allowed;
         self
     }
 
@@ -521,6 +556,7 @@ impl LifecycleRegistryBuilder {
             state_client: self.state_client,
             reload_tx: self.reload_tx,
             raw_kdl: std::sync::RwLock::new(self.raw_kdl),
+            reload_body: self.reload_body,
         }
     }
 }
@@ -531,9 +567,15 @@ pub struct LifecycleRegistry {
     state_client: Option<Arc<RedbStateClient>>,
     reload_tx: Option<mpsc::UnboundedSender<ReloadEnvelope>>,
     raw_kdl: std::sync::RwLock<Option<String>>,
+    reload_body: bool,
 }
 
 impl LifecycleRegistry {
+    /// Whether a reload may carry a configuration body (`http { reload_body #true }`).
+    pub fn reload_body_allowed(&self) -> bool {
+        self.reload_body
+    }
+
     /// Replace the cached raw KDL text after a successful hot-reload.
     pub(crate) fn set_raw_kdl(&self, raw: String) {
         *self
@@ -997,8 +1039,9 @@ impl LifecycleRegistry {
     /// # Errors
     ///
     /// Returns [`LifecycleError::Unavailable`] if the service is not running
-    /// with reload support, or [`LifecycleError::ReloadFailed`] if parsing,
-    /// validation, or build fails.
+    /// with reload support, [`LifecycleError::ReloadFailed`] if parsing,
+    /// validation, or build fails before anything changed, or
+    /// [`LifecycleError::ReloadPartial`] if the reload was applied but a later step failed.
     pub async fn reload(&self, kdl: Option<String>) -> Result<ReloadReport, LifecycleError> {
         let Some(tx) = &self.reload_tx else {
             return Err(LifecycleError::Unavailable(
@@ -1014,7 +1057,8 @@ impl LifecycleRegistry {
 
         match reply_rx.await {
             Ok(Ok(report)) => Ok(report),
-            Ok(Err(msg)) => Err(LifecycleError::ReloadFailed(msg)),
+            Ok(Err(ReloadError::Rejected(msg))) => Err(LifecycleError::ReloadFailed(msg)),
+            Ok(Err(ReloadError::Applied(msg))) => Err(LifecycleError::ReloadPartial(msg)),
             Err(_) => Err(LifecycleError::ReloadFailed(
                 "reload handler dropped without answering".to_string(),
             )),

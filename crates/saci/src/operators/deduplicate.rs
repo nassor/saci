@@ -348,7 +348,9 @@ impl DeduplicateSystem {
         self
     }
 
-    /// Expire seen keys older than `watermark_ms - ttl_ms`.
+    /// Expire seen keys older than `watermark_ms - ttl_ms`. Needs
+    /// [`time_field`](Self::time_field): without it the watermark never
+    /// advances and no key expires.
     pub fn ttl_ms(mut self, ttl_ms: i64) -> Self {
         self.ttl_ms = Some(ttl_ms.max(0));
         self
@@ -450,6 +452,9 @@ impl DeduplicateSystem {
         // row a new key is kept at (first or last of its rows).
         let mut bump = vec![i64::MIN; n_keys];
         let mut kept_row = vec![u32::MAX; n_keys];
+        // A new key remembers the newest timestamp among all its rows, not only
+        // the kept row's, so a later duplicate inside the TTL is still caught.
+        let mut new_max: Vec<Option<i64>> = vec![None; n_keys];
         for (row, &id) in ids.iter().enumerate() {
             let id = id as usize;
             if let Some(old) = stored[id] {
@@ -459,8 +464,13 @@ impl DeduplicateSystem {
                 {
                     bump[id] = ts;
                 }
-            } else if self.keep == KeepPolicy::Last || kept_row[id] == u32::MAX {
-                kept_row[id] = row as u32;
+            } else {
+                if let Some(ts) = row_ts[row] {
+                    new_max[id] = Some(new_max[id].map_or(ts, |m| m.max(ts)));
+                }
+                if self.keep == KeepPolicy::Last || kept_row[id] == u32::MAX {
+                    kept_row[id] = row as u32;
+                }
             }
         }
         for &row in &kept_row {
@@ -477,7 +487,7 @@ impl DeduplicateSystem {
         }
         let fresh: Vec<(u32, Option<i64>)> = (0..n)
             .filter(|&row| keep_mask[row])
-            .map(|row| (ids[row], row_ts[row]))
+            .map(|row| (ids[row], new_max[ids[row] as usize]))
             .collect();
 
         let out = filter_record_batch(batch, &BooleanArray::from(keep_mask))
@@ -598,6 +608,29 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_key_remembers_the_newest_timestamp_of_its_rows() {
+        let sys = DeduplicateSystem::in_place("Event", ["id"])
+            .unwrap()
+            .time_field("ts")
+            .ttl_ms(100);
+        let mut ds = Dataset::new();
+        ds.register_schema("Event", event_schema()).unwrap();
+        ds.append_record_batch("Event", make_events(&[("a", 0, 1), ("a", 90, 2)]))
+            .unwrap();
+        sys.run(&mut ds).await.unwrap();
+        assert_eq!(ds.batch_named("Event").unwrap().num_rows(), 1);
+        ds.set_batch_named("Event", make_events(&[("b", 150, 3)]))
+            .unwrap();
+        sys.run(&mut ds).await.unwrap();
+        assert_eq!(ds.batch_named("Event").unwrap().num_rows(), 1);
+        // "a" was last seen at 90, inside the TTL of the watermark 150.
+        ds.set_batch_named("Event", make_events(&[("a", 160, 4)]))
+            .unwrap();
+        sys.run(&mut ds).await.unwrap();
+        assert_eq!(ds.batch_named("Event").unwrap().num_rows(), 0);
     }
 
     #[tokio::test]

@@ -1,10 +1,9 @@
 //! Sliding-window row expansion and the built-in reduce aggregates.
 //!
-//! [`expand_for_sliding`] duplicates every input row once per overlapping
-//! window so the shared keyed-aggregation path can treat sliding windows
+//! [`expand_for_sliding`] duplicates every input row once per window that
+//! contains it, so the shared keyed-aggregation path can treat sliding windows
 //! exactly like tumbling ones. The remaining helpers implement
-//! [`ReduceAggregate`] over `Float64` columns and derive the output column
-//! names for each aggregate.
+//! [`ReduceAggregate`] and derive the output column names for each aggregate.
 
 use std::sync::Arc;
 
@@ -20,10 +19,11 @@ use super::function::ReduceAggregate;
 
 const SLIDING_MAX_EXPANDED_ROWS: u64 = 100_000_000;
 
-/// Expand `source_batch` so that each row appears `k = ceil(size_ms/slide_ms)` times.
+/// Expand `source_batch` so that each row appears up to
+/// `k = ceil(size_ms/slide_ms)` times, once per window that contains it.
 ///
-/// Returns `(expanded_batch, expanded_time_ms, window_ids)`, each of length
-/// `n_rows * k`. The window ID for expanded row `(i, j)` is the `j`th id
+/// Returns `(expanded_batch, expanded_time_ms, window_ids)`, each of length at
+/// most `n_rows * k`. The window ID for expanded row `(i, j)` is the `j`th id
 /// [`sliding_ids`] yields for `ts[i]`.
 ///
 /// # Errors

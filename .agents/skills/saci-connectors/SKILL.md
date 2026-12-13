@@ -76,13 +76,14 @@ spools a large document to disk passes `ReadInput::File`.
   `TimeWindowSource` forward both, so a wrapper added to the chain forwards them too. Implemented
   by: `kafka` (rewrites the consumer group's committed offsets and never moves one forward; its
   token is the next offset of each assigned partition, and a `compacted` snapshot is `Unsupported`), `nats`
-  (JetStream only: the consumer is created again at the stream sequence the token holds, at the
+  (JetStream only: `seek` itself connects and creates the consumer again at the stream sequence the token holds, at the
   first message at or after `unix_ms`, or at the oldest retained message for the origin; core NATS
   is `Unsupported`), `postgresql` (`polling` and `cdc_trigger`; a `cdc_logical` slot cannot move
   backwards), `mariadb` (`polling`, `cdc_trigger`, `cdc_binlog`), `turso` (`polling` and `cdc`;
   `dump` is `Unsupported`), `clickhouse` (`polling`, whose cursor lives in memory, so its origin is
   `initial_cursor`; `dump` and `query` are `Unsupported`) and `file` (a watch with `state_path`
-  drops the files at or after the target from its record so they are read again; any other file
+  drops the files read at or after the target time from its record so they are read again, each
+  entry carrying `read_at_ms`, when its last batch was handed over; any other file
   source is `Unsupported`). A database source rewrites its offset row from a token or deletes it
   for the origin; a time with no token is `Unsupported`.
 - `build_topology` copies connector config through each connector's own
@@ -117,6 +118,9 @@ multi-workflow configs and an inherited policy is not a request by name.
 tracks active flags per named slot (`ChannelSlot`) and frees them on `Drop` (still refusing two
 concurrent live sinks or two concurrent live sources for the same channel name), so
 `rebuild_blocker` reports `channel` workflows as `restartable: true`. Either half may start first.
+A slot that no half holds, with no parked sender and no queued run left to deliver, is replaced
+when a half asks for it with another schema or `buffer`, so a reload may change both; a slot with
+a live half or queued batches keeps its first schema and buffer and refuses a different one.
 A source that starts first makes the channel and parks its sender for the sink that follows. Each
 sink run installs its own channel, whose receiver queues in the slot (`unclaimed`) while no source
 owns it, and the slot keeps no sender for it: a source that starts after a sink finished reads
@@ -178,7 +182,8 @@ declares no `field` line of its own; schema ids are unique per workflow and each
 valid `field`.
 
 - Every connector that uses `rustls` shares `saci::tls` (behind the `tls` feature):
-  `ClientTlsConfig { ca_file, cert_file, key_file, server_name, use_platform_roots }`,
+  `ClientTlsConfig { ca_file, cert_file, key_file, server_name, use_platform_roots }` (the OTLP
+  sinks and pull sources refuse `server_name`, since reqwest cannot override the verified name),
   `ServerTlsConfig { cert_file, key_file, client_ca_file }` (the one server-side type: `tcp`,
   `peer`, `otlp` push, and `HttpListenConfig::tls` all hold it, and there is no `http::ServerTls`),
   `load_client_config`, `load_server_config`, and `resolve_server_name`, all pinned to
@@ -198,13 +203,16 @@ valid `field`.
   directory `watch` (`poll_interval_ms` 1000, `settle_ms` 200, `state_path`, `stop_at_end`; a
   file or directory named with a leading `.`, or a leading `_` without `=`, such as
   `_delta_log`, is skipped; `stop_at_end` reaches EOF only once every pending file has settled and
-  been read, and the record in `state_path` is written by `Source::finish`), Hive-style directory
+  been read; a file enters the in-memory record when `next_batch` dequeues the end marker the
+  reader thread sends after its last batch, and the record in `state_path` is written by
+  `Source::finish`; a `path` holding `*`, `?` or `[` is a glob only when nothing exists at that
+  path), Hive-style directory
   partitioning (`partition_by`, `include_partition_columns`, `hive_partitioning`,
   `partition_filter` via `connector::partition`; a partition value is percent-encoded once,
   `encode_hive_value`), file rotation (`rotate` = `max_rows` 100000, `max_bytes` 134217728,
   `max_age_ms` 60000, `prefix` `"part"`, `suffix`; `0` turns a threshold off), and lakehouse
-  tables (`table_format`, below). A sink with `partition_by`, `table_format` or active compression
-  and no `rotate` rotates at those defaults, and a partition that sits idle is flushed by age on
+  tables (`table_format`, below). A sink with `partition_by` or `table_format` and no `rotate`
+  rotates at those defaults, and a partition that sits idle is flushed by age on
   the next write to any partition. A compressed single file (no `partition_by`, `rotate` or
   `table_format`) is written once, at `finish`, and replaces the file, so `FileSink::new` refuses it
   without `truncate=#true`.
@@ -232,9 +240,14 @@ valid `field`.
   `include_partition_columns` and identity-partitionable `partition_by` columns. Keys: source
   `kind`, `version` (a Delta version or an Iceberg snapshot id), `timestamp_as_of` (Unix ms, exclusive
   with `version`) and `schema_evolution`; sink `kind`, `write_mode` (`append`, `overwrite`,
-  `merge`), `merge_keys` (required for `merge`), `schema_evolution`, `compact_min_files` (at least
+  `merge`), `merge_keys` (each a schema column; required for `merge`, and then covering every
+  `partition_by` column, since a merge searches only the incoming row's partition),
+  `schema_evolution`, `compact_min_files` (at least
   2), `compact_target_bytes` (default 134217728, at least 1: a file at or above it is left alone by
-  compaction and a compacted file is packed up to it) and `max_commit_retries` (default 10).
+  compaction and a compacted file is packed up to it) and `max_commit_retries` (default 10, retries
+  after the first attempt). A sink commits once, at `finish`; Iceberg partition text is compared
+  through `WritePlan::canonical_partition_values`, and compaction resolves its `WritePlan` again
+  against the table as committed.
   - The contract both formats implement: `DataFileEntry { path, size, num_records,
     partition_values, columns, deletion_vector, raw_stats }` with `ColumnStats { null_count,
     nan_count, lower, upper }` and typed `StatValue::{Bool, Int, Float, Decimal, Utf8, Binary}`
@@ -361,7 +374,8 @@ valid `field`.
     each: `otel.scope`, `otel.aggregation_temporality`, `otel.monotonic`, `otel.distribution` (a
     histogram's bounds and counts, an exponential histogram's scale, zero count and both bucket
     sets, or a summary's quantiles). A `bytesValue` attribute is `{"otel.bytes": "<base64>"}`, and
-    a non-finite double is the string `"NaN"`, `"Infinity"` or `"-Infinity"`. Exemplars,
+    a non-finite double is the string `"NaN"`, `"Infinity"` or `"-Infinity"`, which a sink
+    exports as a string attribute (a non-finite `Float64` cell is refused). Exemplars,
     `Metric.metadata`, both `schema_url` fields and every `dropped_attributes_count` are not
     carried at all.
   - Logs and traces have their own canonical schemas (`logs_schema`, `traces_schema`, with
@@ -374,8 +388,8 @@ valid `field`.
     `otel.scope` in `attributes`. A span row has `trace_id`, `span_id`, `parent_span_id`,
     `trace_state`, `flags`, `name`, `kind`, `start_timestamp`, `end_timestamp`, `status_code`,
     `status_message`, `attributes`, `events` and `links` (JSON), the resource and scope columns. A
-    log whose `trace_id` or `span_id` has the wrong length reads as null; a span with such an id
-    is left out and counted in `partial_success`.
+    log whose `trace_id` or `span_id` has the wrong length reads as null; a span with such an id,
+    or an empty or all-zero one, is left out and counted in `partial_success`.
   - Source modes: `push` (the default, and what the top-level `bind`/`path`/`auth`/`buffer`/
     `max_body_bytes` shorthand builds) binds `127.0.0.1:4318` and the signal's path (`/v1/metrics`,
     `/v1/logs` or `/v1/traces`, also the default of a `mode` block's `path`) and never reaches

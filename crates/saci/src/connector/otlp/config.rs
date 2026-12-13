@@ -572,6 +572,11 @@ pub(crate) fn apply_reqwest_tls(
     let Some(tls) = tls else {
         return Ok(builder);
     };
+    if tls.server_name.is_some() {
+        return Err(SaciError::configuration(format!(
+            "{what}: tls.server_name is not supported; use a url whose host matches the server certificate"
+        )));
+    }
     if !tls.use_platform_roots && tls.ca_file.is_none() {
         return Err(SaciError::configuration(format!(
             "{what}: tls.use_platform_roots is false, so tls.ca_file must be set"
@@ -627,6 +632,22 @@ mod tests {
     fn sink(text: &str) -> OtlpMetricsSinkConfig {
         OtlpMetricsSinkConfig::deserialize(from_kdl_str(text).expect("valid KDL"))
             .expect("the config parses")
+    }
+
+    #[test]
+    fn a_tls_server_name_is_refused() {
+        let tls = crate::tls::ClientTlsConfig {
+            server_name: Some("localhost".to_string()),
+            ..Default::default()
+        };
+        let error = apply_reqwest_tls("OtlpMetricsSink", reqwest::Client::builder(), Some(&tls))
+            .expect_err("server_name is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("tls.server_name is not supported"),
+            "{error}"
+        );
     }
 
     #[test]

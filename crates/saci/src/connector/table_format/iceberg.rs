@@ -28,8 +28,8 @@ use super::iceberg_manifest::{
     write_manifest, write_manifest_list,
 };
 use super::{
-    ColumnStats, DataFileEntry, FileCompression, LoadScope, TableCommit, TableOp, TableSnapshot,
-    TableStorage, blocking,
+    ColumnStats, DataFileEntry, LoadScope, TableCommit, TableOp, TableSnapshot, TableStorage,
+    blocking,
 };
 use crate::connector::partition::{PartitionFilter, synth_partition_column};
 use crate::error::SaciError;
@@ -931,6 +931,31 @@ impl WritePlan {
             fields,
             batch.metadata().clone(),
         )))
+    }
+
+    /// `parts` written the way a snapshot load writes partition values, so a
+    /// sink's values compare equal to the table's: a sink formats a timestamp
+    /// as Arrow displays it, a load as Iceberg's text form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaciError::Generic`] when a value does not parse as its
+    /// column's type.
+    pub(crate) fn canonical_partition_values(
+        &self,
+        parts: &BTreeMap<String, Option<String>>,
+    ) -> Result<BTreeMap<String, Option<String>>, SaciError> {
+        parts
+            .iter()
+            .map(|(name, text)| {
+                let Some(field) = self.ids.field_by_name(name) else {
+                    return Ok((name.clone(), text.clone()));
+                };
+                let value = part_from_text(name, &field.ty, text.as_deref())?;
+                let canonical = part_text(&field.ty, &value).unwrap_or_else(|| text.clone());
+                Ok((name.clone(), canonical))
+            })
+            .collect()
     }
 }
 
@@ -1867,20 +1892,6 @@ pub(super) fn validate_sink(
                 ty.name()
             )));
         }
-    }
-    Ok(())
-}
-
-/// Refuse at source construction what the reader cannot take.
-///
-/// # Errors
-///
-/// Returns [`SaciError::Configuration`] for an outer `compression`.
-pub(super) fn validate_source(what: &str, compression: FileCompression) -> Result<(), SaciError> {
-    if compression != FileCompression::None {
-        return Err(configuration(format!(
-            "{what}: table_format kind=\"iceberg\" data files are plain Parquet; remove 'compression'"
-        )));
     }
     Ok(())
 }

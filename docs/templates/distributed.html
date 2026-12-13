@@ -209,8 +209,8 @@
     is an accumulator save the state machine refused because a rebalance re-sharded the state
     it built on. A renewal, save or ack that failed only because the cluster had no leader is
     retried every 250&nbsp;ms (or a sixth of the lease, if shorter) while the lease lasts, and
-    an ack for 30&nbsp;s after it is first sent; a save still failing that way at the lease
-    deadline releases the claim without counting, and a failed ack releases it without
+    an ack for 30&nbsp;s after it is first sent; a renewal or save still leaderless when the
+    lease runs out releases the claim without counting, and a failed ack releases it without
     counting.
 </p>
 
@@ -231,16 +231,16 @@
     any range in flight at kill time.
 </p>
 
-<div class="note note-warn">
-    <span class="note-label">The runner does not load your rows</span>
+<div class="note">
+    <span class="note-label">Where the claimed rows come from</span>
     <p>
-        <code>world_factory</code> is called once per claim and whatever it returns is what
-        the pipeline sees. The runner <b>never</b> reads the master batch's Arrow IPC back
-        out of the store. Registering the components and filling in the rows for
-        <code>claim.row_range</code> is your closure's job. See
-        <code>examples/distributed_fulfillment/store.rs</code>, which wraps the store to
-        intercept <code>claim_next_batch</code> and stash the IPC where the factory can
-        reach it.
+        <code>world_factory</code> is called once per claim. When the dataset it returns
+        holds no rows, the runner calls <code>PartitionSource::load_claimed_batch</code>
+        for the claim. <code>RedbSharedStore</code> reads the master batch from the local
+        replica and slices <code>claim.row_range</code> out of it; the default
+        implementation returns nothing, which leaves the dataset empty. A failed load
+        releases the claim and counts toward poisoning. A factory that fills rows itself
+        is used as is, and the store is not read.
     </p>
 </div>
 

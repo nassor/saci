@@ -84,6 +84,8 @@ modifying `component` in place, or write to a new component when `into` is set.
 
 ```kdl,name=Chaining filter project group_by and top_n in KDL
 workflow "order_analytics" {
+    codec "ndjson" format="ndjson"
+
     source "in" connector="file" component="Orders" codec="ndjson" {
         config path="orders.ndjson" {
             field "id" type="int64" nullable=#false
@@ -116,7 +118,11 @@ workflow "order_analytics" {
     }
 
     sink "out" connector="file" component="Summary" codec="ndjson" {
-        config path="summary.ndjson"
+        config path="summary.ndjson" {
+            field "region" type="utf8" nullable=#true
+            field "total_revenue" type="float64" nullable=#true
+            field "order_count" type="int64" nullable=#false
+        }
     }
 
     link from="in" to="high_value"
@@ -143,6 +149,8 @@ front of the node; see
 
 ```kdl,name=SQL join with CASE COALESCE HAVING and ORDER BY
 workflow "tier_summary" {
+    codec "ndjson" format="ndjson"
+
     source "orders_in" connector="file" component="Orders" codec="ndjson" {
         config path="orders.ndjson"
     }
@@ -167,7 +175,12 @@ workflow "tier_summary" {
     }
 
     sink "out" connector="file" component="TierSummary" codec="ndjson" {
-        config path="tier_summary.ndjson"
+        config path="tier_summary.ndjson" {
+            field "tier" type="utf8" nullable=#true
+            field "total" type="float64" nullable=#true
+            field "orders" type="int64" nullable=#true
+            field "volume" type="utf8" nullable=#true
+        }
     }
 
     link from="orders_in" to="enrich_and_sum"
@@ -183,12 +196,45 @@ One expression grammar serves `filter`, `project`, `route`, a quality `check`, a
 - A literal adapts to the other operand. `x + 5` on an `int32` column is `int32`, and `price > 100` on a decimal column compares exactly.
 - A text literal is parsed as the other operand's type. `amount > '100'` compares numbers, and `ts <= '2024-01-01 12:00:00'` compares timestamps. A literal that does not parse, or that would lose digits (a time part on a date, more fractional-second digits than the timestamp unit holds), is a configuration error that names the literal. It fails at build time, before any row arrives.
 - Two columns of different types meet at one common type. Integers of one signedness meet at the wider one. A signed and an unsigned integer meet at `int64`, or at `decimal(20,0)` when the unsigned one is `uint64`. An integer meets a float at `float32` only when the float is `float32` and the integer has 16 bits or fewer, and at `float64` otherwise. A float meets a decimal at `float64`. A decimal meets a decimal or an integer at the smallest decimal that holds both, and more than 38 digits is an error. Timestamps and dates meet at the finer unit, in the time zone of the zoned side. A date or timestamp meets an integer at the date or timestamp type.
-- A text column against a boolean, number, date or timestamp column is parsed as that type, so `'10.5'` against an integer is an error. Text against a decimal needs an explicit `CAST`. Any other pair fails with `cannot compare X with Y`.
+- A text column against a boolean, number, date or timestamp column is parsed as that type, so `'10.5'` against an integer is an error. Against a decimal, cast the text to `DOUBLE`. Any other pair fails with `cannot compare X with Y`.
 - Integer arithmetic is checked: overflow and division by zero are errors.
 - `CONCAT(...)` skips `NULL` arguments, and `a || b` is `NULL` when either side is.
 - `REGEXP_LIKE(s, pattern, flags)` takes the flags `i`, `c`, `m` and `s`. Any other flag is a configuration error.
-- An expression is at most 256 levels tall, and parentheses, calls and `CASE` nest at most 64 deep. A deeper one fails with `expression is nested deeper than 256 levels`.
+- An expression is at most 256 levels tall, and a taller one fails with `expression is nested deeper than 256 levels`. Parentheses, calls and `CASE` nest at most 64 deep, and a deeper one fails with `expression nests parentheses, calls or CASE more than 64 levels deep`.
+- Grouping, `DISTINCT`, joins and `COUNT(DISTINCT)` treat `-0.0` as `0.0`; `=` follows Arrow's total order and keeps them apart.
 - Aggregates are allowed in `SELECT`, `HAVING` and `ORDER BY` of `sql`, and anywhere else they fail with `aggregate function 'SUM' is not allowed in this expression`.
+
+#### Expression reference
+
+Operators
+:   `+ - * / %`, comparisons `= != <> < <= > >=`, `AND`, `OR`, `NOT`, text concatenation `||`, `x [NOT] BETWEEN a AND b`, `x [NOT] IN (...)`, `x IS [NOT] NULL`, `a IS [NOT] DISTINCT FROM b` (a `NULL` equals a `NULL`), `CASE WHEN ... THEN ... [ELSE ...] END`.
+
+Pattern matching
+:   `s [NOT] LIKE p` and `s [NOT] ILIKE p` (case-insensitive), where `%` matches any run of characters and `_` one character. There is no escape character, so a pattern cannot match a literal `%` or `_`. Regular expressions: `s ~ re`, `s ~* re` (case-insensitive), `s !~ re`, `s !~* re`, and `REGEXP_LIKE`.
+
+Casts
+:   `CAST(x AS type)` or `x::type`. The targets are `BOOL`/`BOOLEAN`, `TINYINT`/`INT8`, `SMALLINT`/`INT16`, `INT`/`INTEGER`/`INT32`, `BIGINT`/`INT64`, `UTINYINT`/`UINT8`, `USMALLINT`/`UINT16`, `UINT`/`UINT32`, `UBIGINT`/`UINT64`, `FLOAT`/`FLOAT32`/`REAL`, `DOUBLE`/`FLOAT64`, `TEXT`/`STRING`/`VARCHAR`/`UTF8`, `DATE`/`DATE32` and `TIMESTAMP`/`TIMESTAMP_MS` (milliseconds, no time zone). `DECIMAL` is not a target.
+
+Identifiers
+:   A column name that is not a plain word goes in double quotes or backticks, and a doubled quote inside stands for one: `"a""b"` names the column `a"b`. Text literals use single quotes, with `''` for one quote.
+
+| Scalar function | Result |
+|---|---|
+| `LOWER(s)`, `UPPER(s)`, `TRIM(s)` | the text with its case changed, or without leading and trailing whitespace |
+| `LENGTH(s)`, `CHAR_LENGTH(s)` | the number of characters |
+| `SUBSTRING(s, start[, len])`, `SUBSTR(...)` | the characters at 1-based positions `start` to `start + len - 1`; positions before 1 are dropped, so `SUBSTRING('abcdef', 0, 3)` is `'ab'` |
+| `CONCAT(a, b, ...)` | the arguments joined, skipping `NULL` ones |
+| `REPLACE(s, from, to)` | `s` with every `from` replaced; an empty `from` leaves `s` unchanged |
+| `CONTAINS(s, x)`, `STARTS_WITH(s, x)`, `ENDS_WITH(s, x)` | a boolean |
+| `REGEXP_LIKE(s, re[, flags])`, `REGEXP_MATCH(...)` | a boolean; `flags` is any of `i`, `c`, `m`, `s` |
+| `ABS(x)` | the absolute value, exact for integers and decimals |
+| `CEIL(x)`, `CEILING(x)`, `FLOOR(x)`, `ROUND(x[, decimals])`, `SQRT(x)`, `POWER(x, y)`, `POW(x, y)` | a `float64` |
+| `COALESCE(a, b, ...)`, `IFNULL(a, b)`, `NVL(a, b)` | the first argument that is not `NULL` |
+| `NULLIF(a, b)` | `NULL` when `a = b`, otherwise `a` |
+| `EPOCH_MS(ts)` | milliseconds since the Unix epoch, as `int64` |
+| `DATE_TRUNC(unit, ts)` | `ts` truncated to a `millisecond`, `second`, `minute`, `hour` or `day` boundary (singular, plural or `ms`, `s`, `min`, `h`, `d`); a timestamp with a time zone truncates in that zone's wall time and keeps the zone |
+
+The SQL aggregates are `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`/`MEAN`, `VAR`/`VARIANCE`, `STDDEV`/`STD`, `FIRST`, `LAST`, `LIST_AGG`/`ARRAY_AGG`, `APPROX_PERCENTILE(x, q)` and `STRING_AGG(x[, separator])`. `SUM`, `AVG`, `VAR` and `STDDEV` take integer, float and decimal columns and return `float64`.
 
 In `sql`, every table needs its own alias, and a duplicate output column name is refused. A bare integer in `ORDER BY` or `GROUP BY` is a position in the select list, so `ORDER BY 2 DESC` sorts by the second item. With `DISTINCT`, an `ORDER BY` expression must appear in the select list. An `ON` condition needs at least one equality between the two sides. Every other conjunct is a residual that decides which equal-key pairs match, for every join kind, so an outer join null-extends a row whose pairs all fail it. A query is planned once per set of input schemas.
 
@@ -210,11 +256,20 @@ operator "attach_customer" kind="join" left="Orders" right="Customers" into="Enr
 
 ```kdl,name=Bounded stream-stream interval join in continuous mode
 workflow "match_payments" {
+    run "stream"
+    codec "ndjson" format="ndjson"
+
     source "orders_in" connector="kafka" component="Orders" codec="ndjson" {
-        config topic="orders"
+        config brokers="localhost:9092" topic="orders" {
+            field "order_id" type="utf8" nullable=#false
+            field "created_at" type="int64" nullable=#false
+        }
     }
     source "payments_in" connector="kafka" component="Payments" codec="ndjson" {
-        config topic="payments"
+        config brokers="localhost:9092" topic="payments" {
+            field "order_id" type="utf8" nullable=#false
+            field "paid_at" type="int64" nullable=#false
+        }
     }
 
     operator "order_payments" kind="interval_join" left="Orders" right="Payments" into="MatchedOrders" {
@@ -228,7 +283,12 @@ workflow "match_payments" {
     }
 
     sink "matched_out" connector="file" component="MatchedOrders" codec="ndjson" {
-        config path="matched.ndjson"
+        config path="matched.ndjson" {
+            field "order_id" type="utf8" nullable=#false
+            field "created_at" type="int64" nullable=#false
+            field "right_order_id" type="utf8" nullable=#false
+            field "paid_at" type="int64" nullable=#false
+        }
     }
 
     link from="orders_in" to="order_payments"
@@ -243,11 +303,24 @@ workflow "match_payments" {
 
 ```kdl,name=Stateful dimension lookup join
 workflow "enrich_orders" {
+    run "stream"
+    codec "ndjson" format="ndjson"
+
     source "orders_in" connector="nats" component="Orders" codec="ndjson" {
-        config subject="orders.created"
+        config {
+            connection { servers "nats://localhost:4222"; }
+            mode kind="core" subject="orders.created"
+            field "order_id" type="int64" nullable=#false
+            field "customer_id" type="int64" nullable=#false
+        }
     }
     source "dim_in" connector="nats" component="CustomerDim" codec="ndjson" {
-        config subject="customers.updates"
+        config {
+            connection { servers "nats://localhost:4222"; }
+            mode kind="core" subject="customers.updates"
+            field "id" type="int64" nullable=#false
+            field "tier" type="utf8" nullable=#true
+        }
     }
 
     operator "enrich" kind="lookup_join" left="Orders" right="CustomerDim" into="EnrichedOrders" {
@@ -255,7 +328,12 @@ workflow "enrich_orders" {
     }
 
     sink "out" connector="file" component="EnrichedOrders" codec="ndjson" {
-        config path="enriched.ndjson"
+        config path="enriched.ndjson" {
+            field "order_id" type="int64" nullable=#false
+            field "customer_id" type="int64" nullable=#false
+            field "id" type="int64" nullable=#true
+            field "tier" type="utf8" nullable=#true
+        }
     }
 
     link from="orders_in" to="enrich"
@@ -266,12 +344,19 @@ workflow "enrich_orders" {
 
 ### Stateful deduplication and list unnesting (`deduplicate` and `unnest`)
 
-`deduplicate` drops duplicate keys within a batch and across passes (`keep="first"` or `"last"`), optionally expiring old keys via `time_field` and `ttl_ms` or bounding state size via `max_keys`. Chain `unnest` to explode `List` / `LargeList` columns into one row per element:
+`deduplicate` drops duplicate keys within a batch and across passes (`keep="first"` or `"last"`), optionally expiring old keys via `time_field` and `ttl_ms` (`ttl_ms` needs `time_field`) or bounding state size via `max_keys` (default `100000`; past it the oldest key is evicted first). Chain `unnest` to explode `List` / `LargeList` columns into one row per element:
 
 ```kdl,name=Stateful TTL deduplication followed by outer unnest
 workflow "dedup_and_explode" {
+    run "stream"
+    codec "ndjson" format="ndjson"
+
     source "events_in" connector="kafka" component="Events" codec="ndjson" {
-        config topic="events"
+        config brokers="localhost:9092" topic="events" {
+            field "event_id" type="utf8" nullable=#false
+            field "event_ts" type="int64" nullable=#false
+            field "tags" type="list" item="utf8" nullable=#true
+        }
     }
 
     operator "dedup_events" kind="deduplicate" component="Events" {
@@ -288,7 +373,11 @@ workflow "dedup_and_explode" {
     }
 
     sink "out" connector="file" component="EventTags" codec="ndjson" {
-        config path="event_tags.ndjson"
+        config path="event_tags.ndjson" {
+            field "event_id" type="utf8" nullable=#false
+            field "event_ts" type="int64" nullable=#false
+            field "tag" type="utf8" nullable=#true
+        }
     }
 
     link from="events_in" to="dedup_events"
@@ -389,10 +478,10 @@ operator "shuffle_orders" kind="exchange" component="Orders" {
 | `sort` | `order_by` | `limit`, `offset` |
 | `top_n` | `order_by`, `limit` | `offset` |
 | `unnest` | `field` | `alias` (or `as`), `preserve_empty` |
-| `join` | `on` | `join_type`, `right_prefix` |
-| `interval_join` | `on`, `lower_bound_ms`, `upper_bound_ms`, `left_time_field` & `right_time_field` (or `time_field`) | `allowed_lateness_ms` (`watermark_delay_ms`), `max_buffered_rows`, `right_prefix` |
-| `lookup_join` | `on` | `join_type`, `right_prefix` |
-| `deduplicate` | `keys` | `keep`, `time_field`, `ttl_ms`, `max_keys`, `stateful` |
-| `quality` / `assert` | `rules` | `on_violation` (`quarantine`, `drop`, `fail`), `quarantine_into`, `diagnostics`; the keys of each rule are in the rule table in the data quality section above |
+| `join` | `on` | `join_type`, `right_prefix` (non-empty, default `right_`) |
+| `interval_join` | `on`, `lower_bound_ms`, `upper_bound_ms`, `left_time_field` & `right_time_field` (or `time_field`) | `allowed_lateness_ms` (`watermark_delay_ms`), `max_buffered_rows`, `right_prefix` (non-empty, default `right_`) |
+| `lookup_join` | `on` | `join_type`, `right_prefix` (non-empty, default `right_`) |
+| `deduplicate` | `keys` | `keep`, `time_field`, `ttl_ms` (needs `time_field`), `max_keys` (default `100000`, FIFO eviction), `stateful` |
+| `quality` / `assert` | `rules` | `on_violation` (`quarantine`, `drop`, `fail`), `quarantine_into` (nothing is written under `drop`), `diagnostics`; the keys of each rule are in the rule table in the data quality section above |
 | `exchange` / `repartition` / `shuffle` | `keys` (when `mode="hash"`) | `mode` (`hash`, `round_robin`, `broadcast`, `gather`), `keys`, `partitions`, `target_ordinal` |
 | `sql` | `query` | |

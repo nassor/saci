@@ -39,8 +39,8 @@ use crate::service::config::{ServiceConfig, ServiceMode, WorkflowSpec};
 use crate::service::dlq::DlqRegistry;
 use crate::service::http::{ServiceModeLabel, ServiceState};
 use crate::service::lifecycle::{
-    LifecycleRegistry, LifecycleRegistryBuilder, ReloadEnvelope, ReloadPlan, SupervisorChannels,
-    Swap, TopologySlot, run_supervised,
+    LifecycleRegistry, LifecycleRegistryBuilder, ReloadEnvelope, ReloadError, ReloadPlan,
+    SupervisorChannels, Swap, TopologySlot, run_supervised,
 };
 use crate::service::standalone::WorkflowStats;
 use crate::service::topology::{update_topology_from_config, workflow_topology};
@@ -255,6 +255,7 @@ pub async fn serve(
     let mut lifecycle_builder = LifecycleRegistryBuilder::new()
         .state_client(state_client.clone())
         .reload_channel(reload_tx)
+        .reload_body(config.http.reload_body)
         .raw_kdl(initial_raw_kdl);
     let supervisor_channels: Vec<Option<SupervisorChannels>> = config
         .workflows
@@ -294,7 +295,7 @@ pub async fn serve(
         } else {
             (!dlq_registry.is_empty()).then_some(dlq_registry.clone())
         },
-        lineage: Some(lineage.clone()),
+        lineage: config.lineage.enabled.then(|| lineage.clone()),
         cluster: cluster_controller_slot.clone(),
         cluster_control: config.http.control,
     };
@@ -905,7 +906,7 @@ async fn apply_reload<'a>(
     lineage: &Arc<crate::service::lineage::LineageDispatcher>,
     coord_root: &CancellationToken,
     finished: &mut Finished,
-) -> Result<ReloadReport, String> {
+) -> Result<ReloadReport, ReloadError> {
     let raw_kdl = match kdl {
         Some(text) => text,
         None => {
@@ -919,9 +920,17 @@ async fn apply_reload<'a>(
 
     let mut new_config = ServiceConfig::from_kdl(&raw_kdl).map_err(|e| e.to_string())?;
     if !matches!(new_config.mode, ServiceMode::Standalone { .. }) {
-        return Err("cannot live-reload a standalone service into cluster mode".to_string());
+        return Err("cannot live-reload a standalone service into cluster mode"
+            .to_string()
+            .into());
     }
     crate::service::validate_build_capabilities(&new_config).map_err(|e| e.to_string())?;
+    // The state client was opened on the old file and is shared by every workflow.
+    if new_config.store != current_config.store {
+        return Err(ReloadError::Rejected(
+            "the store block changed; restart the service to apply it".to_string(),
+        ));
+    }
     new_config.node.id = current_config.node.id;
     new_config.http.bind = current_config.http.bind.clone();
 
@@ -986,7 +995,10 @@ async fn apply_reload<'a>(
             }
             Err(e) => {
                 rollback();
-                return Err(format!("building added workflow '{}': {e}", spec.id));
+                return Err(ReloadError::Rejected(format!(
+                    "building added workflow '{}': {e}",
+                    spec.id
+                )));
             }
         }
     }
@@ -1025,7 +1037,10 @@ async fn apply_reload<'a>(
             }
             Err(e) => {
                 rollback();
-                return Err(format!("building updated workflow '{}': {e}", spec.id));
+                return Err(ReloadError::Rejected(format!(
+                    "building updated workflow '{}': {e}",
+                    spec.id
+                )));
             }
         }
     }
@@ -1129,7 +1144,7 @@ async fn apply_reload<'a>(
                         }
                     }
                 }
-                return Err(e);
+                return Err(ReloadError::Rejected(e));
             }
         }
     }
@@ -1299,7 +1314,7 @@ async fn apply_reload<'a>(
     *current_config = new_config;
 
     if !reload_errors.is_empty() {
-        return Err(reload_errors.join("; "));
+        return Err(ReloadError::Applied(reload_errors.join("; ")));
     }
 
     Ok(ReloadReport {

@@ -506,6 +506,10 @@ impl KafkaSource {
                 continue; // tombstone, already excluded from the buffer
             };
             decoder.push(payload).map_err(|e| {
+                // A retryable error (a key provider that is down) keeps its variant.
+                if e.is_retryable() {
+                    return e;
+                }
                 SaciError::generic(format!(
                     "KafkaSource: decode failed for {}[{}]@{}: {e}",
                     message.topic, message.partition, message.offset
@@ -842,16 +846,11 @@ impl KafkaSource {
             match decoder.push(&entry.value) {
                 Ok(()) => {
                     if self.skip_corrupt {
-                        let drained = decoder.drain_corrupt();
-                        if !drained.is_empty() {
-                            if let Ok(mut guard) = self.corrupt.lock() {
-                                guard.extend(drained);
-                            }
-                        } else {
-                            surviving.push(entry);
-                        }
+                        surviving.push(entry);
+                        self.retire_corrupt(decoder.as_mut(), &mut surviving);
                     }
                 }
+                Err(e) if e.is_retryable() => return Err(e),
                 Err(e) if self.skip_corrupt => {
                     if let Ok(mut guard) = self.corrupt.lock() {
                         guard.push(CorruptRecord {
@@ -874,12 +873,7 @@ impl KafkaSource {
         }
         let flushed = decoder.flush()?;
         if self.skip_corrupt {
-            let drained = decoder.drain_corrupt();
-            if !drained.is_empty()
-                && let Ok(mut guard) = self.corrupt.lock()
-            {
-                guard.extend(drained);
-            }
+            self.retire_corrupt(decoder.as_mut(), &mut surviving);
         }
         let decoded = match flushed {
             Some(batch) => batch,
@@ -918,6 +912,32 @@ impl KafkaSource {
                 "KafkaSource: cannot attach the message key column: {e}"
             ))
         })
+    }
+
+    /// Move the decoder's corrupt records to `self.corrupt` and take each one's
+    /// entry out of `surviving`. A record can surface on a later push or at
+    /// flush, so it retires the oldest surviving entry whose value is its
+    /// payload, not the entry pushed last.
+    fn retire_corrupt(
+        &self,
+        decoder: &mut dyn crate::codec::MessageDecoder,
+        surviving: &mut Vec<&CompactedEntry>,
+    ) {
+        let drained = decoder.drain_corrupt();
+        if drained.is_empty() {
+            return;
+        }
+        for record in &drained {
+            if let Some(at) = surviving
+                .iter()
+                .position(|entry| entry.value == record.payload)
+            {
+                surviving.remove(at);
+            }
+        }
+        if let Ok(mut guard) = self.corrupt.lock() {
+            guard.extend(drained);
+        }
     }
 
     /// A freshly created topic's metadata can take a moment to reach this
@@ -1513,5 +1533,177 @@ mod tests {
 
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("'key_field'"), "got: {err}");
+    }
+
+    /// A decoder whose every `push` fails the way an encrypted codec does
+    /// while its key provider is down.
+    struct KeyDownDecoder;
+
+    impl crate::codec::MessageDecoder for KeyDownDecoder {
+        fn push(&mut self, _payload: &[u8]) -> Result<(), SaciError> {
+            Err(SaciError::store("key provider is down"))
+        }
+
+        fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            Ok(None)
+        }
+    }
+
+    struct KeyDownCodec;
+
+    impl Codec for KeyDownCodec {
+        fn format(&self) -> &'static str {
+            "key-down"
+        }
+
+        fn open_message_decoder(
+            &self,
+            _schema: Arc<Schema>,
+        ) -> Result<Box<dyn crate::codec::MessageDecoder>, SaciError> {
+            Ok(Box::new(KeyDownDecoder))
+        }
+
+        fn message_shape(&self) -> Option<MessageShape> {
+            Some(MessageShape::PerRow)
+        }
+    }
+
+    fn key_down_source(extra: &str) -> KafkaSource {
+        let raw = format!("brokers \"localhost:9092\"\ntopic \"orders\"\n{extra}");
+        let cfg = <KafkaSourceConfig as serde::Deserialize>::deserialize(
+            crate::connector::from_kdl_str(&raw).expect("kdl"),
+        )
+        .expect("a kafka source config");
+        let mut source = KafkaSource::new(cfg, declared(DataType::Utf8), Arc::new(KeyDownCodec))
+            .expect("a source builds without a broker");
+        source.set_skip_corrupt(true);
+        source
+    }
+
+    // `StreamConsumer` is built inside a Tokio runtime.
+    #[tokio::test]
+    async fn a_retryable_decode_error_in_a_window_is_not_a_corrupt_record() {
+        let source = key_down_source("");
+        let err = source
+            .decode_window(&[ReceivedMessage {
+                topic: "orders".to_string(),
+                partition: 0,
+                offset: 3,
+                payload: Some(b"sealed".to_vec()),
+            }])
+            .expect_err("the key provider is down");
+
+        assert!(err.is_retryable(), "got: {err}");
+        assert!(source.corrupt.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retryable_decode_error_in_a_snapshot_is_not_a_corrupt_record() {
+        let source = key_down_source("compacted #true\nkey_field \"id\"\n");
+        let err = source
+            .decode_snapshot_chunk(&keyed(&[b"a"]))
+            .expect_err("the key provider is down");
+
+        assert!(err.is_retryable(), "got: {err}");
+        assert!(source.corrupt.lock().expect("lock").is_empty());
+    }
+
+    /// A decoder that, like Avro casting a banked batch, finds a bad payload
+    /// only at `flush`: every payload but `bad` becomes a row whose `label`
+    /// is the payload text.
+    struct LateCorruptDecoder {
+        schema: Arc<Schema>,
+        pushed: Vec<Vec<u8>>,
+        corrupt: Vec<CorruptRecord>,
+    }
+
+    impl crate::codec::MessageDecoder for LateCorruptDecoder {
+        fn push(&mut self, payload: &[u8]) -> Result<(), SaciError> {
+            self.pushed.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            let mut labels = Vec::new();
+            for payload in self.pushed.drain(..) {
+                if payload == b"bad" {
+                    self.corrupt.push(CorruptRecord {
+                        format: "late",
+                        payload,
+                        error: "does not cast".to_string(),
+                    });
+                } else {
+                    labels.push(String::from_utf8(payload).expect("text payload"));
+                }
+            }
+            let rows = labels.len();
+            let columns: Vec<ArrayRef> = vec![
+                arrow_array::new_null_array(&DataType::Utf8, rows),
+                Arc::new(StringArray::from(labels)),
+            ];
+            RecordBatch::try_new(Arc::clone(&self.schema), columns)
+                .map(Some)
+                .map_err(|e| SaciError::generic(e.to_string()))
+        }
+
+        fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
+            std::mem::take(&mut self.corrupt)
+        }
+    }
+
+    struct LateCorruptCodec;
+
+    impl Codec for LateCorruptCodec {
+        fn format(&self) -> &'static str {
+            "late"
+        }
+
+        fn open_message_decoder(
+            &self,
+            schema: Arc<Schema>,
+        ) -> Result<Box<dyn crate::codec::MessageDecoder>, SaciError> {
+            Ok(Box::new(LateCorruptDecoder {
+                schema,
+                pushed: Vec::new(),
+                corrupt: Vec::new(),
+            }))
+        }
+
+        fn message_shape(&self) -> Option<MessageShape> {
+            Some(MessageShape::PerRow)
+        }
+    }
+
+    // `KafkaSource::new` builds an rdkafka consumer, which needs a Tokio runtime.
+    #[tokio::test]
+    async fn a_corrupt_record_found_at_flush_retires_its_own_snapshot_entry() {
+        let raw =
+            "brokers \"localhost:9092\"\ntopic \"orders\"\ncompacted #true\nkey_field \"id\"\n";
+        let cfg = <KafkaSourceConfig as serde::Deserialize>::deserialize(
+            crate::connector::from_kdl_str(raw).expect("kdl"),
+        )
+        .expect("a kafka source config");
+        let mut source =
+            KafkaSource::new(cfg, declared(DataType::Utf8), Arc::new(LateCorruptCodec))
+                .expect("a source builds without a broker");
+        source.set_skip_corrupt(true);
+        let mut entries = keyed(&[b"v1", b"v2"]);
+        entries[0].value = b"bad".to_vec();
+        entries[1].value = b"good".to_vec();
+
+        let batch = source
+            .decode_snapshot_chunk(&entries)
+            .expect("the bad entry is isolated");
+
+        assert_eq!(batch.num_rows(), 1);
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("a utf8 key column");
+        assert_eq!(ids.value(0), "v2", "the good row keeps its own key");
+        let corrupt = source.corrupt.lock().expect("lock");
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt[0].payload, b"bad");
     }
 }

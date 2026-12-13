@@ -179,7 +179,8 @@ pub(crate) fn upserts(incoming: &Incoming) -> Result<Option<RecordBatch>, SaciEr
 }
 
 /// Merge existing and incoming batches keyed by `merge_keys`.
-/// Rows in `incoming` with a string column `__op` equal to `"D"` or `"d"` delete matching keys.
+/// Rows in `incoming` whose string column `__op` is `D` or `DELETE`, in any
+/// case, delete the matching keys.
 pub fn merge_batches(
     existing: &[RecordBatch],
     incoming: &[RecordBatch],

@@ -77,7 +77,6 @@ pub(crate) fn validate_peer_addr(addr: &str) -> Result<(), String> {
 /// Whether `a` and `b` name the same peer: equal parsed socket addresses
 /// when both parse, so IPv6 spellings agree, and otherwise equal up to ASCII
 /// case, since DNS names are case-insensitive.
-#[cfg(feature = "distributed-raft")]
 pub(crate) fn same_addr(a: &str, b: &str) -> bool {
     match (
         a.parse::<std::net::SocketAddr>(),
@@ -144,7 +143,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "distributed-raft")]
     #[test]
     fn same_addr_compares_names_without_case_and_ips_as_parsed() {
         assert!(same_addr("node-2:9000", "Node-2:9000"));

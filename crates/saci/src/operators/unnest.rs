@@ -289,4 +289,36 @@ mod tests {
         let err = sys.output_schema(batch.schema_ref()).unwrap_err();
         assert_eq!(err.category(), "configuration");
     }
+
+    #[test]
+    fn large_list_null_and_empty_rows_follow_preserve_empty() {
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let values = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        // Row 0: ["a"], row 1: NULL, row 2: [].
+        let offsets = OffsetBuffer::<i64>::from_lengths([1usize, 0, 0]);
+        let validity = arrow_buffer::NullBuffer::from(vec![true, false, true]);
+        let list = LargeListArray::try_new(item.clone(), offsets, values, Some(validity)).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::LargeList(item),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(list) as ArrayRef]).unwrap();
+
+        let outer = UnnestSystem::new("Src", "Out", "tags", "tag")
+            .unwrap()
+            .preserve_empty(true);
+        let out = outer.execute_batch(&batch).unwrap();
+        let tag = out.column_by_name("tag").unwrap();
+        let tags: Vec<Option<&str>> = tag
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(tags, [Some("a"), None, None]);
+
+        let inner = UnnestSystem::new("Src", "Out", "tags", "tag").unwrap();
+        assert_eq!(inner.execute_batch(&batch).unwrap().num_rows(), 1);
+    }
 }

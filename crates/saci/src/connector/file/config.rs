@@ -76,7 +76,8 @@ pub struct FileRotateConfig {
     /// Maximum rows per part file (`0` disables; default `100_000`).
     #[serde(default = "default_rotate_max_rows")]
     pub max_rows: usize,
-    /// Maximum encoded bytes per part file (`0` disables; default `134_217_728`).
+    /// Maximum estimated in-memory bytes of the rows held for a part file
+    /// (`0` disables; default `134_217_728`).
     #[serde(default = "default_rotate_max_bytes")]
     pub max_bytes: usize,
     /// Maximum wall-clock milliseconds since first batch (`0` disables; default `60_000`).

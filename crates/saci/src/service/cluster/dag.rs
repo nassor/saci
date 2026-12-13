@@ -19,7 +19,9 @@
 //! refuses new peer envelopes, and runs drain passes until every inbox,
 //! dataset, staged buffer, carried tail and outbox entry is gone or
 //! [`DRAIN_BUDGET`] passes. Sources are finished only when everything
-//! drained, so input a peer never received is read again on the next start.
+//! drained, so input a peer never received is read again on the next start,
+//! or, on a removed node, which never starts again, only by whatever reads
+//! its source share next.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1168,7 +1170,9 @@ impl ClusterDagWorkflow {
             .await;
         } else {
             // Unfinished, a source does not commit what it handed over, so the
-            // rows a peer never received are read again on the next start.
+            // rows a peer never received are read again on the next start; a
+            // removed node's are read again only by whatever reads its source
+            // share next.
             #[cfg(feature = "tracing")]
             tracing::error!(
                 target: crate::distributed::CLUSTER_LOG_TARGET,

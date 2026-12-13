@@ -162,6 +162,8 @@ batch the window decoded.
 |---|---|
 | `parquet: unknown option '{key}'` | remove the unknown key or check `## Every option` |
 | `parquet: unknown compression '{name}' (...)` | use `uncompressed`, `snappy`, `gzip`, `brotli`, `lz4`, or `zstd` |
+| `parquet: 'compression_level' is only supported for gzip, brotli, and zstd` | drop `compression_level`, or pick one of those three |
+| `parquet: Parquet error: valid compression range {min}..={max} exceeded.` | pick a level in range: `gzip` 0 to 9, `brotli` 0 to 11, `zstd` up to 22 |
 | `parquet: bloom_filter_columns column '{col}' is not in schema` | name columns present in the sink's declared schema |
 | `parquet: bloom_filter_enabled=#false contradicts bloom_filter_columns` | drop one of the two |
 | `parquet: declared column 'X' is not in the file (file columns: ...)` | name a column the file carries, or drop the declaration to read every column |

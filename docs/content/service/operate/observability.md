@@ -200,7 +200,10 @@ carries the level of every span name.
 ## 2. Probe it
 
 Four probes answer on `http.bind`, `0.0.0.0:8080` by default, behind a
-10 second request timeout (35 seconds in cluster mode).
+10 second request timeout (35 seconds in cluster mode). Four lifecycle routes
+have no server timeout, because they answer when their work is done:
+`POST /api/workflows/{id}/backfill`, `POST /api/workflows/{id}/cursors/reset`,
+`POST /api/reload` and `POST /api/service/reload`.
 
 | Endpoint | Body | Status |
 |---|---|---|
@@ -245,6 +248,9 @@ and the control plane is listening. It never means an iteration succeeded: read
 `iterations` on `/status` for that.
 
 `http enabled=#false` turns the whole control plane off, the dashboard with it.
+`http { reload_body #true }` lets `POST /api/reload` carry a configuration to
+run; it is off by default (see
+[Live configuration reload](@/service/operate/workflows.md#5-live-configuration-reload)).
 `saci-service serve --bind ADDR` (env `SACI_HTTP_BIND`) overwrites `http.bind` whole.
 
 <div class="note note-warn">
@@ -332,13 +338,16 @@ The keys:
 
 | Key | Default | What it does |
 |---|---|---|
-| `enabled` | `#false` | serves the lineage API |
-| `endpoint` | none | the OpenLineage collector; omit it to serve the API only |
+| `enabled` | `#false` | serves the lineage API; with `#false` both routes answer `404` |
+| `endpoint` | none | the OpenLineage collector, an `http` or `https` URL; omit it to serve the API only. Refused in `mode "cluster"`, which does not post events |
 | `namespace` | `"saci"` | the namespace of every job and dataset |
 | `job_prefix` | none | prepended to job names as `<prefix>.<workflow_id>` |
 | `api_key` | none | sent to the collector as `Authorization: Bearer` |
 | `emit_on` | `"lifecycle"` | `"lifecycle"` sends `START`, then `COMPLETE`, `FAIL` or `ABORT`; `"pass"` adds a `RUNNING` event per pass |
 | `timeout_ms` | `5000` | the timeout of each request to the collector |
+
+`enabled` and `timeout_ms` also take a string, so `"${LINEAGE_ENABLED}"` works.
+A failed post is logged without the collector URL.
 
 ## 6. Outbound alerting
 
@@ -376,7 +385,10 @@ node)` key (`0` disables cooldown deduplication); a target's own `cooldown_ms`
 overrides the block's. Omitted `events` delivers all four event kinds. Webhook
 payloads carry `severity` `warning` for `dlq_recorded` and `critical` for the
 others, and Slack colors its attachment by the same rule. PagerDuty sends the
-target's `severity`.
+target's `severity`, and cuts the `summary` to 1024 characters.
+
+The service refuses to start when a `url` or `webhook_url` is not an `http` or
+`https` URL, or when a `header` name or value cannot be sent in an HTTP header.
 
 A `workflow_failed` alert is sent with `http { control #false }` too, and alerts
 queued when the service exits are delivered first, for up to 5 seconds.

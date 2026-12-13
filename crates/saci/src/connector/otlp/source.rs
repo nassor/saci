@@ -1,4 +1,5 @@
-//! [`OtlpMetricsSource`]: OTLP/HTTP metrics into a pipeline.
+//! [`OtlpMetricsSource`]: OTLP/HTTP metrics into a pipeline, and the push and
+//! pull machinery the logs and traces sources share.
 //!
 //! Two read strategies sit behind one connector. The push mode binds a
 //! listener and answers OTLP/HTTP requests; the pull mode reads a url that
@@ -9,8 +10,10 @@
 //! The push mode follows the OTLP/HTTP specification for its answers: `200`
 //! with an `ExportMetricsServiceResponse` for a body it took, `400` for a body
 //! it could not read, `401` for a missing or wrong bearer token, `404` for
-//! another path, `405` for another method, `413` over `max_body_bytes`, and
-//! `415` for a `content-type` that names neither encoding. A body it took in
+//! another path, `405` for another method, `413` for a body over
+//! `max_body_bytes` or a gzip body that inflates past it, and `415` for a
+//! `content-type` that names neither encoding or a `content-encoding` other
+//! than `gzip` and `identity`. A body it took in
 //! part answers `200` with `partial_success` naming what it dropped, which is
 //! how OTLP tells a sender about data the receiver cannot represent without
 //! rejecting the rest of the request. A body it could not read is also handed
@@ -211,12 +214,12 @@ enum Refused {
     Unreadable(SaciError),
 }
 
-/// Inflate one gzip body, reading at most `max_bytes` of output so a small
-/// body cannot expand without limit.
+/// Inflate one gzip body, every member of it, reading at most `max_bytes` of
+/// output so a small body cannot expand without limit.
 fn gunzip(what: &str, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Refused> {
     use std::io::Read as _;
     let mut inflated = Vec::new();
-    flate2::read::GzDecoder::new(body)
+    flate2::read::MultiGzDecoder::new(body)
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut inflated)
         .map_err(|e| {
@@ -1129,6 +1132,48 @@ mod tests {
                 "{values:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_gzip_body_of_two_members_inflates_to_the_whole_request() {
+        use arrow_array::{Float64Array, StringArray, UInt64Array};
+        use std::io::Write as _;
+
+        let schema = schema::metrics_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0])),
+                Arc::new(UInt64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["gauge", "gauge"])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(UInt64Array::from(vec![None, None])),
+                Arc::new(UInt64Array::from(vec![None, None])),
+            ],
+        )
+        .expect("a metrics batch");
+        let request =
+            schema::record_batch_to_export_request(&batch, None, None).expect("the batch converts");
+        let body = schema::encode(Encoding::Protobuf, &request).expect("the request encodes");
+        let (first, second) = body.split_at(body.len() / 2);
+        let mut gzipped = Vec::new();
+        for half in [first, second] {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(half).expect("the bytes compress");
+            gzipped.extend(encoder.finish().expect("the member finishes"));
+        }
+
+        let inflated = gunzip(WHAT, &gzipped, 1 << 20).expect("both members inflate");
+        assert_eq!(inflated, body);
+        let (rows, _, rejected) = metrics_decoder()(WHAT, Encoding::Protobuf, &inflated, &schema)
+            .expect("the request decodes");
+        assert_eq!(rows.num_rows(), 2);
+        assert!(rejected.is_none());
     }
 
     #[test]

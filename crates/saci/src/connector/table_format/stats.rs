@@ -35,36 +35,74 @@ pub fn compute_file_stats(
     size: u64,
     partition_values: BTreeMap<String, Option<String>>,
 ) -> DataFileEntry {
-    let num_records: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let mut columns = BTreeMap::new();
-    if let Some(first) = batches.first() {
-        let mut indexed = 0;
-        for (idx, field) in first.schema().fields().iter().enumerate() {
-            if partition_values.contains_key(field.name()) {
-                continue;
-            }
-            if indexed == STATS_INDEXED_COLUMNS {
-                break;
-            }
-            indexed += 1;
-            if field.data_type().is_nested() {
-                continue;
-            }
-            let mut acc = Acc::default();
-            for batch in batches {
-                acc.absorb(batch.column(idx).as_ref());
-            }
-            columns.insert(field.name().clone(), acc.finish());
+    let mut stats = FileStatsBuilder::new(partition_values);
+    for batch in batches {
+        stats.absorb(batch);
+    }
+    stats.finish(rel_path, size)
+}
+
+/// [`compute_file_stats`] fed one batch at a time, so a writer can drop each
+/// batch once it is written. Every batch has the first batch's schema.
+pub(crate) struct FileStatsBuilder {
+    partition_values: BTreeMap<String, Option<String>>,
+    num_records: u64,
+    /// The index, name and accumulator of each column that carries
+    /// statistics, set by the first batch.
+    columns: Option<Vec<(usize, String, Acc)>>,
+}
+
+impl FileStatsBuilder {
+    pub(crate) fn new(partition_values: BTreeMap<String, Option<String>>) -> Self {
+        Self {
+            partition_values,
+            num_records: 0,
+            columns: None,
         }
     }
-    DataFileEntry {
-        path: rel_path,
-        size,
-        num_records: num_records as u64,
-        partition_values,
-        columns,
-        deletion_vector: None,
-        raw_stats: None,
+
+    pub(crate) fn absorb(&mut self, batch: &RecordBatch) {
+        self.num_records += batch.num_rows() as u64;
+        let partition_values = &self.partition_values;
+        let columns = self.columns.get_or_insert_with(|| {
+            let schema = batch.schema();
+            let mut out = Vec::new();
+            let mut indexed = 0;
+            for (idx, field) in schema.fields().iter().enumerate() {
+                if partition_values.contains_key(field.name()) {
+                    continue;
+                }
+                if indexed == STATS_INDEXED_COLUMNS {
+                    break;
+                }
+                indexed += 1;
+                if !field.data_type().is_nested() {
+                    out.push((idx, field.name().clone(), Acc::default()));
+                }
+            }
+            out
+        });
+        for (idx, _, acc) in columns {
+            acc.absorb(batch.column(*idx).as_ref());
+        }
+    }
+
+    pub(crate) fn finish(self, rel_path: String, size: u64) -> DataFileEntry {
+        let columns = self
+            .columns
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, name, acc)| (name, acc.finish()))
+            .collect();
+        DataFileEntry {
+            path: rel_path,
+            size,
+            num_records: self.num_records,
+            partition_values: self.partition_values,
+            columns,
+            deletion_vector: None,
+            raw_stats: None,
+        }
     }
 }
 

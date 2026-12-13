@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// unreplicated. Cluster mode takes no `store` block, because its
 /// application state is the raft-replicated `cluster-app.redb` under
 /// `node.data_dir`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreConfig {
     /// A local embedded redb file.
     Redb {

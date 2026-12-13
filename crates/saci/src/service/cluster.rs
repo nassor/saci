@@ -82,8 +82,8 @@ const NODE_INSTANCE_TAG: u64 = 0x5341_4349_4e4f_4445;
 const RAFT_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for Raft metrics to settle.
 const RAFT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Budget for leader-transfer attempt during graceful shutdown.
-const LEADER_TRANSFER_BUDGET: Duration = Duration::from_secs(5);
+/// Pause before writing `bootstrap.lock` again after a failed write.
+const MARK_JOINED_RETRY: Duration = Duration::from_secs(5);
 /// Pause before re-entering the runner after it found no claimable batch.
 ///
 /// Short enough that a node picks up freshly registered work promptly, long
@@ -641,10 +641,8 @@ pub async fn run_cluster_workflows(
 
     eprintln!("[saci cluster] cluster runner stopped, initiating shutdown");
 
-    // openraft alpha.17 does not expose trigger_leader_transfer on the public
-    // Raft API, so shutdown skips it. The cost is one election cycle of
-    // unavailability (election_timeout_ms * 2).
-    let _ = LEADER_TRANSFER_BUDGET; // budget reserved
+    // A stopping leader does not transfer leadership; the followers elect
+    // after the election timeout.
 
     // Stop accepting first, so no inbound RPC keeps a `Raft` clone alive past
     // the shutdown, then wait for the drive loop to actually finish: it is
@@ -817,7 +815,9 @@ async fn run_registered_batch(
 
 /// Write `bootstrap.lock` and `node-id` once this node reports a leader, for a
 /// node that had not seen one when the runners started. Returns without
-/// writing once `role` reports [`NodeRole::Removed`].
+/// writing once `role` reports [`NodeRole::Removed`]. A failed write is
+/// logged and retried every [`MARK_JOINED_RETRY`] until it lands or the node
+/// stops.
 async fn mark_joined_when_led(
     handle: &ArrowRaftDriverHandle,
     data_dir: &Path,
@@ -829,18 +829,29 @@ async fn mark_joined_when_led(
         if *role.borrow_and_update() == NodeRole::Removed {
             break;
         }
-        match mark_joined_if_in_cluster(handle, data_dir, node_id) {
+        let pause = match mark_joined_if_in_cluster(handle, data_dir, node_id) {
             Ok(true) => break,
-            Ok(false) => {}
+            Ok(false) => Duration::from_millis(50),
             Err(e) => {
-                eprintln!("[saci cluster] recording cluster membership in {data_dir:?}: {e}");
-                break;
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    target: crate::distributed::CLUSTER_LOG_TARGET,
+                    node = node_id,
+                    "recording cluster membership in {data_dir:?} failed, retrying in \
+                     {MARK_JOINED_RETRY:?}: {e}"
+                );
+                #[cfg(not(feature = "tracing"))]
+                eprintln!(
+                    "[saci cluster] recording cluster membership in {data_dir:?} failed, \
+                     retrying in {MARK_JOINED_RETRY:?}: {e}"
+                );
+                MARK_JOINED_RETRY
             }
-        }
+        };
         tokio::select! {
             () = cancel.cancelled() => break,
             Ok(()) = role.changed() => {}
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            () = tokio::time::sleep(pause) => {}
         }
     }
     ClusterStats::default()
@@ -946,6 +957,13 @@ fn mark_removed(data_dir: &Path, node_id: u64) {
         "[saci cluster] node {node_id} was removed from cluster membership; draining and stopping"
     );
     if let Err(e) = std::fs::write(data_dir.join(REMOVED_LOCK_FILE), node_id.to_string()) {
+        #[cfg(feature = "tracing")]
+        tracing::error!(
+            target: crate::distributed::CLUSTER_LOG_TARGET,
+            node = node_id,
+            "could not write {REMOVED_LOCK_FILE} in {data_dir:?}: {e}"
+        );
+        #[cfg(not(feature = "tracing"))]
         eprintln!("[saci cluster] could not write {REMOVED_LOCK_FILE} in {data_dir:?}: {e}");
     }
 }
@@ -1400,6 +1418,16 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
+    /// A loopback listener held for the whole test, so no other test takes
+    /// its port, and its address.
+    async fn held_addr() -> (tokio::net::TcpListener, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    /// A loopback port free when this returns, for `run_cluster`, which binds
+    /// its own listener.
     fn free_addr() -> SocketAddr {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap()
@@ -1577,7 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn test_bootstrap_creates_lock_file() {
         let dir = TempDir::new().unwrap();
-        let addr = free_addr();
+        let (_held, addr) = held_addr().await;
         let driver_config = ArrowRaftDriverConfig {
             node_id: 1,
             listen_addr: addr,
@@ -1636,7 +1664,7 @@ mod tests {
         use prometheus::TextEncoder;
 
         let dir = TempDir::new().unwrap();
-        let addr = free_addr();
+        let (_held, addr) = held_addr().await;
         let driver_config = ArrowRaftDriverConfig {
             node_id: 1,
             listen_addr: addr,
@@ -1923,8 +1951,9 @@ mod tests {
     async fn test_cancelled_dynamic_join_can_restart() {
         let dir = TempDir::new().unwrap();
         let own = free_addr();
-        // Bound by nothing: every join request to it fails to connect.
-        let unreachable_seed = free_addr();
+        // Port 1 is bound by nothing: every join request to it fails to
+        // connect.
+        let unreachable_seed: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mut config = single_peer_cluster_config(1, unreachable_seed, dir.path().to_path_buf());
         config.node.id = 2;
         match &mut config.mode {
@@ -2022,7 +2051,7 @@ mod tests {
     #[tokio::test]
     async fn test_cluster_lease_ttl_reaches_the_store() {
         let dir = TempDir::new().unwrap();
-        let addr = free_addr();
+        let (_held, addr) = held_addr().await;
         let (handle, _task) = ArrowRaftDriver::start(
             ArrowRaftDriverConfig {
                 node_id: 1,

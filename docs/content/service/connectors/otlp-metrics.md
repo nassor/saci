@@ -289,7 +289,8 @@ as the variant of its kind.
 
 `attributes` and `resource_attributes` are JSON objects, one key per OTLP attribute, each in its
 JSON form. A `doubleValue` JSON has no number for travels as the string `"NaN"`, `"Infinity"` or
-`"-Infinity"`, and a `bytesValue` as `{"otel.bytes": "<base64>"}`.
+`"-Infinity"`, which a sink exports as a string attribute, and a `bytesValue` as
+`{"otel.bytes": "<base64>"}`.
 
 Parts of a data point have no canonical column, and travel in `attributes` under keys this
 connector owns. A sink consumes each of these when it rebuilds a request, so a user attribute must
@@ -303,10 +304,10 @@ not reuse one.
 | `otel.distribution` | object | the buckets of a histogram or exponential histogram, or a summary's quantiles |
 | `otel.bytes` | string | a `bytesValue` attribute, in base64, inside an object of its own |
 
-A `doubleValue` that is not finite is refused on export, because OTLP/JSON has no number for `NaN`
-or `Infinity` and this connector will not write a body one of its two encodings cannot carry. A
-`u64` beyond `i64::MAX` has no `asInt` form and goes as a double, the one loss the export direction
-takes.
+A non-finite double, in a value or a `Float64` column, is refused on export, because OTLP/JSON has
+no number for `NaN` or `Infinity` and this connector will not write a body one of its two encodings
+cannot carry. A `u64` beyond `i64::MAX` has no `asInt` form and goes as a double, the one loss the
+export direction takes.
 
 Exemplars, `Metric.metadata`, both `schema_url` fields and every `dropped_attributes_count` have no
 column and no reserved key, so a data point carries none of them through the Arrow view.
@@ -356,7 +357,7 @@ Sink:
 | `url` | string | required | the endpoint every export is posted to |
 | `encoding` | string | `protobuf` | `protobuf` or `json` |
 | `headers` | table | none | header pairs every export carries |
-| `tls` | table | none | `ca_file`, `cert_file`, `key_file`, `server_name`, and `use_platform_roots`; see [Encryption and TLS](@/service/config/encryption.md) |
+| `tls` | table | none | `ca_file`, `cert_file`, `key_file`, and `use_platform_roots`; `server_name` is refused, so the `url` host must match the server certificate; see [Encryption and TLS](@/service/config/encryption.md) |
 | `timeout_ms` | integer | `10000` | how long one export waits for a response |
 | `metric_name` | string | `saci_metric` | the name for a batch whose name column is empty |
 | `service_name` | string | none | the `service.name` resource attribute every export carries |

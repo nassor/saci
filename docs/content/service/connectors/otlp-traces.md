@@ -1,6 +1,6 @@
 +++
 title = "otlp-traces"
-description = "The otlp-traces connector speaks OTLP/HTTP trace spans in and out: a source that listens for exporters or reads a url, a sink that posts to a collector, and the sixteen-column Arrow view both share."
+description = "The otlp-traces connector speaks OTLP/HTTP trace spans in and out: a source that listens for exporters or reads a url, a sink that posts to a collector, and the seventeen-column Arrow view both share."
 template = "subpage.html"
 weight = 15
 [[extra.facts]]
@@ -112,8 +112,9 @@ A request may carry `content-encoding: gzip`, which is what the OpenTelemetry Co
 default. Any other encoding answers `415`, a body that inflates past `max_body_bytes` answers
 `413`, and a body that is not valid gzip answers `400`.
 
-A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8 is left out of the batch, and
-the response reports how many in `partial_success.rejected_spans`. A link with an id of the wrong
+A span whose `trace_id` is not 16 bytes or whose `span_id` is not 8, or whose id is empty or all
+zero bytes, is left out of the batch, and the response reports how many in
+`partial_success.rejected_spans`. A link with an id of the wrong
 length is skipped.
 
 ## 2. A url instead of a listener
@@ -142,7 +143,7 @@ sink "traces_out" connector="otlp-traces" component="TraceSpan" {
 }
 ```
 
-`url` gains `/v1/traces` automatically when given a base URL, or keeps an explicit path intact.
+A `url` that already ends in `/v1/traces` is kept; any other url gets it appended.
 `encoding` selects `"protobuf"` (default) or `"json"`. Rows are grouped into `ResourceSpans` and
 `ScopeSpans` by `resource_attributes`, `scope_name`, and `scope_version`.
 

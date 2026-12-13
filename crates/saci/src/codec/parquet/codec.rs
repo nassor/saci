@@ -968,6 +968,26 @@ mod tests {
     }
 
     #[test]
+    fn a_compression_level_out_of_its_codecs_range_is_refused() {
+        for (bad_kdl, range) in [
+            ("compression \"zstd\"\ncompression_level 23", "-131072..=22"),
+            ("compression \"gzip\"\ncompression_level 10", "0..=9"),
+            ("compression \"brotli\"\ncompression_level 12", "0..=11"),
+        ] {
+            let options = crate::codec::from_kdl_str(bad_kdl).expect("parse kdl");
+            let Err(err) = ParquetCodecFactory.build(&options) else {
+                panic!("expected a refusal for: {bad_kdl}");
+            };
+            assert_eq!(err.category(), "configuration");
+            assert!(
+                err.message()
+                    .contains(&format!("valid compression range {range} exceeded")),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn the_media_type_is_the_apache_parquet_registration() {
         assert_eq!(
             ParquetCodec::new().media_type(),

@@ -23,7 +23,7 @@ use crate::connector::otlp::config::Encoding;
 pub use crate::connector::otlp::config::{OtlpLogsSinkConfig, OtlpLogsSourceConfig};
 use crate::connector::otlp::schema::{
     Cell, ColumnReader, Grouped, ResourceView, ScopeView, any_value_to_json,
-    attributes_to_json_from, build_column, cell_into_json, finite_any_value_at,
+    attributes_to_json_from, build_column, cell_into_any_value, finite_any_value_at,
     finite_attributes_at, id_hex, json_into_any_value, json_into_attribute_list, json_to_cell,
     non_empty, nonzero, normalize_int64_strings, now_unix_nanos, number_column, object_cell,
     object_text, parse_hex_id, parse_object_at, primitive_column, service_name_attribute,
@@ -376,7 +376,7 @@ fn body_value(row: usize, text: &str, body_type: Option<&str>) -> Result<AnyValu
                 ))
             })?;
             let value = json_into_any_value(json);
-            finite_any_value_at(row, column::BODY, &value)?;
+            finite_any_value_at(SINK_WHAT, row, column::BODY, &value)?;
             Ok(value)
         }
         Some(other) => Err(SaciError::generic(format!(
@@ -450,12 +450,12 @@ pub fn record_batch_to_logs_request(
             if cell != Cell::Null && !attributes.iter().any(|existing| existing.key == *name) {
                 attributes.push(KeyValue {
                     key: (*name).to_string(),
-                    value: Some(json_into_any_value(cell_into_json(cell))),
+                    value: Some(cell_into_any_value(cell)),
                     key_strindex: 0,
                 });
             }
         }
-        finite_attributes_at(row, column::ATTRIBUTES, &attributes)?;
+        finite_attributes_at(SINK_WHAT, row, column::ATTRIBUTES, &attributes)?;
 
         let raw_resource = text_at(columns.resource_attributes, row);
         let resource = grouped.resource(raw_resource, || {
@@ -473,7 +473,7 @@ pub fn record_batch_to_logs_request(
             {
                 attributes.push(service_name_attribute(service));
             }
-            finite_attributes_at(row, column::RESOURCE_ATTRIBUTES, &attributes)?;
+            finite_attributes_at(SINK_WHAT, row, column::RESOURCE_ATTRIBUTES, &attributes)?;
             Ok(attributes)
         })?;
 
@@ -1097,6 +1097,48 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("OtlpLogsSource"), "{message}");
         assert!(!message.contains("OtlpMetricsSource"), "{message}");
+    }
+
+    #[test]
+    fn a_non_finite_attribute_names_the_logs_sink() {
+        let nan_attr = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "latency",
+                DataType::Float64,
+                false,
+            )])),
+            vec![Arc::new(arrow_array::Float64Array::from(vec![f64::NAN]))],
+        )
+        .expect("nan batch");
+        let message = record_batch_to_logs_request(&nan_attr, None)
+            .expect_err("a NaN cell is refused")
+            .to_string();
+        assert!(message.contains("OtlpLogsSink"), "{message}");
+        assert!(!message.contains("OtlpMetricsSink"), "{message}");
+    }
+
+    /// The text `"NaN"` in an attribute object is a string, not a double, so
+    /// it does not fail the batch.
+    #[test]
+    fn a_nan_string_attribute_stays_a_string() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                column::ATTRIBUTES,
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![r#"{"ratio":"NaN"}"#]))],
+        )
+        .expect("batch");
+        let request = record_batch_to_logs_request(&batch, None).expect("the batch converts");
+        let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+        let ratio = record
+            .attributes
+            .iter()
+            .find(|kv| kv.key == "ratio")
+            .and_then(|kv| kv.value.clone())
+            .expect("the attribute is kept");
+        assert_eq!(ratio, string_value("NaN"));
     }
 
     /// Rows from several resources, interleaved, come out grouped under one

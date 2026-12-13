@@ -140,7 +140,7 @@ saci-service --version
 Expected output:
 
 ```text
-saci-service 0.3.1
+saci-service 0.4.0
 ```
 
 A `command not found` here means the cargo bin directory is not on your PATH.

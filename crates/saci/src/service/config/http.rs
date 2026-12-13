@@ -21,6 +21,9 @@ fn is_default_bind(value: &str) -> bool {
 fn is_true(value: &bool) -> bool {
     *value
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// HTTP control-plane configuration.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -36,16 +39,24 @@ pub struct HttpConfig {
     /// routes (`/api/workflows*`), in cluster mode
     /// `POST /api/cluster/{join,leave,rebalance}`.
     ///
-    /// On by default, for the same reason `observability.inspector.enabled`
-    /// and `.ui` are: this port already serves the topology, the connector
-    /// option allowlist and the whole log tail unauthenticated, so the
-    /// exposure posture is unchanged. `control #false` is the documented
-    /// opt-out and drops the routes from the router entirely. A cluster node
+    /// On by default: the routes act only on the workflows and the config file
+    /// the service already runs, and this port already serves the topology,
+    /// the connector option allowlist and the whole log tail unauthenticated.
+    /// Running a configuration sent by a client is a separate opt-in,
+    /// [`reload_body`](Self::reload_body). `control #false` drops the routes
+    /// from the router entirely. A cluster node
     /// never mounts the lifecycle routes: stopping a workflow there is
     /// stopping the node. The dead letter replay and purge routes ride on the
     /// lifecycle routes, so they are standalone only too.
     #[serde(default = "default_http_control", skip_serializing_if = "is_true")]
     pub control: bool,
+    /// Let `POST /api/reload` (and `/api/service/reload`) carry a KDL
+    /// configuration in its body. Off by default: any client that reaches the
+    /// port could otherwise run its own configuration. With it off, a request
+    /// with a body is answered `403` and an empty body re-reads the config
+    /// file. Read once at startup; a reload does not change it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reload_body: bool,
 }
 
 impl Default for HttpConfig {
@@ -54,6 +65,7 @@ impl Default for HttpConfig {
             bind: default_http_bind(),
             enabled: default_http_enabled(),
             control: default_http_control(),
+            reload_body: false,
         }
     }
 }

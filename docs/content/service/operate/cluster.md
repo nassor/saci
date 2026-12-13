@@ -464,9 +464,9 @@ address, of the kind asked for, answers `200` and changes nothing.
 saci-service cluster leave --node-id 4 --url http://10.0.0.1:8080
 ```
 
-The removed node drains what it holds, hands the rows still queued for its
-peers to the survivors, finishes its sinks, writes `removed.lock` into its
-`data_dir` and exits 0. If a node joins while the removed node drains, the
+The removed node writes `removed.lock` into its `data_dir` as soon as it
+learns of the removal, then drains what it holds, hands the rows still queued
+for its peers to the survivors, finishes its sinks and exits 0. If a node joins while the removed node drains, the
 removed node asks the survivors for their membership once a second and hands
 its rows to the ring they agree on. The leader keeps notifying the removed
 node for two minutes, then logs
@@ -818,7 +818,9 @@ is never sampled. Its lines, and what to do about each:
 `undelivered rows at shutdown; sources not finished` <small>error</small>
 :   the drain budget ran out; `outbox_rows`, `inbox_rows` and `in_memory_rows`
     say where the rows were. Expect the input to be read again on the next
-    start, and check the peer the outbox was waiting on
+    start, and check the peer the outbox was waiting on. A removed node has no
+    next start: its rows are read again only by whatever reads its source
+    share next
 
 `sink finish failed at shutdown; sources not finished` <small>error</small>
 :   every row was delivered, but a sink failed to finish (its own `sink finish

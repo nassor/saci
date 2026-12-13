@@ -1247,7 +1247,7 @@ pub(crate) mod raft_impl {
         let as_voter = current.voters.iter().find(|(id, _)| *id == node_id);
         let as_learner = current.learners.iter().find(|(id, _)| *id == node_id);
         match as_voter.or(as_learner) {
-            Some((_, existing)) if *existing != addr => {
+            Some((_, existing)) if !same_addr(existing, &addr) => {
                 return Err(MembershipError::Conflict(format!(
                     "node {node_id} is already a member at {existing}"
                 )));
@@ -1342,7 +1342,9 @@ pub(crate) mod raft_impl {
             let admitted = |raft: &ArrowSaciRaft| {
                 let wire = snapshot_membership(raft);
                 let listed = |members: &[(u64, String)]| {
-                    members.iter().any(|(id, a)| *id == node_id && *a == addr)
+                    members
+                        .iter()
+                        .any(|(id, a)| *id == node_id && same_addr(a, &addr))
                 };
                 (listed(&wire.voters) || (!voter && listed(&wire.learners))).then_some(wire)
             };
@@ -2399,6 +2401,18 @@ pub(crate) mod raft_impl {
             let (_, slept) = tokio::join!(n1.0.join_member(9, "127.0.0.1:9", false), timed);
             assert!(slept < Duration::from_millis(150), "{slept:?}");
             holder.join().unwrap();
+            stop(n1).await;
+        }
+
+        /// A repeated join whose address differs only in case is a repeat of
+        /// the first, not a conflict.
+        #[tokio::test]
+        async fn repeated_join_matches_the_addr_without_case() {
+            let dir = TempDir::new().unwrap();
+            let n1 = lone_leader(dir.path(), |_| {}).await;
+            n1.0.join_member(2, "node-2:9000", false).await.unwrap();
+            let again = n1.0.join_member(2, "Node-2:9000", false).await;
+            assert!(again.is_ok(), "{again:?}");
             stop(n1).await;
         }
 

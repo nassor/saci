@@ -131,7 +131,7 @@ pub use cluster::{ClusterController, ClusterStats, run_cluster, run_cluster_work
 pub use config::{
     ClusterConfig, CodecEncryptionConfig, CodecSpec, CorruptRecordPolicy, CronSchedule,
     CronTimezone, DlqBlock, DlqConfig, DlqReplayPoint, FlowControlConfig, HealConfig, HttpConfig,
-    KeySpec, LinkSpec, LogFormat, NodeConfig, NodeCryptoConfig, ObservabilityConfig,
+    KeySpec, LinkSpec, LogFormat, NodeConfig, NodeCryptoConfig, ObservabilityConfig, OperatorSpec,
     PartitionBySpec, PeerSpec, PluginSpec, RetryConfig, RunMode, SchemaEvolutionConfig, SchemaSpec,
     ServiceConfig, ServiceEncryptionConfig, ServiceMode, SinkSpec, SourceSpec, StandaloneConfig,
     StoreConfig, WasmSpec, WindowConfig, WorkflowSpec,

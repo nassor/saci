@@ -470,6 +470,19 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_info_reports_stateful_for_a_stateful_pipeline() {
+        let p = Pipeline::new("p").state::<Counter>();
+        let info = p.descriptor_info();
+        assert_eq!(
+            info,
+            RuntimeDescriptorInfo {
+                stateful: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
     fn descriptor_info_defaults_to_empty_for_native_pipeline() {
         let p = Pipeline::new("example");
         let rt: Box<dyn PipelineRuntime> = Box::new(p);
@@ -758,5 +771,45 @@ mod live_tests {
 
         pipeline.restore_live_state(Some(&blob)).unwrap();
         assert!(pipeline.encode_live_state().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn live_state_keeps_commits_of_systems_before_a_failure() {
+        use crate::operators::deduplicate::{DeduplicateState, DeduplicateSystem};
+        use arrow_array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let events = |ids: Vec<&str>| {
+            let mut data = Dataset::new();
+            data.register_schema("Event", schema.clone()).unwrap();
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(ids)) as arrow_array::ArrayRef],
+            )
+            .unwrap();
+            data.set_batch_named("Event", batch).unwrap();
+            data
+        };
+        let dedupe = || DeduplicateSystem::in_place("Event", ["id"]).unwrap();
+
+        let failing = Pipeline::new("failing")
+            .live_state::<DeduplicateState>()
+            .system(dedupe())
+            .system(system_fn(
+                SystemMeta::new("fail").reads_all_named("Event"),
+                |_| Err(SaciError::generic("boom")),
+            ));
+        failing.restore_live_state(None).unwrap();
+        failing.run_live(&mut events(vec!["a"])).await.unwrap_err();
+        let blob = failing.encode_live_state().unwrap().expect("a state blob");
+
+        let next = Pipeline::new("next")
+            .live_state::<DeduplicateState>()
+            .system(dedupe());
+        next.restore_live_state(Some(&blob)).unwrap();
+        let mut data = events(vec!["a", "c"]);
+        next.run_live(&mut data).await.unwrap();
+        let out = data.batch_named("Event").unwrap();
+        assert_eq!(out.num_rows(), 1, "'a' was remembered by the failed run");
     }
 }

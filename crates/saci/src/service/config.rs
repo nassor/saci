@@ -399,16 +399,20 @@ impl ServiceConfig {
 
     /// Parse a [`ServiceConfig`] from KDL text while overriding or adding
     /// variable values (`${KEY}`) before substitution.
+    ///
+    /// An override value is inserted literally: `\` and `"` are escaped for a
+    /// quoted string and a `${..}` inside it is not expanded.
     pub(crate) fn from_kdl_with_overrides(
         text: &str,
         overrides: &HashMap<String, String>,
     ) -> SaciResult<Self> {
         let value_pre = crate::config::from_kdl_str(text)?;
-        let mut declared = extract_declared_variables(&value_pre)?;
-        for (k, v) in overrides {
-            declared.insert(k.clone(), v.clone());
-        }
-        let value = crate::config::from_kdl_str_with_vars(text, &declared)?;
+        let declared = extract_declared_variables(&value_pre)?;
+        let value = if overrides.is_empty() {
+            crate::config::from_kdl_str_with_vars(text, &declared)?
+        } else {
+            crate::config::from_kdl_str_with_literals(text, &declared, overrides)?
+        };
         let config = ServiceConfig::deserialize(value).map_err(|e| {
             let mut message = format!("parsing config: {e}");
             for hint in legacy::hints(&value_pre) {
@@ -464,6 +468,11 @@ impl ServiceConfig {
         self.observability.validate()?;
         self.alerts.validate()?;
         self.lineage.validate()?;
+        if self.lineage.endpoint.is_some() && matches!(self.mode, ServiceMode::Cluster { .. }) {
+            return Err(SaciError::configuration(
+                "lineage endpoint is not supported in mode \"cluster\"",
+            ));
+        }
         if let Some(encryption) = &self.encryption {
             encryption.validate()?;
         }
@@ -510,7 +519,7 @@ impl ServiceConfig {
             for (i, a) in config.peers.iter().enumerate() {
                 if let Some(b) = config.peers[i + 1..]
                     .iter()
-                    .find(|b| b.addr.eq_ignore_ascii_case(&a.addr))
+                    .find(|b| crate::distributed::peer_addr::same_addr(&b.addr, &a.addr))
                 {
                     return Err(SaciError::configuration(format!(
                         "cluster peers id={} and id={} share addr {:?}",
@@ -521,10 +530,9 @@ impl ServiceConfig {
 
             let node_id = self.node.id;
             if let Some(listen) = &config.listen_addr
-                && let Some(other) = config
-                    .peers
-                    .iter()
-                    .find(|p| p.id != node_id && &p.addr == listen)
+                && let Some(other) = config.peers.iter().find(|p| {
+                    p.id != node_id && crate::distributed::peer_addr::same_addr(&p.addr, listen)
+                })
             {
                 return Err(SaciError::configuration(format!(
                     "cluster.listen_addr {listen:?} is peer id={}'s addr",
@@ -857,6 +865,23 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
 
+    #[test]
+    fn override_values_are_inserted_literally() {
+        let text = format!(
+            "mode \"standalone\"\nnode id=1 name=\"${{Q}}\" data_dir=\"/tmp/saci-test\"\n{TRIVIAL_WORKFLOW}"
+        );
+        let name_for = |value: &str| {
+            let overrides = HashMap::from([("Q".to_string(), value.to_string())]);
+            ServiceConfig::from_kdl_with_overrides(&text, &overrides)
+                .expect("parses")
+                .node
+                .name
+        };
+        assert_eq!(name_for(r#"s = "x""#).as_deref(), Some(r#"s = "x""#));
+        assert_eq!(name_for(r"a\b").as_deref(), Some(r"a\b"));
+        assert_eq!(name_for("${HOME}").as_deref(), Some("${HOME}"));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     fn full_config() -> ServiceConfig {
@@ -918,6 +943,7 @@ mod tests {
                 bind: "0.0.0.0:8080".to_string(),
                 enabled: true,
                 control: true,
+                reload_body: false,
             },
             observability: ObservabilityConfig {
                 log_format: LogFormat::Json,
@@ -2114,6 +2140,22 @@ cluster {
     }
 
     #[test]
+    fn a_lineage_endpoint_is_refused_in_cluster_mode() {
+        let raw = format!(
+            "mode \"cluster\"\nnode id=1 data_dir=\"/tmp/saci-test\"\nlineage enabled=#true endpoint=\"http://127.0.0.1:5000/api/v1/lineage\"\ncluster {{\nbootstrap #true\npeer id=1 addr=\"127.0.0.1:9000\"\n}}\n{DAG_WORKFLOW}"
+        );
+        let err = parse(&raw)
+            .expect("parse should succeed")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("lineage endpoint is not supported in mode \"cluster\""),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn duplicate_peer_id_is_refused() {
         let err = cluster_refusal(
             1,
@@ -2734,6 +2776,47 @@ workflow "orders" name="Orders" {
             as_json(&parse(&written).expect("reads back")),
             as_json(&config)
         );
+    }
+
+    #[test]
+    fn cluster_addresses_compare_ipv6_as_parsed() {
+        let shared_peer = r#"
+mode "cluster"
+node id=1 data_dir="/tmp/saci-1"
+cluster {
+    bootstrap #true
+    peer id=1 addr="[::1]:9000"
+    peer id=2 addr="[0:0:0:0:0:0:0:1]:9000"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        let err = parse(shared_peer)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("share addr"), "{err}");
+
+        let listen_is_peer = r#"
+mode "cluster"
+node id=3 data_dir="/tmp/saci-3"
+cluster {
+    bootstrap #false
+    listen_addr "[2001:DB8::1]:9001"
+    peer id=1 addr="[2001:db8::1]:9001"
+}
+workflow "w" {
+    wasm id="p"
+}
+"#;
+        let err = parse(listen_is_peer)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is peer id=1's addr"), "{err}");
     }
 
     #[test]

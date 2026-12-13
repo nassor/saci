@@ -47,6 +47,12 @@ pub trait MessageDecoder: Send {
     fn set_skip_corrupt(&mut self, _skip: bool) {}
 
     /// Drain malformed payloads isolated since the previous call.
+    ///
+    /// A record need not belong to the payload pushed last: a format that
+    /// checks rows in groups (Avro casts a batch onto the declared schema when
+    /// it banks it) isolates a payload on a later `push` or at `flush`. A
+    /// caller that maps records back to payloads matches them by
+    /// [`CorruptRecord::payload`], not by position.
     fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
         Vec::new()
     }

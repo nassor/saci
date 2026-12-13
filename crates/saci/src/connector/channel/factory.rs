@@ -19,10 +19,9 @@ use crate::connector::{
 use crate::error::{SaciError, SaciResult};
 use crate::io::{Sink, Source};
 
-/// Why neither half can be built a second time, reported by
-/// [`Connector::rebuild`].
+/// Why neither half heals in place, reported by [`Connector::rebuild`].
 const CHANNEL_NOT_REBUILDABLE: &str =
-    "a channel is bound to one mpsc pair created once per process";
+    "a rebuilt channel half cannot rejoin a pair whose other half is still live";
 
 /// Default mpsc capacity.
 const DEFAULT_BUFFER: usize = 8;
@@ -93,10 +92,10 @@ impl Connector for ChannelConnector {
         bridge.sink(&cfg.name, schema, cfg.buffer)
     }
 
-    /// `ChannelRegistry` latches each named half as it is built and refuses a
-    /// second one, so a rebuild could never produce an instance; the sink
-    /// being the channel's only `Sender` is also what gives the consumer a
-    /// real EOF.
+    /// A half is released on drop and a workflow restart installs a fresh
+    /// pair, but a half rebuilt in place by a heal would join a slot whose
+    /// other half still holds the old pair; the sink being the channel's only
+    /// `Sender` is also what gives the consumer a real EOF.
     fn rebuild(&self, _role: Role, _config: &ConfigValue) -> Rebuild {
         Rebuild::No(CHANNEL_NOT_REBUILDABLE)
     }

@@ -73,7 +73,7 @@ cargo xtask demo <name>                                      # Build and run an 
 cargo xtask --help                                           # Every task the runner carries
 ```
 
-`cargo nextest run` needs `cargo install cargo-nextest --locked --version 0.9.143` first; see
+`cargo nextest run` needs `cargo install cargo-nextest --locked --version 0.9.152` first; see
 "Testing" below for what the two profiles cover and why the fast one is the default day-to-day
 command.
 
@@ -96,7 +96,7 @@ skill `saci-processors`.
 ### Testing
 
 Tests run through [`cargo-nextest`](https://nexte.st), not bare `cargo test`, via
-`.config/nextest.toml`. `cargo install cargo-nextest --locked --version 0.9.143` installs it. Two
+`.config/nextest.toml`. `cargo install cargo-nextest --locked --version 0.9.152` installs it. Two
 nextest profiles cover most of the workspace, and a third, `matrix`, runs the connector matrix
 alone; which to reach for depends on why you're running tests:
 
@@ -108,19 +108,20 @@ alone; which to reach for depends on why you're running tests:
   cluster tests in `raft_consensus_chaos` (its `unit` and `idempotency` modules are Docker-free
   and stay), the two Docker-backed tests each in `kafka_service` and `nats_service` (a source to
   sink round trip and the dead letter store's record, replay and consume cycle), one apiece in
-  `postgres_service` and `s3_service`, and two in `mariadb_service`. Two non-Docker exclusions
-  remain. `saci::turso_synced_roundtrip` drives a synced replica against whatever remote endpoint
-  `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table there. `saci::iceberg_interop`
-  reads and writes Iceberg tables with pyiceberg and duckdb, which `python3 -m pip install --user
-  -r crates/saci/tests/fixtures/iceberg/requirements.txt` installs; `ci.yml` installs them and the
-  `ci` profile runs it. Run this constantly; it should stay fast regardless of how large the
-  Docker-backed suites grow. The
+  `postgres_service`, `s3_service` and `clickhouse_service`, and two in `mariadb_service`. Two
+  non-Docker exclusions remain. `saci::turso_synced_roundtrip` drives a synced replica against
+  whatever remote endpoint `SACI_TURSO_URL`/`SACI_TURSO_TOKEN` name and clears a fixed table
+  there. `saci::iceberg_interop` reads and writes Iceberg tables with pyiceberg and duckdb, which
+  `python3 -m pip install --user -r crates/saci/tests/fixtures/iceberg/requirements.txt` installs;
+  `ci.yml` installs them and the `ci` profile runs it. Run this constantly; it should stay fast
+  regardless of how large the Docker-backed suites grow. The
   embedded store suite (`redb_store`) and the other distributed suites (`distributed_scheduler`,
   `runner_chaos`, `checkpoint_chaos`, `wasm_chaos`, `distributed_processor_state`) need no daemon
   either: the first drives a local redb file, the rest the in-memory store fixture in
   `tests/common/memory_store.rs`. Neither does `distributed_cluster_dag`, which starts real
   two- to four-node Raft clusters in-process, each node binding one Raft listener, which the
-  exchange shares, and one HTTP listener on `127.0.0.1` ports the OS assigns.
+  exchange shares, and one HTTP listener, on `127.0.0.1` ports the test reserves up front, below
+  the ephemeral range.
 - `cargo nextest run --workspace --all-features --profile ci --run-ignored all` (the `ci`
   profile): the full suite, including everything `default` skips and any `#[ignore]`d test (today,
   `saci`'s lib unit test `test_second_init_returns_error` (a global-tracing-subscriber
@@ -166,7 +167,7 @@ is off that line entirely: both processor hosts with no `windows`, the only conf
 `window` block sits on a node the build can host and finds no engine, which is what the three
 window-block refusal tests need. A unit test that drives a connector or a byte format through a
 module other than its own is gated on that feature, so each rung compiles. Current scale at the
-four `--lib` rungs, in the order above, is 458, 1204, 2018 and 3454 tests, and 1297 at the fifth.
+four `--lib` rungs, in the order above, is 479, 1264, 2112 and 4027 tests, and 1357 at the fifth.
 Every count here is what nextest runs under the `default` profile, which `cargo nextest list`
 reports too; the profile's excluded tests are in neither.
 
@@ -252,11 +253,11 @@ crates/
 │                             #   crypto        AEAD payload and field encryption (Cipher,
 │                             #                 KeyProvider, EncryptedCodec, EncryptingSink,
 │                             #                 DecryptingSource)
-│                             #   processor     Processor SDK; `wit/` holds the canonical WIT
-│                             #                 package. skill saci-processors
-│                             #   plugin, plugin_abi
-│                             #                 Native plugin SDK and its C ABI; `include/` holds
-│                             #                 the C header. skill saci-plugins
+│                             #   sdk           Processor and plugin SDK (sdk/plugin_rt.rs: the
+│                             #                 plugin glue); wit/ holds the WIT package.
+│                             #                 skill saci-processors, saci-plugins
+│                             #   plugin_abi    The native plugin C ABI; `include/` holds the C
+│                             #                 header. skill saci-plugins
 │                             #   service, distributed, inspector, inspector_wire, metrics,
 │                             #   wasm_host, plugin_host, bin/saci-service
 │                             #                 The host. skill saci-service, saci-processors,
@@ -449,12 +450,13 @@ backend implements: `name`, `run_batch(data, prior) -> SaciResult<RuntimeOutput 
 stateful, schema_fingerprint }` has a default empty body and is the one generic way a host holding
 `Box<dyn PipelineRuntime>` can read what an out-of-process runtime says about **itself**:
 `WasmPipelineRuntime` maps its cached `describe()` record and `NativePluginRuntime` its validated
-manifest, while `Pipeline` keeps the default because a native pipeline has no self-description
-beyond `name()`. `RuntimeDescriptorInfo::name` is not `name()`: the latter is whatever the host
-passed at construction, and what that is differs per runtime kind. A config-loaded `wasm` node gets
-its own declared node id (`ServiceBuilder` calls `loader.load(&spec.id, &spec)`, forwarded into
-`WasmPipelineRuntime::from_bytes`), a `plugin` node gets the plugin manifest's name, and a
-`ServiceBuilder::runtime` native pipeline gets the pipeline's own name. Four provided methods
+manifest, while `Pipeline` reports only `stateful` (whether it declares a `state` component) and
+leaves the other fields empty. `RuntimeDescriptorInfo::name` is not `name()`: the latter is
+whatever the host passed at construction, and what that is differs per runtime kind. A
+config-loaded `wasm` node gets its own declared node id (`ServiceBuilder` calls
+`loader.load(&spec.id, &spec)`, forwarded into `WasmPipelineRuntime::from_bytes`), a `plugin`
+node gets the plugin manifest's name, and a `ServiceBuilder::runtime` native pipeline gets the
+pipeline's own name. Four provided methods
 serve a runtime that keeps its state in memory: `keeps_live_state` (default `false`),
 `restore_live_state(blob)`, `run_live(data)` and `encode_live_state()`. `Pipeline` overrides them
 when it was built with `Pipeline::live_state::<C>()`, which declares the state component like
@@ -650,7 +652,8 @@ Cutting release `X.Y.Z`:
    from `git log vPREV..HEAD`.
 3. Set the version in the root `Cargo.toml` in three places: `[workspace.package] version`, and
    the `version` of the `saci` and `saci-macros` entries in `[workspace.dependencies]`. Then
-   `cargo update -p saci -p saci-macros --offline` refreshes `Cargo.lock`.
+   `cargo update -p saci -p saci-macros --offline` refreshes `Cargo.lock`. Set the `X.Y` of every
+   `saci = "X.Y"` line in the READMEs and `docs/content` too.
 4. Gate: `cargo fmt --all -- --check`, both `cargo clippy` lines from Commands, the fast nextest
    suite, `cargo test --workspace --all-features --doc`, `cargo audit`, and
    `cargo publish -p saci-macros -p saci --dry-run --allow-dirty`. The dry run must print no

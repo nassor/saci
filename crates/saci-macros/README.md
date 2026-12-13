@@ -15,7 +15,7 @@ on `saci` alone:
 crate-type = ["cdylib"]
 
 [dependencies]
-saci = { version = "0.1", default-features = false, features = ["processor"] }
+saci = { version = "0.4", default-features = false, features = ["processor"] }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

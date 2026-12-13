@@ -6,10 +6,11 @@
 //! The executor never blocks on the disk and large files are never materialised
 //! in full.
 //!
-//! A watch source with a `state_path` records the files it has read in memory
-//! while it runs, to read each once, and writes the record in
-//! [`Source::finish`]: a source dropped without it consumed nothing, and a
-//! restart reads those files again.
+//! A watch source with a `state_path` records a file in memory once
+//! [`Source::next_batch`] has handed over every batch it produced, to read
+//! each file once, and writes the record in [`Source::finish`]: a file whose
+//! batches were still queued, or a source dropped without `finish`, is read
+//! again after a restart.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::codec::{BatchReader, Codec};
@@ -45,6 +47,18 @@ const CHANNEL_CAPACITY: usize = 4;
 
 type DiscoveredFile = (PathBuf, Vec<(String, Option<String>)>);
 
+/// What the reader thread sends down the channel.
+enum ReaderMsg {
+    Batch(RecordBatch),
+    /// Every batch of the watched file `key` is queued ahead of this marker.
+    FileDone {
+        key: String,
+        sig: (u64, u128),
+    },
+}
+
+type ReaderItem = Result<ReaderMsg, SaciError>;
+
 struct FileStreamEnv<'a> {
     config: &'a FileSourceConfig,
     declared: Option<&'a Arc<Schema>>,
@@ -53,7 +67,7 @@ struct FileStreamEnv<'a> {
     /// A lakehouse data file: self-describing Parquet, read without a declared
     /// projection so the table's own plan decides the columns.
     table: bool,
-    tx: &'a mpsc::Sender<Result<RecordBatch, SaciError>>,
+    tx: &'a mpsc::Sender<ReaderItem>,
     skip_flag: &'a AtomicBool,
     corrupt: &'a Mutex<Vec<CorruptRecord>>,
 }
@@ -68,8 +82,28 @@ enum SourceWorker {
     },
 }
 
-/// What a watch source has read: file path to `(length, mtime in nanoseconds)`.
-type WatchStateMap = BTreeMap<String, (u64, u128)>;
+/// One file a watch source has read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct WatchEntry {
+    /// File length when it was read.
+    len: u64,
+    /// File modification time when it was read, in nanoseconds since the
+    /// Unix epoch.
+    mtime_ns: u128,
+    /// When its last batch was handed over, in milliseconds since the Unix
+    /// epoch. A seek compares the target against this.
+    read_at_ms: u64,
+}
+
+impl WatchEntry {
+    /// `(length, mtime in nanoseconds)`, the pair a scan compares against.
+    fn sig(&self) -> (u64, u128) {
+        (self.len, self.mtime_ns)
+    }
+}
+
+/// What a watch source has read, keyed by file path.
+type WatchStateMap = BTreeMap<String, WatchEntry>;
 
 /// The watch record shared by the reader thread and [`FileSource::finish`].
 #[derive(Default)]
@@ -90,9 +124,9 @@ struct WatchHandle {
 /// Local-file [`Source`]. The codec decodes; this type owns the file
 /// handle(s), the reader thread and the channel.
 pub struct FileSource {
-    tx: Option<mpsc::Sender<Result<RecordBatch, SaciError>>>,
+    tx: Option<mpsc::Sender<ReaderItem>>,
     worker: Mutex<Option<SourceWorker>>,
-    rx: mpsc::Receiver<Result<RecordBatch, SaciError>>,
+    rx: mpsc::Receiver<ReaderItem>,
     schema: Arc<Schema>,
     estimated_rows: Option<usize>,
     skip_corrupt: Arc<AtomicBool>,
@@ -103,6 +137,12 @@ pub struct FileSource {
 fn has_glob_meta(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// Whether `path` is a glob: it holds a wildcard and names nothing that
+/// exists, so an existing `report[1].csv` is read as a literal name.
+fn is_glob_path(path: &Path) -> bool {
+    has_glob_meta(path) && !path.exists()
 }
 
 /// Split a path containing glob wildcards into `(root_dir, relative_glob)`.
@@ -256,7 +296,7 @@ fn discover_matching_files(
 ) -> Result<Vec<DiscoveredFile>, SaciError> {
     let (root, pattern) = if let Some(glob) = &config.glob {
         (config.path.clone(), Some(glob.as_str()))
-    } else if has_glob_meta(&config.path) {
+    } else if is_glob_path(&config.path) {
         let (r, p) = split_glob_root(&config.path);
         return discover_with_root(&r, Some(&p), config.hive_partitioning, filter, schema_hint);
     } else if config.path.is_dir()
@@ -412,7 +452,7 @@ impl FileSource {
             && config.table_format.is_none()
             && filter.is_none()
             && !config.hive_partitioning
-            && !has_glob_meta(&config.path)
+            && !is_glob_path(&config.path)
             && !config.path.is_dir();
 
         let skip_flag = Arc::new(AtomicBool::new(skip_corrupt));
@@ -578,7 +618,7 @@ fn infer_multi_file_schema(
 
 fn drive_single_reader(
     reader: &mut dyn BatchReader,
-    tx: &mpsc::Sender<Result<RecordBatch, SaciError>>,
+    tx: &mpsc::Sender<ReaderItem>,
     skip_flag: &AtomicBool,
     corrupt: &Mutex<Vec<CorruptRecord>>,
 ) -> bool {
@@ -594,7 +634,7 @@ fn drive_single_reader(
         match res {
             Ok(None) => return true,
             Ok(Some(batch)) => {
-                if tx.blocking_send(Ok(batch)).is_err() {
+                if tx.blocking_send(Ok(ReaderMsg::Batch(batch))).is_err() {
                     return false;
                 }
             }
@@ -687,7 +727,9 @@ fn stream_one_file(
                     }
                     _ => augmented,
                 };
-                if final_batch.num_rows() > 0 && tx.blocking_send(Ok(final_batch)).is_err() {
+                if final_batch.num_rows() > 0
+                    && tx.blocking_send(Ok(ReaderMsg::Batch(final_batch))).is_err()
+                {
                     return Ok(false);
                 }
             }
@@ -703,7 +745,7 @@ fn run_multi_file_worker(
     codec: &Arc<dyn Codec>,
     filter: Option<&PartitionFilter>,
     watch_state: Option<&SharedWatch>,
-    tx: &mpsc::Sender<Result<RecordBatch, SaciError>>,
+    tx: &mpsc::Sender<ReaderItem>,
     skip_flag: &AtomicBool,
     corrupt: &Mutex<Vec<CorruptRecord>>,
 ) -> Result<(), SaciError> {
@@ -831,13 +873,16 @@ fn run_watch_worker(
     codec: &Arc<dyn Codec>,
     filter: Option<&PartitionFilter>,
     shared: &SharedWatch,
-    tx: &mpsc::Sender<Result<RecordBatch, SaciError>>,
+    tx: &mpsc::Sender<ReaderItem>,
     skip_flag: &AtomicBool,
     corrupt: &Mutex<Vec<CorruptRecord>>,
 ) -> Result<(), SaciError> {
     let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
     lock().seen = load_watch_state(watch.state_path.as_ref());
     let mut pending: HashMap<PathBuf, (u64, u128, Instant)> = HashMap::new();
+    // Files streamed whose end marker the consumer has not dequeued yet, so
+    // they are not in `seen`; kept to not stream them a second time.
+    let mut queued: HashMap<String, (u64, u128)> = HashMap::new();
     let settle = Duration::from_millis(watch.settle_ms);
     let poll = Duration::from_millis(watch.poll_interval_ms.max(10));
 
@@ -848,19 +893,28 @@ fn run_watch_worker(
         let candidates = discover_matching_files(config, filter, declared.map(Arc::as_ref))?;
         let live_paths: HashSet<PathBuf> = candidates.iter().map(|(p, _)| p.clone()).collect();
         pending.retain(|k, _| live_paths.contains(k));
-        lock().listed = Some(
-            candidates
-                .iter()
-                .map(|(p, _)| p.to_string_lossy().to_string())
-                .collect(),
-        );
+        {
+            let mut guard = lock();
+            queued.retain(|k, sig| {
+                live_paths.contains(Path::new(k))
+                    && guard.seen.get(k).map(WatchEntry::sig) != Some(*sig)
+            });
+            guard.listed = Some(
+                candidates
+                    .iter()
+                    .map(|(p, _)| p.to_string_lossy().to_string())
+                    .collect(),
+            );
+        }
         let now = Instant::now();
         for (path, parts) in candidates {
             let key = path.to_string_lossy().to_string();
             let Ok(sig) = file_signature(&path) else {
                 continue;
             };
-            if lock().seen.get(&key) == Some(&sig) {
+            if queued.get(&key) == Some(&sig)
+                || lock().seen.get(&key).map(WatchEntry::sig) == Some(sig)
+            {
                 continue;
             }
             let ready = if settle.is_zero() {
@@ -898,12 +952,19 @@ fn run_watch_worker(
                 corrupt,
             };
             let ok = stream_one_file(&path, part_arg, FileReadPlan::Plain, &env)?;
-            if !ok {
+            // `next_batch` records the file when it dequeues this marker, so
+            // a stop with batches still queued leaves it unrecorded.
+            if !ok
+                || tx
+                    .blocking_send(Ok(ReaderMsg::FileDone {
+                        key: key.clone(),
+                        sig,
+                    }))
+                    .is_err()
+            {
                 return Ok(());
             }
-            // In memory only: the record reaches the state file in `finish`,
-            // once the rows this file produced have been written downstream.
-            lock().seen.insert(key, sig);
+            queued.insert(key, sig);
         }
 
         // A file still settling is not read yet, so the pass is not the end.
@@ -922,10 +983,34 @@ impl Source for FileSource {
 
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>, SaciError> {
         self.ensure_started();
-        match self.rx.recv().await {
-            Some(Ok(batch)) => Ok(Some(batch)),
-            Some(Err(e)) => Err(e),
-            None => Ok(None),
+        loop {
+            match self.rx.recv().await {
+                Some(Ok(ReaderMsg::Batch(batch))) => return Ok(Some(batch)),
+                Some(Ok(ReaderMsg::FileDone { key, sig })) => {
+                    // In memory only: the record reaches the state file in
+                    // `finish`, once these rows have been written downstream.
+                    if let Some(watch) = &self.watch {
+                        let read_at_ms = std::time::SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                        watch
+                            .shared
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .seen
+                            .insert(
+                                key,
+                                WatchEntry {
+                                    len: sig.0,
+                                    mtime_ns: sig.1,
+                                    read_at_ms,
+                                },
+                            );
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => return Ok(None),
+            }
         }
     }
 
@@ -944,7 +1029,8 @@ impl Source for FileSource {
             .unwrap_or_default()
     }
 
-    /// Write the watch record: the files read, minus those no longer listed.
+    /// Write the watch record: the files whose every batch was handed over,
+    /// minus those no longer listed.
     async fn finish(&mut self) -> Result<(), SaciError> {
         let Some(WatchHandle {
             shared,
@@ -968,7 +1054,8 @@ impl Source for FileSource {
             .map_err(|e| SaciError::generic(format!("FileSource: state write panic: {e}")))?
     }
 
-    /// Forget the files read at or after the target, so they are read again.
+    /// Forget the files read at or after the target time, so they are read
+    /// again.
     async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
         let state_path = match self
             .worker
@@ -991,14 +1078,14 @@ impl Source for FileSource {
             ));
         };
         let origin = target.is_origin();
-        let cutoff_ns = u128::from(target.unix_ms) * 1_000_000;
+        let cutoff_ms = target.unix_ms;
         let dropped = tokio::task::spawn_blocking(move || {
             let mut seen = load_watch_state(Some(&state_path));
             let before = seen.len();
             if origin {
                 seen.clear();
             } else {
-                seen.retain(|_, sig| sig.1 < cutoff_ns);
+                seen.retain(|_, entry| entry.read_at_ms < cutoff_ms);
             }
             save_watch_state(Some(&state_path), &seen)?;
             Ok::<_, SaciError>(before - seen.len())
@@ -1143,9 +1230,16 @@ mod tests {
     async fn seek_drops_state_entries_at_or_after_the_target() {
         let dir = TempDir::new().expect("temp dir");
         let state_path = dir.path().join("watch.json");
+        // Modification times run the other way, so only the read time can
+        // keep `a` and drop `b`.
+        let entry = |mtime_s: u128, read_at_ms| WatchEntry {
+            len: 1,
+            mtime_ns: mtime_s * 1_000_000_000,
+            read_at_ms,
+        };
         let state: WatchStateMap = BTreeMap::from([
-            ("a".to_string(), (1, 10_000_000_000)),
-            ("b".to_string(), (1, 20_000_000_000)),
+            ("a".to_string(), entry(30, 10_000)),
+            ("b".to_string(), entry(5, 20_000)),
         ]);
         save_watch_state(Some(&state_path), &state).expect("seed state");
         let watch = FileWatchConfig {
@@ -1197,6 +1291,69 @@ mod tests {
         assert!(
             matches!(outcome, SeekOutcome::Unsupported(_)),
             "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tail_watch_finish_does_not_record_undelivered_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        std::fs::write(data.join("a.ndjson"), "{\"id\":1}\n").expect("seed a");
+        std::fs::write(data.join("b.ndjson"), "{\"id\":2}\n").expect("seed b");
+        let state_path = dir.path().join("watch.json");
+        let watch = FileWatchConfig {
+            poll_interval_ms: 20,
+            settle_ms: 0,
+            state_path: Some(state_path.clone()),
+            stop_at_end: false,
+        };
+        let cfg = watch_config(&data, watch);
+        async fn next(source: &mut FileSource) -> RecordBatch {
+            tokio::time::timeout(Duration::from_secs(20), source.next_batch())
+                .await
+                .expect("a batch arrives")
+                .expect("read")
+                .expect("a tail watch does not end")
+        }
+
+        let mut first = FileSource::new_async(cfg.clone(), Some(schema()), codec())
+            .await
+            .expect("source");
+        assert_eq!(next(&mut first).await.num_rows(), 1);
+        // Let the reader queue the rest: `b`'s batch and both end markers.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        first.finish().await.expect("finish");
+        drop(first);
+
+        let mut second = FileSource::new_async(cfg, Some(schema()), codec())
+            .await
+            .expect("source");
+        let rows = next(&mut second).await.num_rows() + next(&mut second).await.num_rows();
+        assert_eq!(rows, 2, "both files are read again");
+    }
+
+    #[tokio::test]
+    async fn a_literal_path_with_glob_characters_is_read() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("report[1].ndjson");
+        std::fs::write(&path, "{\"id\":7}\n{\"id\":8}\n").expect("seed");
+        let mut source =
+            FileSource::new_async(FileSourceConfig::new(&path), Some(schema()), codec())
+                .await
+                .expect("source");
+        assert_eq!(drain_rows(&mut source).await, 2);
+    }
+
+    #[test]
+    fn glob_match_cases() {
+        assert!(glob_match("a?c.csv", "abc.csv"));
+        assert!(glob_match("[!a]*.csv", "b1.csv"));
+        assert!(!glob_match("[a-c].csv", "d.csv"));
+        assert!(glob_match("**/x.csv", "p/q/x.csv"));
+        assert_eq!(
+            split_glob_root(Path::new("/d/*.csv")),
+            (PathBuf::from("/d"), "*.csv".to_string())
         );
     }
 

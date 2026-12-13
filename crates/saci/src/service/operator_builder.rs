@@ -281,7 +281,7 @@ fn build_pipeline(
             let keys = parse_join_keys(cfg, &ctx)?;
             let kind = parse_join_kind(opt_str(cfg, "join_type").as_deref(), &ctx)?;
             let mut sys = JoinSystem::new(left, right, into, kind, keys)?;
-            if let Some(prefix) = opt_str(cfg, "right_prefix") {
+            if let Some(prefix) = opt_right_prefix(cfg, &ctx)? {
                 sys = sys.right_prefix(prefix);
             }
             let (ls, rs) = (
@@ -360,7 +360,7 @@ fn build_pipeline(
                 }
                 sys = sys.max_buffered_rows(max_rows);
             }
-            if let Some(prefix) = opt_str(cfg, "right_prefix") {
+            if let Some(prefix) = opt_right_prefix(cfg, &ctx)? {
                 sys = sys.right_prefix(prefix);
             }
             let (ls, rs) = (
@@ -385,7 +385,7 @@ fn build_pipeline(
             let keys = parse_join_keys(cfg, &ctx)?;
             let kind = parse_join_kind(opt_str(cfg, "join_type").as_deref(), &ctx)?;
             let mut sys = LookupJoinSystem::new(left, right, into, kind, keys)?;
-            if let Some(prefix) = opt_str(cfg, "right_prefix") {
+            if let Some(prefix) = opt_right_prefix(cfg, &ctx)? {
                 sys = sys.right_prefix(prefix);
             }
             let (ls, rs) = (
@@ -441,10 +441,15 @@ fn build_pipeline(
                 };
                 sys = sys.keep(keep);
             }
-            if let Some(tf) = time_field {
+            if let Some(tf) = time_field.as_deref() {
                 sys = sys.time_field(tf);
             }
             if let Some(ttl) = opt_i64(cfg, "ttl_ms", &ctx)? {
+                if time_field.is_none() {
+                    return Err(SaciError::configuration(format!(
+                        "{ctx}: 'ttl_ms' needs 'time_field'"
+                    )));
+                }
                 if ttl < 0 {
                     return Err(SaciError::configuration(format!(
                         "{ctx}: 'ttl_ms' must not be negative, got {ttl}"
@@ -1345,6 +1350,17 @@ fn exchange_partition_mode(
     }
 }
 
+/// Read `right_prefix`, refusing an empty one: it could not rename a colliding
+/// right column.
+fn opt_right_prefix(cfg: &crate::config::ConfigMap, ctx: &str) -> SaciResult<Option<String>> {
+    match opt_str(cfg, "right_prefix") {
+        Some(p) if p.is_empty() => Err(SaciError::configuration(format!(
+            "{ctx}: 'right_prefix' must not be empty"
+        ))),
+        other => Ok(other),
+    }
+}
+
 fn opt_str(cfg: &crate::config::ConfigMap, key: &str) -> Option<String> {
     cfg.get(key).and_then(|v| match v {
         ConfigValue::String(s) => Some(s.clone()),
@@ -1514,7 +1530,7 @@ fn parse_aggregates(cfg: &crate::config::ConfigMap, ctx: &str) -> SaciResult<Vec
     Ok(specs)
 }
 
-fn parse_aggregate_string(raw: &str, ctx: &str) -> SaciResult<AggregateSpec> {
+pub(super) fn parse_aggregate_string(raw: &str, ctx: &str) -> SaciResult<AggregateSpec> {
     let trimmed = raw.trim();
     let (expr_part, alias) = if let Some(idx) = trimmed.to_ascii_uppercase().rfind(" AS ") {
         (
@@ -2203,6 +2219,29 @@ workflow "w" {{
     }
 
     #[test]
+    fn an_empty_right_prefix_is_refused_for_every_join_kind() {
+        let workflow = WorkflowSpec::new("w");
+        for (kind, config) in [
+            ("join", json!({"on": "id", "right_prefix": ""})),
+            (
+                "interval_join",
+                json!({"on": "id", "time_field": "ts", "lower_bound_ms": 0, "upper_bound_ms": 10, "right_prefix": ""}),
+            ),
+            ("lookup_join", json!({"on": "id", "right_prefix": ""})),
+        ] {
+            let mut op = operator("j", kind, None, config);
+            op.left = Some("L".to_string());
+            op.right = Some("R".to_string());
+            op.into = Some("J".to_string());
+            let err = error_of(build_operator_node(&op, &workflow, &[]));
+            assert!(
+                err.contains("'right_prefix' must not be empty"),
+                "{kind}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn out_of_range_numeric_options_are_refused_not_clamped() {
         let workflow = WorkflowSpec::new("w");
         let dedupe = |config: ConfigValue| {
@@ -2212,9 +2251,18 @@ workflow "w" {{
                 &[],
             )
         };
-        assert!(error_of(dedupe(json!({"keys": "id", "ttl_ms": -1}))).contains("ttl_ms"));
+        assert!(
+            error_of(dedupe(
+                json!({"keys": "id", "time_field": "ts", "ttl_ms": -1})
+            ))
+            .contains("ttl_ms")
+        );
         assert!(error_of(dedupe(json!({"keys": "id", "max_keys": 0}))).contains("max_keys"));
-        dedupe(json!({"keys": "id", "ttl_ms": 0})).expect("a zero ttl is allowed");
+        dedupe(json!({"keys": "id", "time_field": "ts", "ttl_ms": 0}))
+            .expect("a zero ttl is allowed");
+        assert!(
+            error_of(dedupe(json!({"keys": "id", "ttl_ms": 10}))).contains("needs 'time_field'")
+        );
 
         let interval = |extra: serde_json::Value| {
             let mut config = json!({

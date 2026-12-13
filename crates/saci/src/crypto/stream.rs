@@ -55,6 +55,9 @@ pub struct EncryptingWriter<W: Write + Send> {
 struct ChunkWriter<W> {
     inner: W,
     cipher: Arc<Cipher>,
+    /// A sealer resolved before the stream starts, taken by the first chunk in place of
+    /// one drawn from `cipher`.
+    ready: Option<Sealer>,
     chunk_size: usize,
     /// `None` until the first chunk starts the stream.
     stream: Option<StreamState>,
@@ -74,10 +77,13 @@ impl<W: Write> ChunkWriter<W> {
         if self.stream.is_some() {
             return Ok(());
         }
-        let sealer = self
-            .cipher
-            .sealer()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let sealer = match self.ready.take() {
+            Some(sealer) => sealer,
+            None => self
+                .cipher
+                .sealer()
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        };
         let mut header = [0u8; HEADER_LEN];
         header[..4].copy_from_slice(&STREAM_MAGIC);
         header[4] = STREAM_VERSION;
@@ -132,6 +138,7 @@ impl<W: Write + Send> EncryptingWriter<W> {
             out: ChunkWriter {
                 inner,
                 cipher,
+                ready: None,
                 chunk_size,
                 stream: None,
                 frame: Vec::new(),
@@ -141,6 +148,14 @@ impl<W: Write + Send> EncryptingWriter<W> {
             buf: Vec::with_capacity(chunk_size),
             finished: false,
         }
+    }
+
+    /// Wrap `inner` with the default chunk size, sealing with `sealer`, which the caller has
+    /// already drawn from `cipher` so a key provider failure surfaces as its own error.
+    pub(crate) fn with_sealer(inner: W, cipher: Arc<Cipher>, sealer: Sealer) -> Self {
+        let mut writer = Self::new(inner, cipher);
+        writer.out.ready = Some(sealer);
+        writer
     }
 
     /// Flush any buffered plaintext as a non-final encrypted chunk and flush `inner`.
@@ -698,5 +713,18 @@ mod tests {
 
         provider.set_down(false);
         decrypt_stream(&mut Cursor::new(&stream), &mut Vec::new(), &cipher).unwrap();
+    }
+
+    #[test]
+    fn a_stream_of_another_version_is_refused_by_name() {
+        let cipher = test_cipher();
+        let mut stream = chunked_stream(&cipher, 1);
+        stream[4] = 1;
+
+        let err = decrypt_stream(&mut Cursor::new(&stream), &mut Vec::new(), &cipher).unwrap_err();
+        assert!(
+            err.message().contains("unsupported stream version 1"),
+            "got: {err}"
+        );
     }
 }

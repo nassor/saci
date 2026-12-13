@@ -20,7 +20,7 @@ key lists, code comments, the AI pattern list) are in the user-level skill `tech
 | `docs/content/library/first-pipeline.md` | the embedding tutorial | tutorial |
 | `docs/content/library/service/*` | extending the service | how-to |
 | `docs/content/library/reference/`, `//!` and `///`, `AGENTS.md`, `.agents/skills/saci-*/SKILL.md` | exact facts | reference |
-| `docs/templates/{dataset,systems,pipeline,scheduler,distributed,io,tracing}.html`, `docs/content/library/{flow-control,processor-host,windowing}.md` | concepts | explanation |
+| `docs/templates/{dataset,systems,pipeline,scheduler,distributed,io,tracing}.html`, `docs/content/library/{flow-control,processor-host,windowing,operators}.md` | concepts | explanation |
 
 The Service area carries no reference section and no "Reference" label: exact keys sit in each
 page's own `## Every key` table, and host internals sit in the Library area.
@@ -35,9 +35,9 @@ README "Quick start" block is its short form.
   sources, sinks and formats (`connectors/`, `formats/`), processors (`processors/` plus
   `processors/build/`, one page per language), plugins (`plugins/`), operating (`operate/`).
   `content/library/` is the Library area, for someone embedding the engine: getting started, core
-  concepts (dataset, systems, pipeline, scheduler, io, windowing, distributed), extending the
-  service (`library/service/`), under the hood (flow-control, tracing, processor-host), and
-  `library/reference/` (crates, wire format, SDK packages, benchmarks).
+  concepts (dataset, systems, pipeline, scheduler, io, windowing, operators, distributed),
+  extending the service (`library/service/`), under the hood (flow-control, tracing,
+  processor-host), and `library/reference/` (crates, wire format, SDK packages, benchmarks).
 - The seven concept pages under `docs/content/library/{dataset,systems,pipeline,scheduler,io,distributed,tracing}.md`
   are front matter only; their prose is `docs/templates/<name>.html`. Every other page is
   markdown through `page.html`, `section.html` or `subpage.html`; `page.html` renders no title, so

@@ -197,6 +197,15 @@ impl MtlsFixture {
             use_platform_roots: false,
         }
     }
+
+    /// Client TLS for the OTLP connectors, which refuse `server_name`: the
+    /// url host `127.0.0.1` is in the server certificate.
+    fn otlp_client_tls(&self) -> ClientTlsConfig {
+        ClientTlsConfig {
+            server_name: None,
+            ..self.client_tls()
+        }
+    }
 }
 
 fn test_cipher(id: &str, byte: u8, alg: Algorithm) -> Arc<Cipher> {
@@ -476,7 +485,7 @@ async fn otlp_push_and_sink_mtls_roundtrip() {
             service_name: Some("saci".to_string()),
             metric_name: None,
             batch_rows: 100,
-            tls: Some(tls.client_tls()),
+            tls: Some(tls.otlp_client_tls()),
         },
         None,
     )
@@ -1178,7 +1187,7 @@ http enabled=#false
 }
 
 #[tokio::test]
-async fn otlp_push_rejects_unauthenticated_client_when_client_ca_set() {
+async fn otlp_push_refuses_a_client_without_a_certificate() {
     let tls = MtlsFixture::generate();
 
     let mut source = OtlpMetricsSource::new(
@@ -1230,7 +1239,7 @@ async fn otlp_push_rejects_unauthenticated_client_when_client_ca_set() {
             tls: Some(ClientTlsConfig {
                 cert_file: None,
                 key_file: None,
-                ..tls.client_tls()
+                ..tls.otlp_client_tls()
             }),
         },
         None,
@@ -1241,6 +1250,71 @@ async fn otlp_push_rejects_unauthenticated_client_when_client_ca_set() {
         "otlp push with client_ca_file must refuse client without cert"
     );
     assert!(reader.await.expect("join").is_err());
+}
+
+fn otlp_sink_config(tls: ClientTlsConfig) -> OtlpMetricsSinkConfig {
+    OtlpMetricsSinkConfig {
+        url: "https://127.0.0.1:1/v1/metrics".to_string(),
+        encoding: Encoding::Protobuf,
+        headers: HashMap::new(),
+        timeout_ms: 1_000,
+        service_name: None,
+        metric_name: None,
+        batch_rows: 100,
+        tls: Some(tls),
+    }
+}
+
+#[test]
+fn otlp_sink_with_use_platform_roots_false_and_no_ca_file_is_refused() {
+    let tls = MtlsFixture::generate();
+    let config = otlp_sink_config(ClientTlsConfig {
+        ca_file: None,
+        ..tls.otlp_client_tls()
+    });
+    let error = match OtlpMetricsSink::new(config, None) {
+        Ok(_) => panic!("no trust roots at all is refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, saci::error::SaciError::Configuration(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("ca_file"), "{error}");
+}
+
+#[test]
+fn otlp_sink_half_identity_is_refused() {
+    let tls = MtlsFixture::generate();
+    let config = otlp_sink_config(ClientTlsConfig {
+        key_file: None,
+        ..tls.otlp_client_tls()
+    });
+    let error = match OtlpMetricsSink::new(config, None) {
+        Ok(_) => panic!("a certificate without its key is refused"),
+        Err(e) => e,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("both 'cert_file' and 'key_file'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn otlp_sink_with_tls_server_name_is_refused() {
+    let tls = MtlsFixture::generate();
+    let error = match OtlpMetricsSink::new(otlp_sink_config(tls.client_tls()), None) {
+        Ok(_) => panic!("server_name is refused"),
+        Err(e) => e,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("tls.server_name is not supported"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -259,6 +259,27 @@ impl ConnectionConfig {
                 "{what}: connection.encryption (S3 SSE) is only supported with provider=\"s3\""
             )));
         }
+        if self.provider != ObjectStoreProvider::S3 {
+            // `secret_access_key` doubles as the Azure account key.
+            let gcs_secret =
+                self.provider == ObjectStoreProvider::Gcs && self.secret_access_key.is_some();
+            if self.region.is_some()
+                || self.access_key_id.is_some()
+                || self.session_token.is_some()
+                || self.virtual_hosted_style
+                || gcs_secret
+            {
+                return Err(SaciError::configuration(format!(
+                    "{what}: S3 connection fields (region, access_key_id, secret_access_key, \
+                     session_token, virtual_hosted_style) require provider=\"s3\"{}",
+                    if self.provider == ObjectStoreProvider::Azure {
+                        "; under provider=\"azure\" secret_access_key is the account key"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+        }
         if self.provider != ObjectStoreProvider::Gcs
             && (self.service_account_path.is_some()
                 || self.service_account_key.is_some()
@@ -327,11 +348,6 @@ impl ConnectionConfig {
     }
 
     fn build_gcs_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
-        if self.encryption.is_some() {
-            return Err(SaciError::configuration(format!(
-                "{what}: connection.encryption (S3 SSE) is not supported with provider=\"gcs\""
-            )));
-        }
         let mut builder = if self.from_env {
             GoogleCloudStorageBuilder::from_env()
         } else {
@@ -373,11 +389,6 @@ impl ConnectionConfig {
     }
 
     fn build_azure_store(&self, what: &str) -> Result<Arc<dyn ObjectStore>, SaciError> {
-        if self.encryption.is_some() {
-            return Err(SaciError::configuration(format!(
-                "{what}: connection.encryption (S3 SSE) is not supported with provider=\"azure\""
-            )));
-        }
         let mut builder = if self.from_env {
             MicrosoftAzureBuilder::from_env()
         } else {
@@ -895,5 +906,42 @@ mod tests {
             .expect_err("Azure fields on GCS refused");
         assert_eq!(err.category(), "configuration");
         assert!(err.message().contains("provider=\"azure\""), "got: {err}");
+    }
+
+    #[test]
+    fn s3_only_fields_are_refused_under_gcs_and_azure() {
+        for kdl in [
+            r#"provider "gcs"
+               bucket "b"
+               region "us-east-1""#,
+            r#"provider "gcs"
+               bucket "b"
+               secret_access_key "s""#,
+            r#"provider "azure"
+               bucket "c"
+               account_name "acct"
+               session_token "t""#,
+            r#"provider "azure"
+               bucket "c"
+               account_name "acct"
+               virtual_hosted_style #true"#,
+        ] {
+            let cfg = ConnectionConfig::deserialize(config(kdl)).expect("parses");
+            let err = cfg.build_store("S3Sink").expect_err(kdl);
+            assert_eq!(err.category(), "configuration");
+            assert!(err.message().contains("provider=\"s3\""), "got: {err}");
+        }
+
+        let azure_alias = ConnectionConfig::deserialize(config(
+            r#"provider "azure"
+               bucket "c"
+               account_name "acct"
+               secret_access_key "AAAA"
+               use_emulator #true"#,
+        ))
+        .expect("parses");
+        azure_alias
+            .build_store("S3Sink")
+            .expect("secret_access_key is the Azure account key");
     }
 }

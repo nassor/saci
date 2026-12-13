@@ -151,6 +151,81 @@ mod pipeline {
         cfg.validate_for_sink("S", "parquet", false, true, &fields, &[])
             .expect("plain Parquet is fine");
     }
+
+    fn dated_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("dt", DataType::Utf8, false),
+        ])
+    }
+
+    #[test]
+    fn a_merge_whose_keys_leave_out_a_partition_column_is_refused() {
+        let cfg = merge_config();
+        let e = cfg
+            .validate_for_sink(
+                "S",
+                "parquet",
+                false,
+                true,
+                &dated_schema(),
+                &["dt".to_string()],
+            )
+            .expect_err("a merge finds a key only in the row's own partition");
+        assert_eq!(e.category(), "configuration");
+        assert!(
+            e.message()
+                .contains("needs every partition_by column in merge_keys; 'dt' is missing"),
+            "{e}"
+        );
+        let cfg = TableFormatSinkConfig {
+            merge_keys: vec!["id".to_string(), "dt".to_string()],
+            ..merge_config()
+        };
+        cfg.validate_for_sink(
+            "S",
+            "parquet",
+            false,
+            true,
+            &dated_schema(),
+            &["dt".to_string()],
+        )
+        .expect("every partition column is a key");
+    }
+
+    #[test]
+    fn a_merge_key_missing_from_the_schema_is_refused() {
+        let cfg = TableFormatSinkConfig {
+            merge_keys: vec!["nope".to_string()],
+            ..merge_config()
+        };
+        let e = cfg
+            .validate_for_sink("S", "parquet", false, true, &schema(), &[])
+            .expect_err("the key is not a column");
+        assert_eq!(e.category(), "configuration");
+        assert!(
+            e.message()
+                .contains("merge_keys column 'nope' is not in the sink schema"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_delta_source_refuses_outer_compression() {
+        let cfg = TableFormatSourceConfig {
+            kind: TableFormatKind::Delta,
+            version: None,
+            timestamp_as_of: None,
+            schema_evolution: false,
+        };
+        let e = cfg
+            .validate_for_source("S", "parquet", FileCompression::Gzip)
+            .expect_err("Delta data files are plain Parquet");
+        assert_eq!(e.category(), "configuration");
+        assert!(e.message().contains("remove 'compression'"), "{e}");
+        cfg.validate_for_source("S", "parquet", FileCompression::None)
+            .expect("no outer compression is fine");
+    }
 }
 
 /// Compaction and merge: what they touch, what they stream, what they survive.
@@ -417,6 +492,136 @@ mod maintenance {
         fn location(&self) -> String {
             self.inner.location()
         }
+    }
+
+    /// A local table whose Delta log puts lose the race: every one when
+    /// `always_lose`, otherwise the first one after `rival` is set, which first
+    /// lands the rival's files as a competing append.
+    struct Racing {
+        inner: LocalTableStorage,
+        always_lose: bool,
+        rival: Mutex<Option<Vec<StagedTableFile>>>,
+        log_puts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Racing {
+        fn new(dir: &TempDir, always_lose: bool) -> Self {
+            Self {
+                inner: LocalTableStorage::new(dir.path()),
+                always_lose,
+                rival: Mutex::new(None),
+                log_puts: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TableStorage for Racing {
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListedFile>, SaciError> {
+            self.inner.list_prefix(prefix).await
+        }
+
+        async fn list_from(&self, prefix: &str, after: &str) -> Result<Vec<ListedFile>, SaciError> {
+            self.inner.list_from(prefix, after).await
+        }
+
+        async fn get_bytes(&self, rel_path: &str) -> Result<Option<Bytes>, SaciError> {
+            self.inner.get_bytes(rel_path).await
+        }
+
+        async fn get_range(
+            &self,
+            rel_path: &str,
+            start: u64,
+            len: u64,
+        ) -> Result<Option<Bytes>, SaciError> {
+            self.inner.get_range(rel_path, start, len).await
+        }
+
+        async fn put_bytes(&self, rel_path: &str, bytes: Vec<u8>) -> Result<(), SaciError> {
+            self.inner.put_bytes(rel_path, bytes).await
+        }
+
+        async fn put_if_not_exists(
+            &self,
+            rel_path: &str,
+            bytes: Vec<u8>,
+        ) -> Result<bool, SaciError> {
+            if rel_path.starts_with("_delta_log/") && rel_path.ends_with(".json") {
+                self.log_puts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.always_lose {
+                    return Ok(false);
+                }
+                let rival = self.rival.lock().unwrap().take();
+                if let Some(mut staged) = rival {
+                    let cfg = config(TableWriteMode::Append, None);
+                    commit(&self.inner, &cfg, &codec(), &mut staged, &mut None)
+                        .await
+                        .expect("the rival's append lands");
+                    return Ok(false);
+                }
+            }
+            self.inner.put_if_not_exists(rel_path, bytes).await
+        }
+
+        fn relative_to_root(&self, uri: &str) -> Option<String> {
+            self.inner.relative_to_root(uri)
+        }
+
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_race_reloads_and_lands() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage = Racing::new(&dir, false);
+        let cfg = config(TableWriteMode::Append, None);
+        let mut cache = None;
+        let mut staged = vec![written(&storage, &[1], &["a"], None).await];
+        let version = commit(&storage, &cfg, &codec(), &mut staged, &mut cache)
+            .await
+            .expect("create");
+        assert_eq!(version, 0);
+
+        let rival = vec![written(&storage.inner, &[2], &["b"], None).await];
+        *storage.rival.lock().unwrap() = Some(rival);
+        let mut staged = vec![written(&storage, &[3], &["c"], None).await];
+        let version = commit(&storage, &cfg, &codec(), &mut staged, &mut cache)
+            .await
+            .expect("the append lands after the rival's");
+        assert_eq!(version, 2, "the rival took version 1");
+        assert_eq!(
+            table_rows(&storage).await,
+            [
+                (1, "a".to_string()),
+                (2, "b".to_string()),
+                (3, "c".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_retries_are_exhausted() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage = Racing::new(&dir, true);
+        let cfg = config(TableWriteMode::Append, None);
+        let mut staged = vec![written(&storage, &[1], &["a"], None).await];
+        let e = commit(&storage, &cfg, &codec(), &mut staged, &mut None)
+            .await
+            .expect_err("every attempt loses");
+        assert!(
+            e.message().contains("optimistic commit failed after"),
+            "{e}"
+        );
+        assert_eq!(
+            storage.log_puts.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "max_commit_retries 3 is one attempt and three retries"
+        );
+        assert_eq!(staged.len(), 1, "a failed commit keeps what it staged");
     }
 
     #[tokio::test]

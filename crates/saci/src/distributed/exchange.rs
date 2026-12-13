@@ -1275,7 +1275,10 @@ impl ExchangeRouter {
             }
             let mut all = Vec::new();
             for (target, queue) in targets.iter_mut() {
-                all.extend(queue.entries.drain(..).map(|entry| (*target, entry)));
+                // An in-flight send owns the head until it is acknowledged;
+                // re-partitioning it would deliver its rows twice.
+                let keep = usize::from(queue.in_flight).min(queue.entries.len());
+                all.extend(queue.entries.drain(keep..).map(|entry| (*target, entry)));
             }
             targets.retain(|_, queue| queue.in_flight || !queue.entries.is_empty());
             all
@@ -1390,9 +1393,10 @@ impl ExchangeRouter {
         let outbox = self.lock_outbox();
         outbox.get(workflow_id).is_some_and(|targets| {
             targets.iter().any(|(target, q)| {
-                // A queue is in ring order, so a stale entry is at its head.
+                // A queue is in ring order, so a stale entry is at its head;
+                // an in-flight send owns the head, which a flush leaves alone.
                 q.entries
-                    .front()
+                    .get(usize::from(q.in_flight))
                     .is_some_and(|head| head.ring_hash != ring.hash)
                     || (!q.in_flight
                         && !q.entries.is_empty()
@@ -2798,6 +2802,76 @@ mod tests {
                 .send_exchange(target_node_id, target_addr, env)
                 .await
         }
+    }
+
+    /// Holds every send until `gate` gets a permit; counts the sends started.
+    struct GateSender {
+        inner: Arc<dyn ExchangePeerSender>,
+        gate: tokio::sync::Semaphore,
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExchangePeerSender for GateSender {
+        async fn send_exchange(
+            &self,
+            target_node_id: u64,
+            target_addr: &str,
+            env: ExchangeEnvelope,
+        ) -> SaciResult<u32> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.gate
+                .acquire()
+                .await
+                .expect("the gate is never closed")
+                .forget();
+            self.inner
+                .send_exchange(target_node_id, target_addr, env)
+                .await
+        }
+    }
+
+    /// A ring change while a send is in flight keeps that head queued for its
+    /// sender instead of re-partitioning it, so its rows arrive once.
+    #[tokio::test]
+    async fn reroute_keeps_in_flight_head() {
+        let mesh = InMemoryExchangeMesh::new();
+        let ring = members(&[1, 2]);
+        let r2 = mesh.add_router(2, ring.clone());
+        let sender = Arc::new(GateSender {
+            inner: Arc::clone(&mesh) as Arc<dyn ExchangePeerSender>,
+            gate: tokio::sync::Semaphore::new(0),
+            started: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let r1 = mesh.add_router_with_sender(
+            1,
+            ring,
+            Arc::clone(&sender) as Arc<dyn ExchangePeerSender>,
+        );
+        r1.register_workflow("wf");
+        r2.register_workflow("wf");
+
+        let mode = PartitionMode::Gather { target_ordinal: 1 };
+        r1.enqueue_partitioned("wf", "ex", "Order", &make_large_batch(4, 8), &mode)
+            .unwrap();
+        let first = {
+            let r1 = Arc::clone(&r1);
+            tokio::spawn(async move { r1.flush_outbox("wf").await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first send never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        r1.set_members(members(&[1, 2, 3]));
+        r1.flush_outbox("wf").await;
+        sender.gate.add_permits(16);
+        first.await.unwrap();
+        r2.set_members(members(&[1, 2, 3]));
+
+        assert_eq!(r1.flush_outbox("wf").await, 0);
+        assert_eq!(r2.pending_rows("wf"), 4);
     }
 
     /// The `val`s of `batch` that `mode` over `width` partitions gives `ordinal`.

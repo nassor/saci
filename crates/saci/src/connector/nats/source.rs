@@ -196,9 +196,6 @@ pub struct NatsSource {
     /// checkpoint reports as this source's position. `None` until a JetStream
     /// message has been handed over, and always in core mode.
     next_sequence: Option<u64>,
-    /// Where a cursor reset moved this source to, applied when the consumer is
-    /// created at the first poll.
-    rewind: Option<SeekTarget>,
     skip_corrupt: bool,
     corrupt: Mutex<Vec<CorruptRecord>>,
 }
@@ -259,7 +256,6 @@ impl NatsSource {
             max_decode_attempts,
             last_pending: None,
             next_sequence: None,
-            rewind: None,
             skip_corrupt: false,
             corrupt: Mutex::new(Vec::new()),
         })
@@ -269,6 +265,12 @@ impl NatsSource {
         if self.state.is_some() {
             return Ok(());
         }
+        self.start(None).await
+    }
+
+    /// Connect and open the subscription or consumer. With `rewind`, the
+    /// JetStream consumer is deleted and created again at that policy.
+    async fn start(&mut self, rewind: Option<DeliverPolicy>) -> Result<(), SaciError> {
         let client = connect(&self.cfg.connection, WHAT).await?;
         let started = match &self.cfg.mode {
             SourceMode::Core(core) => {
@@ -314,29 +316,14 @@ impl NatsSource {
                 )
                 .await?;
                 let mut config = js.to_consumer_config()?;
-                if let Some(target) = &self.rewind {
-                    config.deliver_policy = rewind_policy(target)?;
+                if let Some(policy) = rewind {
+                    config.deliver_policy = policy;
                     // A consumer's deliver policy cannot change once it exists,
                     // so the one this source creates, durable or named, is
                     // deleted and created again.
                     let existing = js.durable_name.as_deref().or(config.name.as_deref());
                     if let Some(existing) = existing {
-                        match stream.delete_consumer(existing).await {
-                            Ok(_) => {}
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    ConsumerErrorKind::JetStream(err)
-                                        if err.error_code() == ErrorCode::CONSUMER_NOT_FOUND
-                                ) => {}
-                            Err(e) => {
-                                return Err(SaciError::generic(format!(
-                                    "{WHAT}: cannot reset consumer '{existing}' on \
-                                     stream '{}': {e}",
-                                    js.stream
-                                )));
-                            }
-                        }
+                        delete_consumer(&stream, existing, &js.stream).await?;
                     }
                 }
                 let name = config.name.clone().unwrap_or_default();
@@ -438,12 +425,22 @@ impl NatsSource {
             .map_err(whole_window)?;
         decoder.set_skip_corrupt(self.skip_corrupt);
         for (index, message) in received.iter().enumerate() {
-            decoder.push(&message.payload).map_err(|e| DecodeFailure {
-                index: Some(index),
-                error: SaciError::generic(format!(
-                    "{WHAT}: decode failed for {}: {e}",
-                    self.origin_label(&message.origin)
-                )),
+            decoder.push(&message.payload).map_err(|e| {
+                // A retryable error (a key provider that is down) is no fault of the message:
+                // it keeps its variant and blames no message, so the window is redelivered.
+                if e.is_retryable() {
+                    return DecodeFailure {
+                        index: None,
+                        error: e,
+                    };
+                }
+                DecodeFailure {
+                    index: Some(index),
+                    error: SaciError::generic(format!(
+                        "{WHAT}: decode failed for {}: {e}",
+                        self.origin_label(&message.origin)
+                    )),
+                }
             })?;
         }
         let batch = decoder.flush().map_err(whole_window)?;
@@ -474,11 +471,11 @@ impl NatsSource {
     /// was retired. Every other message in the window keeps its own `Acker`,
     /// which is dropped here, so those come back on the next window as usual.
     ///
-    /// Before the bound is reached, and whenever the failure belongs to no one
-    /// message, the decode error is returned as it stands and the window is
-    /// redelivered.
+    /// Before the bound is reached, whenever the failure belongs to no one
+    /// message, and whenever it is retryable, the decode error is returned as
+    /// it stands and the window is redelivered.
     async fn retire_exhausted(&self, window: Vec<Received>, failure: DecodeFailure) -> SaciError {
-        if self.max_decode_attempts == 0 {
+        if self.max_decode_attempts == 0 || failure.error.is_retryable() {
             return failure.error;
         }
         // A failure the decoder could not attribute still belongs to a
@@ -806,6 +803,10 @@ impl Source for NatsSource {
     /// Rewinds the JetStream consumer: it is created again at the stream
     /// sequence the checkpoint reported, at the first message at or after the
     /// target time, or at the oldest retained message for the origin.
+    ///
+    /// Connects and recreates the consumer here, so a `Rewound` answer means
+    /// the consumer has moved; a failure returns `Err` and leaves the seek
+    /// queued.
     async fn seek(&mut self, target: &SeekTarget) -> Result<SeekOutcome, SaciError> {
         if matches!(self.cfg.mode, SourceMode::Core(_)) {
             return Ok(SeekOutcome::Unsupported("core NATS keeps no history"));
@@ -815,8 +816,9 @@ impl Source for NatsSource {
                 "{WHAT}: seek must run before the first poll"
             )));
         }
-        let position = describe_policy(&rewind_policy(target)?);
-        self.rewind = Some(target.clone());
+        let policy = rewind_policy(target)?;
+        let position = describe_policy(&policy);
+        self.start(Some(policy)).await?;
         Ok(SeekOutcome::Rewound { position })
     }
 
@@ -926,6 +928,30 @@ fn rewind_policy(target: &SeekTarget) -> Result<DeliverPolicy, SaciError> {
     }
 }
 
+/// Delete the consumer `name` on `stream` so it can be created again at
+/// another deliver policy. A consumer that does not exist is already gone.
+async fn delete_consumer(
+    stream: &async_nats::jetstream::stream::Stream,
+    name: &str,
+    stream_name: &str,
+) -> Result<(), SaciError> {
+    match stream.delete_consumer(name).await {
+        Ok(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ConsumerErrorKind::JetStream(err)
+                    if err.error_code() == ErrorCode::CONSUMER_NOT_FOUND
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(SaciError::generic(format!(
+            "{WHAT}: cannot reset consumer '{name}' on stream '{stream_name}': {e}"
+        ))),
+    }
+}
+
 /// What a rewind to `policy` resumes at, for the seek's report.
 fn describe_policy(policy: &DeliverPolicy) -> String {
     match policy {
@@ -971,5 +997,72 @@ mod tests {
             rewind_policy(&target(5, Some(vec![1, 2, 3]))).is_err(),
             "a token that is not eight bytes is not a sequence"
         );
+    }
+
+    /// A decoder whose every `push` fails the way an encrypted codec does
+    /// while its key provider is down.
+    struct KeyDownDecoder;
+
+    impl crate::codec::MessageDecoder for KeyDownDecoder {
+        fn push(&mut self, _payload: &[u8]) -> Result<(), SaciError> {
+            Err(SaciError::store("key provider is down"))
+        }
+
+        fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            Ok(None)
+        }
+    }
+
+    struct KeyDownCodec;
+
+    impl Codec for KeyDownCodec {
+        fn format(&self) -> &'static str {
+            "key-down"
+        }
+
+        fn open_message_decoder(
+            &self,
+            _schema: Arc<Schema>,
+        ) -> Result<Box<dyn crate::codec::MessageDecoder>, SaciError> {
+            Ok(Box::new(KeyDownDecoder))
+        }
+
+        fn message_shape(&self) -> Option<crate::codec::MessageShape> {
+            Some(crate::codec::MessageShape::PerRow)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retryable_decode_error_blames_no_message_and_is_not_a_corrupt_record() {
+        let raw = "connection {\n    servers \"nats://localhost:4222\"\n}\n\
+                   mode kind=\"jetstream\" stream=\"ORDERS\" {\n    max_decode_attempts 1\n}\n";
+        let cfg = <NatsSourceConfig as serde::Deserialize>::deserialize(
+            crate::connector::from_kdl_str(raw).expect("kdl"),
+        )
+        .expect("a nats source config");
+        let schema = Arc::new(Schema::new(vec![arrow_schema::Field::new(
+            "v",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let mut source =
+            NatsSource::new(cfg, schema, Arc::new(KeyDownCodec)).expect("a source builds");
+        source.set_skip_corrupt(true);
+        let window = vec![Received {
+            origin: Origin::Sequence(7),
+            payload: Bytes::from_static(b"sealed"),
+            ack: None,
+            delivered: 5,
+        }];
+
+        let failure = source
+            .decode_window(&window)
+            .expect_err("the key provider is down");
+        assert!(failure.index.is_none(), "no message is to blame");
+        assert!(failure.error.is_retryable(), "got: {}", failure.error);
+        assert!(source.corrupt.lock().expect("lock").is_empty());
+
+        let err = source.retire_exhausted(window, failure).await;
+        assert!(err.is_retryable(), "the window is redelivered, got: {err}");
     }
 }

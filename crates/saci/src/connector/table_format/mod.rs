@@ -47,6 +47,7 @@ mod tests;
 
 pub use delta_dv::DeletionVectorDescriptor;
 pub use merge::merge_batches;
+use stats::FileStatsBuilder;
 pub use stats::compute_file_stats;
 pub use storage::LocalTableStorage;
 #[cfg(feature = "connector-s3")]
@@ -127,7 +128,7 @@ impl TableFormatSourceConfig {
     /// # Errors
     ///
     /// Returns [`SaciError::Configuration`] for a non-Parquet `codec_format`, or
-    /// an Iceberg table read with `compression`.
+    /// an outer `compression`.
     pub fn validate_for_source(
         &self,
         what: &str,
@@ -141,8 +142,11 @@ impl TableFormatSourceConfig {
                 self.kind.name()
             )));
         }
-        if self.kind == TableFormatKind::Iceberg {
-            iceberg::validate_source(what, compression)?;
+        if compression != FileCompression::None {
+            return Err(SaciError::configuration(format!(
+                "{what}: table_format kind=\"{}\" data files are plain Parquet; remove 'compression'",
+                self.kind.name()
+            )));
         }
         Ok(())
     }
@@ -171,7 +175,8 @@ pub struct TableFormatSinkConfig {
     /// compacted file is packed up to it (default 128 MiB).
     #[serde(default = "default_compact_target_bytes")]
     pub compact_target_bytes: usize,
-    /// Maximum optimistic-concurrency commit retries on version conflict (default `10`).
+    /// Retries after the first commit attempt when another writer takes the
+    /// version (default `10`; `0` tries once).
     #[serde(default = "default_max_commit_retries")]
     pub max_commit_retries: usize,
 }
@@ -207,7 +212,8 @@ impl TableFormatSinkConfig {
 
     /// [`validate`](Self::validate), then refuse what the table format cannot
     /// write: a data file format other than Parquet, an outer `compression`, a
-    /// schema or partition column it cannot represent.
+    /// schema or partition column it cannot represent, a merge key missing from
+    /// the schema, and a merge whose keys leave out a `partition_by` column.
     ///
     /// # Errors
     ///
@@ -231,6 +237,21 @@ impl TableFormatSinkConfig {
         if compression_active {
             return Err(SaciError::configuration(format!(
                 "{what}: table_format kind=\"{kind}\" data files are plain Parquet; remove 'compression' (Parquet's own codec option compresses inside the file)"
+            )));
+        }
+        for key in &self.merge_keys {
+            if schema.field_with_name(key).is_err() {
+                return Err(SaciError::configuration(format!(
+                    "{what}: table_format: merge_keys column '{key}' is not in the sink schema"
+                )));
+            }
+        }
+        // A merge looks for a key only in the incoming row's own partition.
+        if self.write_mode == TableWriteMode::Merge
+            && let Some(column) = partition_by.iter().find(|c| !self.merge_keys.contains(c))
+        {
+            return Err(SaciError::configuration(format!(
+                "{what}: table_format: write_mode \"merge\" needs every partition_by column in merge_keys; '{column}' is missing"
             )));
         }
         match self.kind {
@@ -865,9 +886,17 @@ pub(crate) async fn commit_table_write(
         suffix,
         plan,
     };
-    let retries = cfg.max_commit_retries.max(1);
+    // The partitions an overwrite replaces, written as a snapshot load writes them.
+    let written = match cfg.write_mode {
+        TableWriteMode::Overwrite => added_entries
+            .iter()
+            .map(|e| table_partition_values(plan, &e.partition_values))
+            .collect::<Result<HashSet<_>, _>>()?,
+        TableWriteMode::Append | TableWriteMode::Merge => HashSet::new(),
+    };
+    let attempts = cfg.max_commit_retries + 1;
     let mut landed = None;
-    for attempt in 0..retries {
+    for attempt in 0..attempts {
         let scope = match scope_needs {
             0 => LoadScope::Header,
             1 => LoadScope::Files(None),
@@ -889,8 +918,6 @@ pub(crate) async fn commit_table_write(
         let (removed, added): (&[DataFileEntry], &[DataFileEntry]) = match cfg.write_mode {
             TableWriteMode::Append => (&[], &added_entries),
             TableWriteMode::Overwrite => {
-                let written: HashSet<&BTreeMap<String, Option<String>>> =
-                    added_entries.iter().map(|e| &e.partition_values).collect();
                 overwritten = snapshot
                     .files
                     .iter()
@@ -934,9 +961,9 @@ pub(crate) async fn commit_table_write(
             landed = Some(version);
             break;
         }
-        if attempt + 1 == retries {
+        if attempt + 1 == attempts {
             return Err(SaciError::generic(format!(
-                "table_format: optimistic commit failed after {retries} concurrent retries"
+                "table_format: optimistic commit failed after {attempts} attempts; another writer took the version each time"
             )));
         }
         // Another writer won the version: the next attempt replays after it.
@@ -960,6 +987,20 @@ pub(crate) async fn commit_table_write(
         }
     }
     Ok(version)
+}
+
+/// `parts` as a snapshot load writes partition values, so a sink's values
+/// compare equal to the table's. An Iceberg load writes a timestamp in
+/// Iceberg's text form where a sink writes it as Arrow displays it; a Delta
+/// load keeps the text a writer gave.
+fn table_partition_values(
+    plan: Option<&iceberg::WritePlan>,
+    parts: &BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Option<String>>, SaciError> {
+    match plan {
+        Some(p) => p.canonical_partition_values(parts),
+        None => Ok(parts.clone()),
+    }
 }
 
 fn log_maintenance_failure(error: &SaciError) {
@@ -1009,10 +1050,11 @@ async fn merge_files(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let incoming = merge::prepare_incoming(&aligned, rw.schema, &cfg.merge_keys)?;
+        let table_parts = table_partition_values(rw.plan, parts)?;
         for file in snapshot
             .files
             .iter()
-            .filter(|f| &f.partition_values == parts)
+            .filter(|f| f.partition_values == table_parts)
         {
             let plan = file_read_plan(rw.storage, snapshot, file).await?;
             let existing = decode_table_file(
@@ -1077,7 +1119,8 @@ fn compaction_bins(
 
 /// Compact the table's small files when a partition has `compact_min_files` of
 /// them. Each bin is rewritten one input file at a time into a single output,
-/// committed with `dataChange=false`.
+/// committed with `dataChange=false`; only one input file's decoded batches are
+/// held at a time.
 async fn maybe_compact_table(
     rw: &Rewrite<'_>,
     cfg: &TableFormatSinkConfig,
@@ -1085,6 +1128,19 @@ async fn maybe_compact_table(
 ) -> Result<Option<u64>, SaciError> {
     let Some(min_files) = cfg.compact_min_files else {
         return Ok(None);
+    };
+    // The commit before this one may have created the table or changed its
+    // schema, so an Iceberg sink's field ids are resolved again against the
+    // table as committed.
+    let fresh_plan = match rw.plan {
+        Some(_) => Some(
+            iceberg::resolve_write_plan(rw.storage, rw.schema, rw.partition_columns, true).await?,
+        ),
+        None => None,
+    };
+    let rw = &Rewrite {
+        plan: fresh_plan.as_ref(),
+        ..*rw
     };
     let snapshot = match cache.take() {
         Some(s) => s,
@@ -1123,7 +1179,7 @@ async fn maybe_compact_table(
             &format!("compact-{}{}", unique_token(), rw.suffix),
         );
         let mut writer: Option<TableFileWriter> = None;
-        let mut batches_for_stats: Vec<RecordBatch> = Vec::new();
+        let mut stats = FileStatsBuilder::new(parts.clone());
         for file in bin {
             let plan = file_read_plan(rw.storage, &snapshot, file).await?;
             let decoded = decode_table_file(
@@ -1162,10 +1218,8 @@ async fn maybe_compact_table(
             };
             for b in &prepared {
                 w.write(b)?;
+                stats.absorb(b);
             }
-            // Statistics need only the first batch's schema and every batch's
-            // values; keep the batches (cheap `Arc` clones), not their bytes.
-            batches_for_stats.extend(prepared);
             writer = Some(w);
             removed.push((*file).clone());
         }
@@ -1173,12 +1227,7 @@ async fn maybe_compact_table(
             let compression = rw.compression;
             let hint = rel.clone();
             let bytes = blocking(move || w.finish(compression, &hint)).await?;
-            let entry = compute_file_stats(
-                &batches_for_stats,
-                rel.clone(),
-                bytes.len() as u64,
-                parts.clone(),
-            );
+            let entry = stats.finish(rel.clone(), bytes.len() as u64);
             rw.storage.put_bytes(&rel, bytes).await?;
             added.push(entry);
         }

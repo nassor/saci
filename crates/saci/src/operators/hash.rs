@@ -36,6 +36,10 @@ pub(crate) fn common_join_key_type(left: &DataType, right: &DataType) -> Option<
         return Some(left.clone());
     }
     let is_text = |dt: &DataType| {
+        let dt = match dt {
+            DataType::Dictionary(_, v) => v.as_ref(),
+            other => other,
+        };
         matches!(
             dt,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -57,7 +61,9 @@ pub(crate) fn common_join_key_type(left: &DataType, right: &DataType) -> Option<
 /// never collides with `("a", "bc")`. A U+0000 inside a value is written as
 /// `\0\x03`, which no separator or marker is followed by, so a value holding
 /// the separator bytes cannot impersonate a longer key either. A Float
-/// column's `-0.0` keys as `0.0`, since the two compare equal.
+/// column's `-0.0` keys as `0.0`: grouping, `DISTINCT`, joins and
+/// `COUNT(DISTINCT)` treat `-0.0` as `0.0`; `=` follows Arrow's total order
+/// and keeps them apart.
 pub(crate) fn for_each_row_key(
     cols: &[&ArrayRef],
     on_row: impl FnMut(usize, &str),

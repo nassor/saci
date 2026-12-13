@@ -236,13 +236,29 @@ Invoke-RestMethod -Method Post http://localhost:8080/api/reload
 ```
 
 If the request body is empty (or omitted), the service re-reads the `--config`
-file it started with. A non-empty `POST /api/reload` (or `POST /api/service/reload`)
-body is parsed as replacement KDL text. Unchanged workflows keep running
-uninterrupted.
+file it started with. Unchanged workflows keep running uninterrupted.
+
+A non-empty `POST /api/reload` (or `POST /api/service/reload`) body is parsed as
+replacement KDL text, which lets any client that reaches the port run its own
+configuration. It is off by default and answers `403`; `saci-service reload
+--file` prints that answer. Turn it on in the config the service starts with:
+
+```kdl,name=Accept a configuration in the reload body
+http bind="0.0.0.0:8080" {
+    reload_body #true
+}
+```
+
+The key is read once at startup; a reload that changes it does not change it.
 
 Every new or changed workflow is built before any running workflow is stopped,
 for an API reload and for `SIGHUP` alike. A bad config or a failing build
-returns `400 Bad Request` and leaves running workflows untouched.
+returns `400 Bad Request` and leaves running workflows untouched. A changed
+`store` block is refused the same way: the state file is opened once, so
+restart the service to apply it. Once the new definitions are swapped in, a
+later step that fails (a removed workflow that does not drain, a workflow that
+does not confirm its swap) answers `500` with `reload applied with errors:`; the
+new configuration is the current one.
 
 A changed workflow that holds an exclusive resource cannot be built beside its
 running instance. The exclusive resources are a `channel`, a listening `tcp`,
@@ -262,7 +278,8 @@ build runs. Reload twice.
 Run a parameterized ad-hoc backfill (`RunMode::Once`) for any declared workflow
 while the live workflow keeps running, substituting `${start_date}`, `${end_date}`,
 and arbitrary `${KEY}` variables into source, codec, sink, operator, and
-processor configs. The backfill is a second instance: it has no dead letter
+processor configs. The request has no server timeout: it answers when the
+backfill completes. The backfill is a second instance: it has no dead letter
 queue, emits no lineage events, reports its metrics under `backfill/<id>` and
 `<node>#backfill`, and keeps its processor state apart from the live workflow's.
 
@@ -287,6 +304,14 @@ Windows (PowerShell):
 saci-service backfill orders --start 2026-01-01 --end 2026-01-31 --time-field event_ts --param ENV=backfill
 ```
 
+The parameters are substituted into the config file the service started from
+(`--config`; for an embedded service, `ServeOptions::config_path`). A service
+started without one runs the backfill from the live definition and ignores
+them. The live config is parsed without the parameters, so a placeholder a
+backfill fills needs a default (`${start_date:-2026-01-01}`) or a `variables`
+entry. A parameter value is inserted as written: a `"` or `\` in it is escaped
+for the quoted string it lands in, and a `${..}` in it is not expanded.
+
 When `--start` or `--end` is given alongside `--time-field` (or inherited from a
 downstream processor's `window.time_field`), SACI wraps matching sources in a
 `TimeWindowSource` that retains records inside `[start_date, end_date]` inclusive.
@@ -303,6 +328,12 @@ per-source block.
 A source or sink whose connector holds an exclusive resource must differ from
 the live node in at least one parameter, for example `path "out_${RUN}.csv"`
 with `--param RUN=january`. Otherwise the request answers `409` naming the node.
+A source must not share the live source's external read position either: the
+same `kafka` `group_id` (absent is `saci`) on the same `topic`, the same `nats`
+`durable_name` or `consumer_name`, the same `name` and `offset_table` on a
+`postgresql`, `mariadb`, `turso` or `clickhouse` source, or the same `file`
+`state_path`. Give the backfill its own through a param, for example
+`group_id "orders-${RUN}"`; otherwise the answer is `409`.
 One backfill runs per workflow at a time. Stopping, pausing or reloading the
 workflow does not stop its backfill; a service shutdown or removing the workflow
 does.
@@ -321,8 +352,9 @@ saci-service cursor reset orders --to 2026-01-15T00:00:00Z
 
 The same operations are exposed on `GET /api/workflows/{id}/cursors` and
 `POST /api/workflows/{id}/cursors/reset` (accepting `source`, `timestamp`,
-`to_unix_ms`, `items_processed`, and `reset_priors`). `--items-processed N`
-restores the newest checkpoint whose per-source count is at most N. `--source`
+`to_unix_ms`, `items_processed`, and `reset_priors`); a reset has no server
+timeout. `--items-processed N` restores the newest checkpoint whose per-source
+count is at most N, and sets the cursor to N when no checkpoint matches. `--source`
 limits the reset to one source, and `--keep-priors` leaves processor state alone.
 
 A cursor reset stops the runner, applies the reset, then restarts it, from
@@ -350,7 +382,7 @@ Which connectors rewind:
 | `mariadb` `polling`, `cdc_trigger`, `cdc_binlog` | yes | rewrites the stored offset or binlog position |
 | `turso` `polling`, `cdc` | yes | rewrites the offset row |
 | `clickhouse` `polling` | until restart | moves the in-memory cursor, so a process restart returns to `initial` |
-| `file` with `watch` and `state_path` | yes | forgets the files modified at or after the target, so they are read again |
+| `file` with `watch` and `state_path` | yes | forgets the files read at or after the target, so they are read again |
 | every other source | no | reports `unsupported` |
 
 A rewind cannot re-read what the source has already deleted. A `cdc_trigger`
@@ -371,8 +403,10 @@ rebuild, and an injected runtime is shared across rebuilds.
 | `200` | The transition settled, and the body is the resulting status |
 | `202` | Accepted, still in progress after 5 seconds; poll `GET /api/workflows` |
 | `400` | Invalid backfill, cursor reset, or reload request; running workflows stay intact |
+| `403` | A reload carried a config body and `http { reload_body #true }` is not set |
 | `404` | No workflow with that id, or the control plane is not mounted |
 | `409` | The verb is illegal from the current state. For a backfill, one is already running or a node would share an exclusive resource with the live workflow; for a cursor reset, one is already in progress. For `/api/service/`, that no workflow at all accepted it |
+| `500` | A reload was applied, but a later step of it failed; the body names it |
 | `503` | The workflow's supervisor is gone, which a completed workflow leaves behind, or a backfill was interrupted by shutdown |
 
 A verb that is already satisfied is `200` with the status unchanged: `pause` on
@@ -403,5 +437,5 @@ http bind="0.0.0.0:8080" control=#false
 ```
 
 `control=#false` drops the routes from the router, so they answer `404` rather
-than a refusal. Cluster mode never mounts them: it declares exactly one
-workflow, and stopping that is stopping the node.
+than a refusal. A cluster node never mounts them: stopping a workflow there is
+stopping the node.

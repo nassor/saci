@@ -484,7 +484,8 @@ impl DataQualitySystem {
     }
 
     /// Also write quarantined rows into `component` in [`Dataset`] (useful for
-    /// unlabelled multi-sink fan-out).
+    /// unlabelled multi-sink fan-out). Nothing is written under
+    /// [`QualityFailureAction::Drop`].
     #[must_use]
     pub fn quarantine_into(mut self, component: &str) -> Self {
         self.quarantine_component = Some(intern_component_name(component));
@@ -592,17 +593,27 @@ impl DataQualitySystem {
         // The index of the first rule each row violates, `u32::MAX` for none,
         // and each rule's reason, built once.
         let mut first_rule = vec![u32::MAX; n];
-        let mut reasons: Vec<String> = Vec::with_capacity(self.rules.len());
+        let mut reasons: Vec<String> = vec![String::new(); self.rules.len()];
 
+        // `Unique` rules run last and only over rows every other rule passed,
+        // so a stateful one never remembers the key of a quarantined row.
         let mut state_opt = state;
-        for (rule_idx, (rule, compiled)) in self.rules.iter().zip(self.compiled.iter()).enumerate()
-        {
-            let state_ref = state_opt.as_deref_mut();
-            let (pass_mask, reason_msg) = evaluate_rule(rule, compiled, batch, state_ref)?;
-            reasons.push(reason_msg);
-            for (row, passed) in pass_mask.iter().enumerate() {
-                if !passed && first_rule[row] == u32::MAX {
-                    first_rule[row] = rule_idx as u32;
+        for unique_pass in [false, true] {
+            for (rule_idx, (rule, compiled)) in
+                self.rules.iter().zip(self.compiled.iter()).enumerate()
+            {
+                if matches!(rule, QualityRule::Unique { .. }) != unique_pass {
+                    continue;
+                }
+                let active: Vec<bool> = first_rule.iter().map(|&r| r == u32::MAX).collect();
+                let state_ref = state_opt.as_deref_mut();
+                let (pass_mask, reason_msg) =
+                    evaluate_rule(rule, compiled, batch, &active, state_ref)?;
+                reasons[rule_idx] = reason_msg;
+                for (row, passed) in pass_mask.iter().enumerate() {
+                    if !passed && first_rule[row] == u32::MAX {
+                        first_rule[row] = rule_idx as u32;
+                    }
                 }
             }
         }
@@ -685,7 +696,9 @@ impl DataQualitySystem {
 
         data.put_batch_named(self.target_component, split.valid.clone())?;
 
-        if let Some(q_comp) = self.quarantine_component {
+        if let Some(q_comp) = self.quarantine_component
+            && self.on_violation != QualityFailureAction::Drop
+        {
             data.put_batch_named(q_comp, split.quarantine.clone())?;
         }
 
@@ -810,6 +823,7 @@ fn evaluate_rule(
     rule: &QualityRule,
     compiled: &CompiledRule,
     batch: &RecordBatch,
+    active: &[bool],
     state: Option<&mut DataQualityState>,
 ) -> SaciResult<(Vec<bool>, String)> {
     let n = batch.num_rows();
@@ -949,21 +963,28 @@ fn evaluate_rule(
                 })
                 .collect::<SaciResult<Vec<_>>>()?;
             let row_keys = intern_row_keys(&key_cols, None)?;
-            let mask: Vec<bool> = match (*stateful, state) {
-                (true, Some(st)) => row_keys
-                    .ids
-                    .iter()
-                    .map(|&id| st.insert_bounded(name, &row_keys.keys[id as usize], *max_keys))
-                    .collect(),
-                _ => {
-                    let mut seen = vec![false; row_keys.keys.len()];
-                    row_keys
-                        .ids
-                        .iter()
-                        .map(|&id| !std::mem::replace(&mut seen[id as usize], true))
-                        .collect()
-                }
-            };
+            // Rows another rule already failed pass here and record no key. A key
+            // seen earlier in this batch is a duplicate even if `max_keys`
+            // evicted it from the state meanwhile.
+            let mut seen = vec![false; row_keys.keys.len()];
+            let mut state = if *stateful { state } else { None };
+            let mask: Vec<bool> = row_keys
+                .ids
+                .iter()
+                .zip(active)
+                .map(|(&id, &active)| {
+                    if !active {
+                        return true;
+                    }
+                    let first = !std::mem::replace(&mut seen[id as usize], true);
+                    match state.as_deref_mut() {
+                        Some(st) => {
+                            first && st.insert_bounded(name, &row_keys.keys[id as usize], *max_keys)
+                        }
+                        None => first,
+                    }
+                })
+                .collect();
             Ok((mask, format!("duplicate key on ({})", columns.join(", "))))
         }
         QualityRule::Check { name, expr } => {
@@ -1281,6 +1302,98 @@ mod tests {
             .evaluate_batch(&batch.slice(0, 2), Some(&mut state))
             .unwrap_err();
         assert!(err.message().contains("failed for 2 row(s)"), "got: {err}");
+    }
+
+    #[test]
+    fn a_stateful_unique_rule_ignores_rows_another_rule_quarantines() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("email", DataType::Utf8, true),
+        ]));
+        let row = |email: Option<&str>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![5])) as ArrayRef,
+                    Arc::new(StringArray::from(vec![email])) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let sys = DataQualitySystem::new(
+            "Order",
+            vec![
+                QualityRule::NotNull {
+                    name: "email".to_string(),
+                    column: "email".to_string(),
+                },
+                QualityRule::Unique {
+                    name: "u".to_string(),
+                    columns: vec!["id".to_string()],
+                    stateful: true,
+                    max_keys: None,
+                },
+            ],
+        )
+        .unwrap();
+        let mut state = DataQualityState::default();
+        let first = sys.evaluate_batch(&row(None), Some(&mut state)).unwrap();
+        assert_eq!(first.quarantine.num_rows(), 1);
+        let second = sys
+            .evaluate_batch(&row(Some("x")), Some(&mut state))
+            .unwrap();
+        assert_eq!(second.valid.num_rows(), 1);
+    }
+
+    #[test]
+    fn a_duplicate_inside_one_batch_is_caught_past_max_keys() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 1])) as ArrayRef],
+        )
+        .unwrap();
+        let sys = DataQualitySystem::new(
+            "Order",
+            vec![QualityRule::Unique {
+                name: "u".to_string(),
+                columns: vec!["id".to_string()],
+                stateful: true,
+                max_keys: Some(2),
+            }],
+        )
+        .unwrap();
+        let mut state = DataQualityState::default();
+        let split = sys.evaluate_batch(&batch, Some(&mut state)).unwrap();
+        assert_eq!(split.valid.num_rows(), 3);
+        assert_eq!(split.quarantine.num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn drop_action_writes_nothing_to_quarantine_into() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef],
+        )
+        .unwrap();
+        let sys = DataQualitySystem::new(
+            "Order",
+            vec![QualityRule::NotNull {
+                name: "id".to_string(),
+                column: "id".to_string(),
+            }],
+        )
+        .unwrap()
+        .on_violation(QualityFailureAction::Drop)
+        .quarantine_into("Bad");
+        let mut ds = Dataset::new();
+        ds.register_schema("Order", schema.clone()).unwrap();
+        ds.register_schema("Bad", schema).unwrap();
+        ds.set_batch_named("Order", batch).unwrap();
+        sys.run(&mut ds).await.unwrap();
+        assert_eq!(ds.batch_named("Order").unwrap().num_rows(), 1);
+        assert!(!ds.batch_named("Bad").is_ok_and(|b| b.num_rows() > 0));
     }
 
     #[test]

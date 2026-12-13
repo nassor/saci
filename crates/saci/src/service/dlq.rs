@@ -9,9 +9,10 @@
 //!
 //! ## What is captured
 //!
-//! Sink write failures, and nothing else. A processor error is not a dead
-//! letter: the batch it failed on came from upstream and is still upstream's,
-//! so replaying it would run the processor twice on data it never accepted.
+//! Sink write failures and, with `on_corrupt="dlq"`, corrupt source records,
+//! and nothing else. A processor error is not a dead letter: the batch it
+//! failed on came from upstream and is still upstream's, so replaying it would
+//! run the processor twice on data it never accepted.
 //!
 //! ## The envelope
 //!
@@ -620,6 +621,28 @@ pub(crate) struct ReplayCtx<'a> {
     pub(crate) stats: &'a mut WorkflowStats,
     /// Shutdown, which ends a drain like an error does.
     pub(crate) cancel: &'a CancellationToken,
+}
+
+/// Log the corrupt records a source isolated when its `on_corrupt` is `drop`,
+/// which is all that remains of them. Any other policy logs nothing here.
+pub(crate) fn warn_dropped_corrupt(
+    policy: crate::service::config::CorruptRecordPolicy,
+    workflow: &str,
+    source: &str,
+    records: &[crate::io::CorruptRecord],
+) {
+    if records.is_empty() || policy != crate::service::config::CorruptRecordPolicy::Drop {
+        return;
+    }
+    #[cfg(feature = "tracing")]
+    tracing::warn!(
+        workflow,
+        source,
+        count = records.len(),
+        "corrupt records dropped"
+    );
+    #[cfg(not(feature = "tracing"))]
+    let _ = (workflow, source);
 }
 
 /// One workflow's dead letter queue, owned by its runner.
@@ -2183,6 +2206,43 @@ mod tests {
     #[cfg(feature = "connector-redb")]
     async fn record_one(queue: &mut DeadLetterQueue, stats: &mut WorkflowStats) {
         record_batch(queue, stats, &payload_batch()).await;
+    }
+
+    #[cfg(feature = "connector-redb")]
+    #[tokio::test]
+    async fn dlq_recorded_emits_alert() {
+        let (alerts, received) = crate::service::alert::capturing_dispatcher().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = Arc::new(DlqShared::new("orders", &DlqBlock::default()));
+        let (queue, mut stats) = redb_queue(dir.path(), &shared, DlqBlock::default());
+        let mut queue = queue.with_alerts(alerts.clone());
+
+        record_one(&mut queue, &mut stats).await;
+
+        assert!(alerts.flush(std::time::Duration::from_secs(5)).await);
+        let bodies = received.lock().expect("receiver lock");
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["event"], "dlq_recorded");
+        assert_eq!(bodies[0]["node"], "out");
+    }
+
+    #[cfg(feature = "connector-redb")]
+    #[tokio::test]
+    async fn dlq_lost_emits_alert() {
+        let (alerts, received) = crate::service::alert::capturing_dispatcher().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = Arc::new(DlqShared::new("orders", &DlqBlock::default()));
+        let (queue, mut stats) = redb_queue(dir.path(), &shared, DlqBlock::default());
+        let mut queue = queue.with_alerts(alerts.clone());
+        queue.sink = Some(Box::new(TestSink::refusing()));
+
+        record_one(&mut queue, &mut stats).await;
+
+        assert!(alerts.flush(std::time::Duration::from_secs(5)).await);
+        let bodies = received.lock().expect("receiver lock");
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["event"], "dlq_lost");
+        assert_eq!(bodies[0]["node"], "out");
     }
 
     /// A letter whose payload no longer decodes against its sink's schema is

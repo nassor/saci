@@ -114,7 +114,8 @@ workflow "windowing" {
     // Each processor writes to its own table. The tables come from
     // schema.sql, which compose runs on first initialisation; the `postgresql` sink
     // never issues CREATE TABLE. upsert on (window_id, symbol) keeps a
-    // re-run or a late re-fire idempotent.
+    // re-run idempotent. A late re-fire carries only the late rows, so the
+    // upsert replaces the stored row with that partial aggregate.
 
     sink "wasm_totals" connector="postgresql" component="WindowTotal" {
         config {

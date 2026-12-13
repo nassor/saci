@@ -14,7 +14,8 @@
 //! # Source modes
 //!
 //! - `kind="push"` (the default): a listener. `bind` defaults to `127.0.0.1:4318`,
-//!   the standard OTLP/HTTP port, and `path` to `/v1/metrics`. The top-level
+//!   the standard OTLP/HTTP port, and `path` to the signal's standard path:
+//!   `/v1/metrics`, `/v1/logs` or `/v1/traces`. The top-level
 //!   `bind`, `path`, `auth`, `buffer` and `max_body_bytes` keys are the
 //!   shorthand for this mode, so a config that needs nothing else declares no
 //!   `mode` block at all.
@@ -25,16 +26,23 @@
 //!
 //! # Rows
 //!
-//! `schema` describes the Arrow view: one row per OTLP data point, under the
-//! ten canonical columns or under the `field` entries a config declares.
-//! `schema::metrics_schema` is the canonical one, and `schema` documents how a
-//! declared schema is filled, which attribute keys are reserved, and what the
-//! view does not carry.
+//! Each signal has its own Arrow view, under its canonical columns or under
+//! the `field` entries a config declares:
+//!
+//! - metrics: one row per data point, the ten columns of
+//!   `schema::metrics_schema`. `schema` documents how a declared schema is
+//!   filled, which attribute keys are reserved, and what the view does not
+//!   carry.
+//! - logs: one row per log record, the fourteen columns of
+//!   `logs::logs_schema`.
+//! - traces: one row per span, the seventeen columns of
+//!   `traces::traces_schema`.
 //!
 //! # Sink exports
 //!
-//! A `url` naming only a base gains the standard `/v1/metrics` path, so both
-//! `http://collector:4318` and `http://collector:4318/v1/metrics` work.
+//! A `url` that already ends in the signal's standard path (`/v1/metrics`,
+//! `/v1/logs` or `/v1/traces`) is kept; any other url gets it appended, so
+//! both `http://collector:4318` and `http://collector:4318/v1/metrics` work.
 //! `encoding` picks the body, `metric_name` names a batch with no name column,
 //! `service_name` becomes the `service.name` resource attribute, and
 //! `batch_rows` caps how many rows one export carries.

@@ -902,7 +902,7 @@ workflow "base" {{
     link from="base_in" to="base_out"
 }}
 
-http bind="127.0.0.1:0" control=#true
+http bind="127.0.0.1:0" control=#true reload_body=#true
 observability log_level="warn" {{
     inspector enabled=#true
 }}
@@ -967,7 +967,7 @@ workflow "broken" {{
     link from="b_in" to="b_out"
 }}
 
-http bind="127.0.0.1:0" control=#true
+http bind="127.0.0.1:0" control=#true reload_body=#true
 observability log_level="warn" {{
     inspector enabled=#true
 }}
@@ -1033,7 +1033,7 @@ workflow "with_dlq" {{
     link from="d_in" to="d_out"
 }}
 
-http bind="127.0.0.1:0" control=#true
+http bind="127.0.0.1:0" control=#true reload_body=#true
 observability log_level="warn" {{
     inspector enabled=#true
 }}
@@ -1133,7 +1133,7 @@ workflow "legacy" {{
     link from="legacy_in" to="legacy_out"
 }}
 
-http bind="127.0.0.1:0" control=#true
+http bind="127.0.0.1:0" control=#true reload_body=#true
 observability log_level="warn" {{
     inspector enabled=#true
 }}
@@ -1217,7 +1217,7 @@ workflow "added_wf" {{
     link from="added_in" to="added_out"
 }}
 
-http bind="127.0.0.1:0" control=#true
+http bind="127.0.0.1:0" control=#true reload_body=#true
 observability log_level="warn" {{
     inspector enabled=#true
 }}
@@ -1363,7 +1363,7 @@ workflow "base" {{
     link from="base_in" to="base_out"
 }}
 
-http bind="127.0.0.1:0" control=#{control}
+http bind="127.0.0.1:0" control=#{control} reload_body=#true
 observability log_level="warn"
 "#
     )
@@ -1461,6 +1461,52 @@ async fn reload_with_a_broken_changed_workflow_keeps_it_running() {
         "the broken definition was not adopted as the current one"
     );
     wait_running(&client, &service, "base", 3).await;
+
+    service.terminate();
+    service.wait_exit(SHUTDOWN_BUDGET);
+}
+
+/// The state client is opened once on the store file, so a reload that changes the `store`
+/// block is refused before anything stops.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+#[tokio::test]
+async fn reload_with_a_changed_store_block_is_refused() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let d = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(dir.path().join("orders.csv"), "id,total\n1,10.0\n").expect("write csv");
+    let cfg_path = dir.path().join("service.kdl");
+    std::fs::write(&cfg_path, base_workflow_kdl(&d, "orders.csv", true)).expect("write v1");
+
+    let mut service = Service::spawn(&cfg_path);
+    let health_url = service.url("/health");
+    service
+        .poll_until_200(&health_url, STARTUP_BUDGET)
+        .await
+        .expect("service starts");
+    let client = probe_client();
+    let before = wait_running(&client, &service, "base", 1).await;
+
+    let with_store = format!(
+        "{}\nstore \"redb\" path=\"{d}/state.redb\"\n",
+        base_workflow_kdl(&d, "orders.csv", true)
+    );
+    let refused = control_client()
+        .post(service.url("/api/reload"))
+        .body(with_store)
+        .send()
+        .await
+        .expect("POST reload");
+    assert_eq!(refused.status(), 400);
+    let body = refused.text().await.expect("reload error body");
+    assert!(body.contains("the store block changed"), "{body}");
+    let (state, runs) = workflow_state(&client, &service, "base")
+        .await
+        .expect("workflow state");
+    assert_eq!(
+        (state.as_str(), runs),
+        ("running", before),
+        "nothing stopped"
+    );
 
     service.terminate();
     service.wait_exit(SHUTDOWN_BUDGET);
@@ -1866,4 +1912,87 @@ observability log_level="warn"
             .any(|b| b.contains("workflow_failed") && b.contains("doomed")),
         "the webhook received the workflow_failed event before the process exited: {bodies:?}\n{log}"
     );
+}
+
+/// `on_corrupt="drop"` drops a line the ndjson codec cannot read and delivers
+/// the rest, and the run counts no error.
+#[cfg(all(feature = "connector-file", feature = "codec-ndjson"))]
+#[tokio::test]
+async fn on_corrupt_drop_delivers_the_good_rows_of_a_file() {
+    use saci::service::{ServiceBuilder, ServiceConfig};
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let input = dir.path().join("in.ndjson");
+    let output = dir.path().join("out.ndjson");
+    std::fs::write(&input, "{\"id\":1}\n{\"id\":2}\nnot json\n{\"id\":3}\n").expect("write input");
+    let kdl = format!(
+        r#"
+mode "standalone"
+node id=1 data_dir="{data_dir}"
+run "once"
+workflow "drop" {{
+    codec "ndjson" format="ndjson"
+    source "in" connector="file" component="Row" codec="ndjson" on_corrupt="drop" {{
+        config {{
+            path "{input}"
+            field "id" type="int64" nullable=#false
+        }}
+    }}
+    sink "out" connector="file" component="Row" codec="ndjson" {{
+        config {{
+            path "{output}"
+            field "id" type="int64" nullable=#false
+        }}
+    }}
+    link from="in" to="out"
+}}
+http enabled=#false
+"#,
+        data_dir = text(dir.path()),
+        input = text(&input),
+        output = text(&output),
+    );
+    let config = ServiceConfig::from_kdl(&kdl).expect("config parses");
+    let built = ServiceBuilder::new()
+        .build(&config)
+        .expect("ndjson isolates a corrupt line")
+        .remove(0);
+
+    let stats = built
+        .run(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("the run succeeds");
+
+    assert_eq!(stats.iteration_errors, 0);
+    let written = std::fs::read_to_string(&output).expect("read output");
+    assert_eq!(
+        written.lines().collect::<Vec<_>>(),
+        [r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":3}"#]
+    );
+}
+
+/// `lineage enabled=#false` (the default) leaves `GET /api/lineage` unmounted.
+#[cfg(all(feature = "connector-file", feature = "codec-csv"))]
+#[tokio::test]
+async fn lineage_api_is_not_served_when_lineage_is_disabled() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let config = write_standalone_config(dir.path());
+
+    let mut service = Service::spawn(config.path());
+    let metrics_url = service.url("/metrics");
+    let ready = service
+        .poll_until_body_contains(&metrics_url, &["saci_ready"], STARTUP_BUDGET)
+        .await;
+    let status = probe_client()
+        .get(service.url("/api/lineage"))
+        .send()
+        .await
+        .map(|resp| resp.status());
+
+    service.terminate();
+    service.wait_exit(SHUTDOWN_BUDGET);
+
+    ready.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(status.expect("GET /api/lineage answers").as_u16(), 404);
 }

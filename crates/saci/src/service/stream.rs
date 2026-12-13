@@ -397,6 +397,7 @@ pub(crate) async fn run(
     }
     for (si, mut source, outcome) in futures::future::join_all(priming).await {
         let corrupt = source.drain_corrupt();
+        super::dlq::warn_dropped_corrupt(on_corrupt[si], &workflow_id, &ids[si], &corrupt);
         sources[si] = Some(source);
         if !corrupt.is_empty() && on_corrupt[si] == crate::service::config::CorruptRecordPolicy::Dlq
         {
@@ -574,6 +575,12 @@ pub(crate) async fn run(
             Ok(None) => {
                 if let Some(source) = sources[source_index].as_mut() {
                     let corrupt = source.drain_corrupt();
+                    super::dlq::warn_dropped_corrupt(
+                        on_corrupt[source_index],
+                        &workflow_id,
+                        &ids[source_index],
+                        &corrupt,
+                    );
                     if !corrupt.is_empty()
                         && on_corrupt[source_index]
                             == crate::service::config::CorruptRecordPolicy::Dlq
@@ -598,6 +605,12 @@ pub(crate) async fn run(
             Ok(Some(batch)) => {
                 if let Some(source) = sources[source_index].as_mut() {
                     let corrupt = source.drain_corrupt();
+                    super::dlq::warn_dropped_corrupt(
+                        on_corrupt[source_index],
+                        &workflow_id,
+                        &ids[source_index],
+                        &corrupt,
+                    );
                     if !corrupt.is_empty()
                         && on_corrupt[source_index]
                             == crate::service::config::CorruptRecordPolicy::Dlq
@@ -618,6 +631,12 @@ pub(crate) async fn run(
             Err(_e) => {
                 if let Some(source) = sources[source_index].as_mut() {
                     let corrupt = source.drain_corrupt();
+                    super::dlq::warn_dropped_corrupt(
+                        on_corrupt[source_index],
+                        &workflow_id,
+                        &ids[source_index],
+                        &corrupt,
+                    );
                     if !corrupt.is_empty()
                         && on_corrupt[source_index]
                             == crate::service::config::CorruptRecordPolicy::Dlq

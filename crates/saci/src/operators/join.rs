@@ -75,9 +75,9 @@ pub(crate) fn build_joined_schema(
     right_schema: &Schema,
     kind: JoinKind,
     right_prefix: &str,
-) -> Arc<Schema> {
+) -> SaciResult<Arc<Schema>> {
     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-        return Arc::new(left_schema.clone());
+        return Ok(Arc::new(left_schema.clone()));
     }
     let left_nullable = matches!(kind, JoinKind::Right | JoinKind::Full);
     let right_nullable = matches!(kind, JoinKind::Left | JoinKind::Full);
@@ -95,6 +95,11 @@ pub(crate) fn build_joined_schema(
     }
     for f in right_schema.fields() {
         let mut name = f.name().clone();
+        if right_prefix.is_empty() && seen.contains(&name) {
+            return Err(SaciError::configuration(format!(
+                "join: right column '{name}' collides with a left column and right_prefix is empty"
+            )));
+        }
         while seen.contains(&name) {
             name = format!("{right_prefix}{name}");
         }
@@ -105,7 +110,7 @@ pub(crate) fn build_joined_schema(
             f.is_nullable() || right_nullable,
         ));
     }
-    Arc::new(Schema::new(fields))
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 fn extract_key_arrays<'a>(
@@ -348,12 +353,7 @@ impl JoinSystem {
                 )));
             }
         }
-        Ok(build_joined_schema(
-            left_schema,
-            right_schema,
-            self.kind,
-            &self.right_prefix,
-        ))
+        build_joined_schema(left_schema, right_schema, self.kind, &self.right_prefix)
     }
 
     /// The equi-matched row pairs of `left` and `right`, by ordinal: left rows
@@ -674,12 +674,12 @@ impl IntervalJoinSystem {
             .map_err(|_| {
                 SaciError::field_not_found(self.right_component, &self.right_time_field)
             })?;
-        Ok(build_joined_schema(
+        build_joined_schema(
             left_schema,
             right_schema,
             JoinKind::Inner,
             &self.right_prefix,
-        ))
+        )
     }
 
     fn match_pair(
@@ -1438,7 +1438,7 @@ mod tests {
             Field::new("right_x", DataType::Int64, false),
             Field::new("x", DataType::Int64, false),
         ]);
-        let out = build_joined_schema(&left, &right, JoinKind::Inner, "right_");
+        let out = build_joined_schema(&left, &right, JoinKind::Inner, "right_").unwrap();
         let names: Vec<&str> = out.fields().iter().map(|f| f.name().as_str()).collect();
         let unique: HashSet<&str> = names.iter().copied().collect();
         assert_eq!(
@@ -1549,7 +1549,8 @@ mod tests {
                 .system(ij)
         };
 
-        let out_schema = build_joined_schema(&l_schema, &r_schema, JoinKind::Inner, "right_");
+        let out_schema =
+            build_joined_schema(&l_schema, &r_schema, JoinKind::Inner, "right_").unwrap();
 
         // Pass 1 on pipeline1: out-of-order right row at ts=1050 arrives first (positive lower_bound_ms=10).
         let p1 = build_pipeline();
@@ -1622,7 +1623,8 @@ mod tests {
         };
 
         let out_schema =
-            build_joined_schema(&order_schema(), &cust_schema(), JoinKind::Inner, "right_");
+            build_joined_schema(&order_schema(), &cust_schema(), JoinKind::Inner, "right_")
+                .unwrap();
 
         let p1 = build_pipeline();
         let mut ds1 = Dataset::new();
@@ -1757,7 +1759,8 @@ mod tests {
         ds.register_schema("Customer", cust_schema()).unwrap();
         ds.register_schema(
             "Enriched",
-            build_joined_schema(&order_schema(), &cust_schema(), JoinKind::Inner, "right_"),
+            build_joined_schema(&order_schema(), &cust_schema(), JoinKind::Inner, "right_")
+                .unwrap(),
         )
         .unwrap();
         ds.insert_resource(State::<LookupJoinState>::new(Vec::new()));
@@ -1850,6 +1853,97 @@ mod tests {
                 .rows,
             before
         );
+    }
+    fn interval_sys() -> IntervalJoinSystem {
+        IntervalJoinSystem::new(
+            "Order",
+            "Customer",
+            "Matched",
+            "ts",
+            "ts",
+            vec![JoinKey::new("cust_id", "id")],
+            0,
+            100,
+        )
+        .unwrap()
+    }
+
+    fn interval_ds() -> Dataset {
+        let mut ds = Dataset::new();
+        ds.register_schema("Order", order_schema()).unwrap();
+        ds.register_schema("Customer", cust_schema()).unwrap();
+        ds.insert_resource(State::<IntervalJoinState>::new(Vec::new()));
+        ds
+    }
+
+    fn interval_state(ds: &Dataset) -> IntervalJoinState {
+        ds.get_resource::<State<IntervalJoinState>>().unwrap().rows[0].clone()
+    }
+
+    #[test]
+    fn interval_join_evicts_a_left_row_the_watermark_passed() {
+        let sys = interval_sys();
+        let mut ds = interval_ds();
+        ds.set_batch_named("Order", order_row(1, 10, 1000)).unwrap();
+        ds.set_batch_named("Customer", RecordBatch::new_empty(cust_schema()))
+            .unwrap();
+        sys.run_sync(&mut ds).unwrap().unwrap();
+        assert!(interval_state(&ds).left.is_some());
+        ds.set_batch_named("Order", RecordBatch::new_empty(order_schema()))
+            .unwrap();
+        ds.set_batch_named("Customer", customer_row(10, 5000, "gold"))
+            .unwrap();
+        sys.run_sync(&mut ds).unwrap().unwrap();
+        let state = interval_state(&ds);
+        assert_eq!(state.watermark_ms, 5000);
+        assert!(state.left.is_none(), "{:?}", state.left);
+    }
+
+    #[test]
+    fn interval_join_max_buffered_rows_keeps_the_newest() {
+        let sys = interval_sys().max_buffered_rows(2);
+        let mut ds = interval_ds();
+        ds.set_batch_named("Customer", RecordBatch::new_empty(cust_schema()))
+            .unwrap();
+        for (id, ts) in [(1, 1000), (2, 1001), (3, 1002)] {
+            ds.set_batch_named("Order", order_row(id, 10, ts)).unwrap();
+            ds.set_batch_named("Customer", RecordBatch::new_empty(cust_schema()))
+                .unwrap();
+            sys.run_sync(&mut ds).unwrap().unwrap();
+        }
+        let left = interval_state(&ds).left.expect("left rows buffered");
+        let ids = left
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[2, 3]);
+    }
+
+    #[test]
+    fn an_empty_right_prefix_with_a_colliding_name_is_refused() {
+        let left = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+        let right = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+        let err = build_joined_schema(&left, &right, JoinKind::Inner, "").unwrap_err();
+        assert_eq!(err.category(), "configuration");
+    }
+
+    #[test]
+    fn a_dictionary_text_key_joins_a_plain_text_key() {
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let l_schema = Arc::new(Schema::new(vec![Field::new("k", dict_type, false)]));
+        let r_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let dict: arrow_array::DictionaryArray<arrow_array::types::Int32Type> =
+            vec!["a", "b"].into_iter().collect();
+        let left = RecordBatch::try_new(l_schema, vec![Arc::new(dict) as ArrayRef]).unwrap();
+        let right = RecordBatch::try_new(
+            r_schema,
+            vec![Arc::new(StringArray::from(vec!["a"])) as ArrayRef],
+        )
+        .unwrap();
+        let sys =
+            JoinSystem::new("L", "R", "Out", JoinKind::Inner, vec![JoinKey::same("k")]).unwrap();
+        assert_eq!(sys.join_batches(&left, &right).unwrap().num_rows(), 1);
     }
 }
 

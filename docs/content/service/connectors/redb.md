@@ -267,4 +267,4 @@ An unrecognised key inside `config` is rejected by name on both halves.
 ## Next
 
 - [csv](@/service/formats/csv.md), the format this page declares.
-- [Sources and sinks](@/service/connectors/_index.md), the other nine transports.
+- [Sources and sinks](@/service/connectors/_index.md), the other connectors.

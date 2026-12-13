@@ -321,9 +321,10 @@ pub struct ClusterConfig {
     /// listed, both addresses must be the same socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
-    /// On the leader, re-shard window accumulators to the voter count after
-    /// each membership change (defaults to `true`). With it off, run
-    /// `cluster rebalance` by hand.
+    /// On the leader, re-shard window accumulators to the voter count when
+    /// the voter count differs from the width of the last rebalance, so once
+    /// at startup on a cluster that has never rebalanced (defaults to
+    /// `true`). With it off, run `cluster rebalance` by hand.
     #[serde(
         default = "default_auto_rebalance",
         deserialize_with = "de_bool_flexible",

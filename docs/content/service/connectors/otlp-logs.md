@@ -138,7 +138,7 @@ sink "logs_out" connector="otlp-logs" component="LogRecord" {
 }
 ```
 
-`url` gains `/v1/logs` automatically when given a base URL, or keeps an explicit path intact.
+A `url` that already ends in `/v1/logs` is kept; any other url gets it appended.
 `encoding` selects `"protobuf"` (default) or `"json"`. Rows are grouped into `ResourceLogs` and
 `ScopeLogs` by `resource_attributes`, `scope_name`, and `scope_version`.
 

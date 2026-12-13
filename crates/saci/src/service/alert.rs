@@ -98,6 +98,53 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// Merges repeated `header` nodes, each one map, into one map.
+fn de_headers<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let maps: Vec<HashMap<String, String>> = one_or_many(deserializer)?;
+    Ok(maps.into_iter().flatten().collect())
+}
+
+/// Refuses a `key` value that is not an absolute `http` or `https` URL.
+pub(crate) fn check_http_url(what: &str, key: &str, raw: &str) -> SaciResult<()> {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(()),
+        Ok(url) => Err(SaciError::configuration(format!(
+            "{what}: {key} must use http or https (got scheme '{}')",
+            url.scheme()
+        ))),
+        Err(e) => Err(SaciError::configuration(format!(
+            "{what}: {key} is not a valid URL: {e}"
+        ))),
+    }
+}
+
+/// Refuses a header whose name or value cannot be sent over HTTP.
+fn check_header(what: &str, name: &str, value: &str) -> SaciResult<()> {
+    reqwest::header::HeaderName::try_from(name).map_err(|_| {
+        SaciError::configuration(format!("{what}: header name '{name}' is not valid"))
+    })?;
+    reqwest::header::HeaderValue::try_from(value).map_err(|_| {
+        SaciError::configuration(format!(
+            "{what}: header '{name}' has a value that is not valid in an HTTP header"
+        ))
+    })?;
+    Ok(())
+}
+
+/// PagerDuty Events v2 refuses a `summary` longer than 1024 characters.
+const PAGERDUTY_SUMMARY_MAX_CHARS: usize = 1024;
+
+/// `message` cut to at most [`PAGERDUTY_SUMMARY_MAX_CHARS`] characters.
+fn pagerduty_summary(message: &str) -> &str {
+    match message.char_indices().nth(PAGERDUTY_SUMMARY_MAX_CHARS) {
+        Some((end, _)) => &message[..end],
+        None => message,
+    }
+}
+
 fn default_pagerduty_url() -> String {
     DEFAULT_PAGERDUTY_URL.to_string()
 }
@@ -122,12 +169,14 @@ pub struct WebhookTargetSpec {
     pub id: String,
     /// Destination HTTP/HTTPS URL that receives `POST` JSON alerts.
     pub url: String,
-    /// Optional HTTP headers sent with each alert request.
+    /// Optional HTTP headers sent with each alert request, from one or more
+    /// `header Name="value"` nodes.
     #[serde(
         rename = "header",
         default,
         skip_serializing_if = "HashMap::is_empty",
-        serialize_with = "super::config::serialize_sorted"
+        serialize_with = "super::config::serialize_sorted",
+        deserialize_with = "de_headers"
     )]
     pub headers: HashMap<String, String>,
     /// Optional filter of event kinds; when `None`, all event kinds are delivered.
@@ -276,8 +325,8 @@ impl AlertsConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] for duplicate target IDs, empty URLs/routing keys,
-    /// invalid PagerDuty severity, or zero timeout.
+    /// Returns [`SaciError::Configuration`] for duplicate target IDs, empty or non-http(s) URLs, empty routing keys,
+    /// invalid header names or values, invalid PagerDuty severity, or zero timeout.
     pub fn validate(&self) -> SaciResult<()> {
         if self.timeout_ms == 0 {
             return Err(SaciError::configuration(
@@ -303,6 +352,10 @@ impl AlertsConfig {
                     w.id
                 )));
             }
+            check_http_url(&format!("alerts.webhook '{}'", w.id), "url", &w.url)?;
+            for (name, value) in &w.headers {
+                check_header(&format!("alerts.webhook '{}'", w.id), name, value)?;
+            }
         }
         for s in &self.slack {
             if s.id.trim().is_empty() {
@@ -322,6 +375,11 @@ impl AlertsConfig {
                     s.id
                 )));
             }
+            check_http_url(
+                &format!("alerts.slack '{}'", s.id),
+                "webhook_url",
+                &s.webhook_url,
+            )?;
         }
         for p in &self.pagerduty {
             if p.id.trim().is_empty() {
@@ -347,6 +405,7 @@ impl AlertsConfig {
                     p.id
                 )));
             }
+            check_http_url(&format!("alerts.pagerduty '{}'", p.id), "url", &p.url)?;
             if !matches!(
                 p.severity.as_str(),
                 "critical" | "error" | "warning" | "info"
@@ -772,7 +831,7 @@ async fn run_delivery_loop(inner: Arc<DispatcherInner>, mut rx: mpsc::Receiver<A
                 "event_action": "trigger",
                 "dedup_key": dedup_key,
                 "payload": {
-                    "summary": event.message,
+                    "summary": pagerduty_summary(&event.message),
                     "source": inner.service_label,
                     "severity": target.severity,
                     "custom_details": {
@@ -808,6 +867,53 @@ async fn send_and_check(req: reqwest::RequestBuilder) -> Result<(), String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
+}
+
+/// A dispatcher with one webhook target at a local receiver, and the JSON
+/// bodies that receiver has been sent. Shared by the tests of the modules
+/// that emit alerts.
+#[cfg(test)]
+pub(crate) async fn capturing_dispatcher() -> (AlertDispatcher, Arc<Mutex<Vec<serde_json::Value>>>)
+{
+    use axum::{Json, Router, routing::post};
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    let app = Router::new().route(
+        "/hook",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(body);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the alert receiver");
+    let addr = listener.local_addr().expect("receiver address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let config = AlertsConfig {
+        cooldown_ms: 0,
+        timeout_ms: 2_000,
+        webhooks: vec![WebhookTargetSpec {
+            id: "wh".to_string(),
+            url: format!("http://{addr}/hook"),
+            headers: HashMap::new(),
+            events: None,
+            cooldown_ms: None,
+        }],
+        slack: Vec::new(),
+        pagerduty: Vec::new(),
+    };
+    (
+        AlertDispatcher::from_config(&config, "svc".to_string(), 1),
+        received,
+    )
 }
 
 #[cfg(test)]
@@ -1120,5 +1226,129 @@ workflow "w" {
                 .await
         );
         server.abort();
+    }
+
+    fn one_webhook(url: &str, headers: &[(&str, &str)]) -> AlertsConfig {
+        AlertsConfig {
+            webhooks: vec![WebhookTargetSpec {
+                id: "wh".to_string(),
+                url: url.to_string(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                events: None,
+                cooldown_ms: None,
+            }],
+            ..AlertsConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_webhook_url_must_be_http_or_https() {
+        let err = one_webhook("ftp://host/hook", &[])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("alerts.webhook 'wh': url must use http or https"),
+            "{err}"
+        );
+        let err = one_webhook("not a url", &[])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("alerts.webhook 'wh': url is not a valid URL"),
+            "{err}"
+        );
+        assert!(one_webhook("https://host/hook", &[]).validate().is_ok());
+    }
+
+    #[test]
+    fn slack_and_pagerduty_urls_must_be_http_or_https() {
+        let slack = AlertsConfig {
+            slack: vec![SlackTargetSpec {
+                id: "sl".to_string(),
+                webhook_url: "mailto:ops@example.com".to_string(),
+                channel: None,
+                username: None,
+                events: None,
+                cooldown_ms: None,
+            }],
+            ..AlertsConfig::default()
+        };
+        let err = slack.validate().unwrap_err().to_string();
+        assert!(err.contains("alerts.slack 'sl': webhook_url"), "{err}");
+        let pagerduty = AlertsConfig {
+            pagerduty: vec![PagerDutyTargetSpec {
+                id: "pd".to_string(),
+                routing_key: "rk".to_string(),
+                url: "events.pagerduty.com/v2/enqueue".to_string(),
+                severity: "critical".to_string(),
+                events: None,
+                cooldown_ms: None,
+            }],
+            ..AlertsConfig::default()
+        };
+        let err = pagerduty.validate().unwrap_err().to_string();
+        assert!(err.contains("alerts.pagerduty 'pd': url"), "{err}");
+    }
+
+    #[test]
+    fn a_webhook_header_must_be_sendable() {
+        let err = one_webhook("http://h/x", &[("Bad Name", "v")])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("alerts.webhook 'wh': header name 'Bad Name'"),
+            "{err}"
+        );
+        let err = one_webhook("http://h/x", &[("X-Token", "a\nb")])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("alerts.webhook 'wh': header 'X-Token'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn two_header_nodes_parse_into_both_headers() {
+        let raw = r##"
+mode "standalone"
+node id=1 data_dir="/tmp/saci-alerts-headers"
+
+alerts {
+    webhook "ops" url="http://127.0.0.1:9999/hook" {
+        header Authorization="Bearer secret"
+        header X-Env="prod"
+    }
+}
+
+workflow "w" {
+    source "in" connector="noop" component="X"
+    sink "out" connector="noop" component="X"
+    link from="in" to="out"
+}
+"##;
+        let cfg = crate::service::ServiceConfig::from_kdl(raw).expect("parse alerts");
+        let headers = &cfg.alerts.webhooks[0].headers;
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret")
+        );
+        assert_eq!(headers.get("X-Env").map(String::as_str), Some("prod"));
+    }
+
+    #[test]
+    fn a_pagerduty_summary_is_cut_to_1024_characters_on_a_char_boundary() {
+        let message = "é".repeat(2_048);
+        let summary = pagerduty_summary(&message);
+        assert_eq!(summary.chars().count(), 1_024);
+        assert!(message.starts_with(summary));
+        assert_eq!(pagerduty_summary("short"), "short");
     }
 }

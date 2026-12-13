@@ -16,7 +16,7 @@ A WASM processor or a plugin cannot use this path, because resources never cross
 | Kind | Geometry | Geometry keys |
 |---|---|---|
 | `Tumbling` | fixed `size_ms`, non-overlapping; each row lands in exactly one window | `size_ms`, `offset_ms` (alignment, default 0) |
-| `Sliding` | overlapping; each row lands in `ceil(size_ms / slide_ms)` windows advancing by `slide_ms` | `size_ms`, `slide_ms` (must be ≤ `size_ms`), `offset_ms` (default 0) |
+| `Sliding` | overlapping; each row lands in the ⌊size_ms / slide_ms⌋ or ⌈size_ms / slide_ms⌉ windows that contain it, advancing by `slide_ms` | `size_ms`, `slide_ms` (must be ≤ `size_ms`), `offset_ms` (default 0) |
 | `Session` | gap-delimited; a new session starts wherever the gap between consecutive events of one key exceeds `gap_ms` | `gap_ms` |
 
 Tumbling boundaries use true floor division: `floor_div(ts - offset, size_ms)`. Sliding uses the same division with `slide_ms` as the step, once per window the row lands in. A geometry that is not well-defined, such as a non-positive `size_ms` or a `slide_ms` larger than `size_ms`, is a configuration error, caught once at load time instead of failing at run time.
@@ -61,11 +61,11 @@ The time field names the event-time column of the source component, and every in
 - `Int64`: passed through as milliseconds.
 - `Timestamp(Second)`: multiplied by 1000.
 - `Timestamp(Millisecond)`: used directly.
-- `Timestamp(Microsecond)` and `Timestamp(Nanosecond)`: divided by 1000 and 1 000 000, truncating.
+- `Timestamp(Microsecond)` and `Timestamp(Nanosecond)`: divided by 1000 and 1 000 000, rounding toward negative infinity.
 
 The service tracks one watermark per windowed node, the maximum event timestamp observed across all of the node's inbound data. It exposes that watermark as a `WindowWatermark` resource on the batch dataset, and as the `saci_window_watermark_seconds` series. Watermarks do not advance by themselves. Each run advances from the observed timestamps.
 
-A row whose event time is more than `allowed_lateness_ms` behind the current watermark is beyond the lateness budget and goes to `WindowResults::dropped` instead of the aggregation. A window that had already been emitted re-fires with `is_late_firing` set when a late row within the budget arrives; the re-fired rows land in `WindowResults::late`.
+A row whose event time is more than `allowed_lateness_ms` behind the current watermark is beyond the lateness budget and goes to `WindowResults::dropped` instead of the aggregation. A window that had already been emitted re-fires with `is_late_firing` set when a late row within the budget arrives; the re-fired rows land in `WindowResults::late`. A re-fire is a partial aggregate of the late rows only, not of the whole window, so a sink must add it to the stored row instead of upserting over it.
 
 ## WindowResults and WindowAccumulator
 

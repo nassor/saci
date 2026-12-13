@@ -277,8 +277,11 @@ docker compose -f examples/windowing/docker-compose.yml exec -T postgres \
 Runs the same on all three platforms. The rows show the overlap. Each
 `window_start_ms` is 15000 ms past the one before it, `window_end_ms` is always
 `window_start_ms + 60000`, and any single instant of event time is covered by
-four rows per symbol. The sink upserts on `(window_start_ms, symbol)`, so a late
-re-fire updates a row instead of duplicating it.
+four rows per symbol. The sink upserts on `(window_start_ms, symbol)`, so a
+re-run writes the same rows instead of duplicating them. A late re-fire is a
+partial aggregate of the late rows only: the upsert replaces the stored row with
+it. A sink that needs the complete totals must add the re-fire to the stored row
+instead of upserting over it.
 
 Open http://127.0.0.1:8081/ui while it runs to watch the window chip and the
 live watermark. Stop the publisher and the service with Ctrl-C when you are

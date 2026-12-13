@@ -1479,8 +1479,8 @@ async fn object_store_round_trip() {
     use object_store::path::Path;
 
     use super::super::{
-        FileReadPlan, ObjectTableStorage, TableFileWriter, compute_file_stats, decode_table_file,
-        file_read_plan,
+        FileCompression, FileReadPlan, ObjectTableStorage, TableFileWriter, compute_file_stats,
+        decode_table_file, file_read_plan,
     };
     use crate::codec::Codec;
     use crate::codec::parquet::ParquetCodec;
@@ -1584,4 +1584,250 @@ async fn object_store_round_trip() {
             .values(),
         &[1, 2, 3]
     );
+}
+
+// ── Through the sink's commit pipeline ────────────────────────────────────
+
+#[cfg(feature = "codec-parquet")]
+mod pipeline {
+    use arrow_array::TimestampMicrosecondArray;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+
+    use super::super::super::{
+        FileCompression, StagedTableFile, TableFormatKind, TableFormatSinkConfig, TableWriteMode,
+        commit_table_write, compute_file_stats, decode_table_file, encode_table_file,
+        file_read_plan, load_snapshot as load_table, resolve_write_plan as resolve_sink_plan,
+        unique_token,
+    };
+    use super::*;
+    use crate::codec::Codec;
+    use crate::codec::parquet::ParquetCodec;
+    use crate::connector::partition::split_batch_by_partitions;
+
+    const T: i64 = 1_700_000_000_000_000;
+    const HOUR: i64 = 3_600_000_000;
+
+    fn codec() -> Arc<dyn Codec> {
+        Arc::new(ParquetCodec::new())
+    }
+
+    fn ts_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("v", DataType::Utf8, false),
+        ]))
+    }
+
+    fn rows(rows: &[(i64, i64, &str)]) -> RecordBatch {
+        RecordBatch::try_new(
+            ts_schema(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.1))
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn sink(
+        write_mode: TableWriteMode,
+        merge_keys: &[&str],
+        compact_min_files: Option<usize>,
+    ) -> TableFormatSinkConfig {
+        TableFormatSinkConfig {
+            kind: TableFormatKind::Iceberg,
+            write_mode,
+            merge_keys: merge_keys.iter().map(ToString::to_string).collect(),
+            schema_evolution: false,
+            compact_min_files,
+            compact_target_bytes: 134_217_728,
+            max_commit_retries: 3,
+        }
+    }
+
+    /// Stage `batch` as a sink does: split by `partition_by`, then the rows of
+    /// each partition for a merge, or a data file written per partition.
+    async fn stage(
+        storage: &dyn TableStorage,
+        plan: &WritePlan,
+        merge: bool,
+        batch: &RecordBatch,
+        partition_by: &[String],
+    ) -> Vec<StagedTableFile> {
+        let mut out = Vec::new();
+        for (dir, pairs, slice) in split_batch_by_partitions(batch, partition_by, true).unwrap() {
+            let partition_values: BTreeMap<_, _> = pairs.into_iter().collect();
+            if merge {
+                out.push(StagedTableFile::Rows {
+                    partition_values,
+                    schema: slice.schema(),
+                    batches: vec![slice],
+                });
+                continue;
+            }
+            let name = format!("part-{}.parquet", unique_token());
+            let rel = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            let file_schema = plan.file_schema(&slice.schema()).unwrap();
+            let batches = std::slice::from_ref(&slice);
+            let bytes =
+                encode_table_file(&codec(), &file_schema, batches, FileCompression::None, &rel)
+                    .unwrap();
+            let entry =
+                compute_file_stats(batches, rel.clone(), bytes.len() as u64, partition_values);
+            storage.put_bytes(&rel, bytes).await.unwrap();
+            out.push(StagedTableFile::Written {
+                entry,
+                schema: slice.schema(),
+            });
+        }
+        out
+    }
+
+    /// One sink run: resolve the plan, stage `batches`, commit once.
+    async fn run(
+        storage: &LocalTableStorage,
+        cfg: &TableFormatSinkConfig,
+        batches: &[RecordBatch],
+        partition_by: &[String],
+    ) -> u64 {
+        let plan = resolve_sink_plan(storage, cfg, &ts_schema(), partition_by)
+            .await
+            .unwrap()
+            .expect("an Iceberg sink has a plan");
+        let merge = cfg.write_mode == TableWriteMode::Merge;
+        let mut staged = Vec::new();
+        for batch in batches {
+            staged.extend(stage(storage, &plan, merge, batch, partition_by).await);
+        }
+        commit_table_write(
+            storage,
+            cfg,
+            &codec(),
+            FileCompression::None,
+            &ts_schema(),
+            partition_by,
+            &mut staged,
+            ".parquet",
+            &mut None,
+            Some(&plan),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The table's data file count and its `(id, v)` rows, sorted.
+    async fn table(storage: &LocalTableStorage) -> (usize, Vec<(i64, String)>) {
+        let snap = load_table(
+            storage,
+            TableFormatKind::Iceberg,
+            None,
+            None,
+            LoadScope::Rows(None),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        for file in &snap.files {
+            let plan = file_read_plan(storage, &snap, file).await.unwrap();
+            let batches = decode_table_file(
+                storage,
+                file,
+                &codec(),
+                FileCompression::None,
+                snap.schema.as_ref(),
+                false,
+                plan,
+            )
+            .await
+            .unwrap();
+            for b in &batches {
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+                let v = b.column_by_name("v").unwrap().as_string::<i32>();
+                for i in 0..b.num_rows() {
+                    out.push((ids.value(i), v.value(i).to_string()));
+                }
+            }
+        }
+        out.sort();
+        (snap.files.len(), out)
+    }
+
+    fn owned(rows: &[(i64, &str)]) -> Vec<(i64, String)> {
+        rows.iter().map(|(i, v)| (*i, (*v).to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn iceberg_overwrite_of_timestamp_partition_replaces_it() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalTableStorage::new(dir.path());
+        let by = ["ts".to_string()];
+        let first = rows(&[(1, T, "first"), (2, T, "first"), (9, T + HOUR, "other")]);
+        run(
+            &storage,
+            &sink(TableWriteMode::Append, &[], None),
+            &[first],
+            &by,
+        )
+        .await;
+        let second = rows(&[(3, T, "second")]);
+        let overwrite = sink(TableWriteMode::Overwrite, &[], None);
+        run(&storage, &overwrite, &[second], &by).await;
+        assert_eq!(
+            table(&storage).await,
+            (2, owned(&[(3, "second"), (9, "other")])),
+            "the overwritten partition holds only the second run's file"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_merge_of_timestamp_partition_replaces_the_key() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalTableStorage::new(dir.path());
+        let by = ["ts".to_string()];
+        let cfg = sink(TableWriteMode::Merge, &["id", "ts"], None);
+        let first = rows(&[(1, T, "a"), (2, T + HOUR, "b")]);
+        run(&storage, &cfg, &[first], &by).await;
+        run(&storage, &cfg, &[rows(&[(1, T, "a2")])], &by).await;
+        assert_eq!(
+            table(&storage).await,
+            (2, owned(&[(1, "a2"), (2, "b")])),
+            "key 1 is replaced in its own partition"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_after_the_creating_commit_lands() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalTableStorage::new(dir.path());
+        let cfg = sink(TableWriteMode::Append, &[], Some(2));
+        let batches = [rows(&[(1, T, "a")]), rows(&[(2, T, "b")])];
+        run(&storage, &cfg, &batches, &[]).await;
+
+        let meta = latest_meta(&storage).await;
+        let snapshots = meta["snapshots"].as_array().expect("snapshots");
+        assert_eq!(snapshots.len(), 2, "the append, then the compaction");
+        assert_eq!(snapshots[1]["summary"]["operation"], "replace");
+        assert_eq!(table(&storage).await, (1, owned(&[(1, "a"), (2, "b")])));
+        let orphans = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("compact-"))
+            .count();
+        assert_eq!(orphans, 1, "one compacted file, and it is the table's");
+    }
 }

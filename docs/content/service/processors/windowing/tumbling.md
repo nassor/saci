@@ -365,8 +365,11 @@ publisher stops stays open.
 
 Both carry `window_id` (the window index, so the window starts at
 `window_id * 30000` ms), `symbol`, `count` and `sum`. The sinks upsert on
-`(window_id, symbol)`, so a late re-fire updates a row instead of duplicating it.
-The two tables agree row for row.
+`(window_id, symbol)`, so a re-run writes the same rows instead of duplicating
+them. A late re-fire is a partial aggregate of the late rows only: the upsert
+replaces the stored `count` and `sum` with it. A sink that needs the complete
+totals must add the re-fire to the stored row instead of upserting over it. The
+two tables agree row for row.
 
 Open http://127.0.0.1:8080/ui while it runs to watch the window chips and the
 live watermarks. Stop the publisher and the service with Ctrl-C when you are

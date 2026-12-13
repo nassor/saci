@@ -346,9 +346,10 @@ pub enum CursorCmd {
         #[arg(long, value_name = "TIMESTAMP")]
         to: Option<String>,
         /// Explicit Unix millisecond checkpoint timestamp.
-        #[arg(long, value_name = "UNIX_MS")]
+        #[arg(long, value_name = "UNIX_MS", conflicts_with = "to")]
         to_unix_ms: Option<u64>,
-        /// Explicit `items_processed` value to set on the reset cursor(s).
+        /// Select the newest checkpoint at or before this item count; sets the
+        /// cursor to it when no checkpoint matches.
         #[arg(long)]
         items_processed: Option<u64>,
         /// Keep existing processor state priors rather than rolling them back or clearing them.
@@ -370,4 +371,48 @@ pub struct ReloadArgs {
     /// Base URL of the running service node.
     #[arg(long, env = "SACI_URL")]
     pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebalance_takes_only_uuid_instance_ids() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["saci-service", "cluster", "rebalance"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--removed-instance", "node-3"]).is_err());
+
+        let id = "53414349-4e4f-4445-0000-000000000003";
+        let cli = parse(&["--removed-instance", id, "--removed-instance", id]).unwrap();
+        let Command::Cluster {
+            cmd: ClusterCmd::Rebalance {
+                removed_instances, ..
+            },
+        } = cli.cmd
+        else {
+            panic!("parsed as another command");
+        };
+        let want = uuid::Uuid::parse_str(id).unwrap();
+        assert_eq!(removed_instances, vec![want, want]);
+    }
+
+    #[test]
+    fn cursor_reset_takes_one_timestamp_form() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["saci-service", "cursor", "reset", "wf"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--to", "2026-01-01", "--to-unix-ms", "1"]).is_err());
+        assert!(parse(&["--to-unix-ms", "1", "--items-processed", "5"]).is_ok());
+        assert!(parse(&["--to", "2026-01-01"]).is_ok());
+    }
 }

@@ -269,8 +269,12 @@ fn ensure_numeric_type(dt: &DataType, field: &str) -> SaciResult<()> {
         | DataType::UInt64
         | DataType::Float16
         | DataType::Float32
-        | DataType::Float64 => Ok(()),
-        other => Err(SaciError::generic(format!(
+        | DataType::Float64
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => Ok(()),
+        other => Err(SaciError::configuration(format!(
             "aggregate on field '{field}' requires a numeric column, got {other:?}"
         ))),
     }
@@ -529,16 +533,13 @@ pub(crate) fn count_distinct_non_null(col: &ArrayRef) -> SaciResult<i64> {
         }
         return Ok(set.len() as i64);
     }
-    let casted = cast(col.as_ref(), &DataType::Utf8)
-        .map_err(|e| SaciError::generic(format!("count_distinct cast to Utf8: {e}")))?;
-    let arr = casted
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| SaciError::generic("count_distinct downcast StringArray failed"))?;
+    // The canonical key folds `-0.0` into `0.0`, as grouping and joins do.
     let mut set = HashSet::new();
-    for v in arr.iter().flatten() {
-        set.insert(v);
-    }
+    super::hash::for_each_row_key(&[col], |row, key| {
+        if !col.is_null(row) && !set.contains(key) {
+            set.insert(key.to_owned());
+        }
+    })?;
     Ok(set.len() as i64)
 }
 

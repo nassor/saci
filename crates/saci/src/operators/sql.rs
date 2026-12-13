@@ -90,7 +90,8 @@ pub struct SqlOrderItem {
     pub expr: Expr,
     /// `true` for ascending (`ASC`, default), `false` for `DESC`.
     pub ascending: bool,
-    /// `Some(true)` for `NULLS FIRST`, `Some(false)` for `NULLS LAST`, `None` for Arrow default.
+    /// `Some(true)` for `NULLS FIRST`, `Some(false)` for `NULLS LAST`; `None`
+    /// puts NULLs last for ASC and DESC.
     pub nulls_first: Option<bool>,
 }
 
@@ -947,7 +948,15 @@ impl GroupedPlan {
             };
             order.push(match aliased {
                 Some((_, expr)) => expr.clone(),
-                None => rewriter.rewrite(&item.expr)?,
+                None => {
+                    let rewritten = rewriter.rewrite(&item.expr)?;
+                    if query.distinct && !select.iter().any(|(_, e)| *e == rewritten) {
+                        return Err(SaciError::configuration(
+                            "ORDER BY expression must appear in the select list with DISTINCT",
+                        ));
+                    }
+                    rewritten
+                }
             });
         }
         let sort = if order.is_empty() {
@@ -999,9 +1008,7 @@ impl GroupedPlan {
         .map_err(|e| SaciError::generic(format!("SQL pre-group batch: {e}")))?;
 
         let mut grouped = self.group_by.execute_batch(&pre)?;
-        if let Some(having) = &self.having
-            && grouped.num_rows() > 0
-        {
+        if let Some(having) = &self.having {
             let mask = having.evaluate_predicate(&grouped)?;
             grouped = filter_record_batch(&grouped, &mask)
                 .map_err(|e| SaciError::generic(format!("SQL HAVING: {e}")))?;
@@ -1761,7 +1768,7 @@ mod tests {
 mod semantics_tests {
     use super::*;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int64Type;
+    use arrow_array::types::{Float64Type, Int64Type};
     use arrow_array::{Float64Array, Int64Array, StringArray};
 
     fn table(cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
@@ -2095,5 +2102,72 @@ mod semantics_tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn sum_over_a_decimal_column() {
+        let amount: ArrayRef = Arc::new(
+            arrow_array::Decimal128Array::from(vec![1050_i128, 225])
+                .with_precision_and_scale(12, 2)
+                .unwrap(),
+        );
+        let t = table(vec![("amount", amount)]);
+        let out = run("SELECT SUM(amount) AS s FROM t", &[("t", &t)]).unwrap();
+        let v = out.column(0).as_primitive::<Float64Type>().value(0);
+        assert!((v - 12.75).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn having_is_type_checked_at_build() {
+        let schema = sales().schema();
+        let system = SqlSystem::parse(
+            "o",
+            "SELECT region, SUM(amount) FROM sales GROUP BY region HAVING SUM(amount) > 'abc'",
+        )
+        .unwrap();
+        assert!(system.infer_output_schema(&[("sales", &schema)]).is_err());
+    }
+
+    #[test]
+    fn grouped_distinct_refuses_order_by_outside_the_select_list() {
+        let err = run(
+            "SELECT DISTINCT region FROM sales GROUP BY region, order_id ORDER BY order_id",
+            &[("sales", &sales())],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ORDER BY expression must appear in the select list with DISTINCT"),
+            "{err}"
+        );
+        run(
+            "SELECT DISTINCT region FROM sales GROUP BY region ORDER BY region",
+            &[("sales", &sales())],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn count_distinct_treats_negative_zero_as_zero() {
+        let x: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0]));
+        let t = table(vec![("x", x)]);
+        let out = run("SELECT COUNT(DISTINCT x) AS n FROM t", &[("t", &t)]).unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(1)]);
+    }
+
+    #[test]
+    fn order_by_places_nulls_last_by_default_and_first_on_request() {
+        let t = table(vec![("v", ints(vec![Some(1), None, Some(2)]))]);
+        let out = run("SELECT v FROM t ORDER BY v DESC", &[("t", &t)]).unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(2), Some(1), None]);
+        let out = run("SELECT v FROM t ORDER BY v NULLS FIRST", &[("t", &t)]).unwrap();
+        assert_eq!(column_i64(&out, 0), [None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn a_doubled_quote_escapes_inside_a_quoted_identifier() {
+        let t = table(vec![("a\"b", ints(vec![Some(7)]))]);
+        let out = run("SELECT \"a\"\"b\" FROM t", &[("t", &t)]).unwrap();
+        assert_eq!(column_i64(&out, 0), [Some(7)]);
     }
 }

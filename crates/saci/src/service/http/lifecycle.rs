@@ -53,7 +53,9 @@ use super::{ServiceState, refuse};
 use crate::inspector_wire::{BackfillRequest, CursorResetRequest};
 use crate::service::lifecycle::{LifecycleError, WorkflowCommand};
 
-/// The lifecycle routes, sharing the control plane's [`ServiceState`].
+/// The lifecycle routes that answer within the control plane's request timeout.
+///
+/// [`long_routes`] holds the four that run a backfill, a reload or a cursor reset.
 pub fn routes() -> Router<ServiceState> {
     Router::new()
         .route("/api/workflows", get(handle_list))
@@ -63,17 +65,23 @@ pub fn routes() -> Router<ServiceState> {
         .route("/api/workflows/{id}/pause", post(handle_pause))
         .route("/api/workflows/{id}/resume", post(handle_resume))
         .route("/api/workflows/{id}/restart", post(handle_restart))
-        .route("/api/workflows/{id}/backfill", post(handle_backfill))
         .route("/api/workflows/{id}/cursors", get(handle_cursors))
-        .route(
-            "/api/workflows/{id}/cursors/reset",
-            post(handle_cursors_reset),
-        )
         .route("/api/service/start", post(handle_start_all))
         .route("/api/service/stop", post(handle_stop_all))
         .route("/api/service/pause", post(handle_pause_all))
         .route("/api/service/resume", post(handle_resume_all))
         .route("/api/service/restart", post(handle_restart_all))
+}
+
+/// The lifecycle routes that run with no server timeout: a backfill, a reload
+/// and a cursor reset last as long as the work they do.
+pub fn long_routes() -> Router<ServiceState> {
+    Router::new()
+        .route("/api/workflows/{id}/backfill", post(handle_backfill))
+        .route(
+            "/api/workflows/{id}/cursors/reset",
+            post(handle_cursors_reset),
+        )
         .route("/api/service/reload", post(handle_reload))
         .route("/api/reload", post(handle_reload))
 }
@@ -147,6 +155,9 @@ async fn control(
             | LifecycleError::CursorError(_)
             | LifecycleError::ReloadFailed(_)),
         ) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e @ LifecycleError::ReloadPartial(_)) => {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 
@@ -209,15 +220,26 @@ async fn handle_cursors_reset(
 
 /// `POST /api/reload` and `POST /api/service/reload`
 ///
-/// Accepts either an empty body (reload from the configured `config_path` on
-/// disk) or a raw KDL configuration body.
+/// Accepts an empty body (reload from the configured `config_path` on disk)
+/// or, with `http { reload_body #true }`, a raw KDL configuration body; a
+/// body without that key is `403`. A reload refused before anything changed
+/// is `400`; one applied with errors is `500`.
 async fn handle_reload(State(state): State<ServiceState>, body: String) -> Response {
     let Some(registry) = &state.lifecycle else {
         return unmounted();
     };
     let kdl = (!body.trim().is_empty()).then_some(body);
+    if kdl.is_some() && !registry.reload_body_allowed() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "reload with a config body is disabled: set http { reload_body #true }, or send an empty body to re-read the config file".to_string(),
+        );
+    }
     match registry.reload(kdl).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e @ LifecycleError::ReloadPartial(_)) => {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
         Err(e @ LifecycleError::Unavailable(_)) => {
             refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
         }

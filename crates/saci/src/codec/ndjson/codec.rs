@@ -418,16 +418,18 @@ impl MessageDecoder for NdjsonMessageDecoder {
         // The decoder consumes whole records, so each payload is followed by the
         // newline that terminates its object. `decode` returns the bytes it
         // took, which is why this loops rather than asserting one call is
-        // enough.
+        // enough. It takes nothing once it holds a full batch of rows, so that
+        // batch moves to `pending` and the same bytes are offered again.
         for chunk in [payload, b"\n".as_slice()] {
             let mut remaining = chunk;
             while !remaining.is_empty() {
-                let read = self
-                    .decoder
-                    .decode(remaining)
-                    .map_err(|e| SaciError::generic(format!("ndjson: decode: {e}")))?;
+                let mut read = self.decode_some(remaining)?;
                 if read == 0 {
-                    break;
+                    self.flush_decoder()?;
+                    read = self.decode_some(remaining)?;
+                    if read == 0 {
+                        return Err(SaciError::generic("ndjson: decoder accepted no bytes"));
+                    }
                 }
                 remaining = &remaining[read..];
             }
@@ -436,13 +438,7 @@ impl MessageDecoder for NdjsonMessageDecoder {
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
-        if let Some(batch) = self
-            .decoder
-            .flush()
-            .map_err(|e| SaciError::generic(format!("ndjson: flush: {e}")))?
-        {
-            self.pending.push(batch);
-        }
+        self.flush_decoder()?;
         match self.pending.len() {
             0 => Ok(None),
             1 => Ok(self.pending.pop()),
@@ -454,6 +450,26 @@ impl MessageDecoder for NdjsonMessageDecoder {
                 Ok(Some(folded))
             }
         }
+    }
+}
+
+impl NdjsonMessageDecoder {
+    fn decode_some(&mut self, bytes: &[u8]) -> Result<usize, SaciError> {
+        self.decoder
+            .decode(bytes)
+            .map_err(|e| SaciError::generic(format!("ndjson: decode: {e}")))
+    }
+
+    /// Moves the rows the decoder holds into `pending`.
+    fn flush_decoder(&mut self) -> Result<(), SaciError> {
+        if let Some(batch) = self
+            .decoder
+            .flush()
+            .map_err(|e| SaciError::generic(format!("ndjson: flush: {e}")))?
+        {
+            self.pending.push(batch);
+        }
+        Ok(())
     }
 }
 
@@ -631,6 +647,27 @@ mod tests {
 
         // `flush` resets, so the decoder serves the next window too.
         assert!(decoder.flush().expect("second flush").is_none());
+    }
+
+    #[test]
+    fn a_window_wider_than_the_decoders_batch_size_folds_into_one_batch() {
+        let one_column = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let mut decoder = NdjsonCodec::default()
+            .open_message_decoder(one_column)
+            .expect("decoder opens");
+        for i in 0..2500 {
+            decoder
+                .push(format!(r#"{{"a":{i}}}"#).as_bytes())
+                .expect("message");
+        }
+        let batch = decoder.flush().expect("flush").expect("rows");
+        assert_eq!(batch.num_rows(), 2500);
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("int column");
+        assert_eq!(column.value(2499), 2499);
     }
 
     #[test]

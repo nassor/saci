@@ -139,9 +139,13 @@ impl MessageDecoder for DecryptingMessageDecoder {
         self.inner.set_skip_corrupt(skip);
     }
 
+    /// Records the inner decoder isolates while a payload is pushed carry that payload as it
+    /// arrived, still sealed. One the inner decoder reports later, at `flush`, can no longer
+    /// be tied to its sealed payload, so it carries none: its plaintext never reaches the
+    /// dead letter store.
     fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
         let mut out = std::mem::take(&mut self.corrupt);
-        out.extend(self.inner.drain_corrupt());
+        out.extend(self.inner.drain_corrupt().into_iter().map(withhold_payload));
         out
     }
 
@@ -160,11 +164,37 @@ impl MessageDecoder for DecryptingMessageDecoder {
             }
             Err(err) => return Err(err),
         }
-        self.inner.push(&self.plain)
+        self.inner.push(&self.plain)?;
+        if self.skip_corrupt {
+            // A record drained here belongs to this payload: store it sealed, as it came.
+            // One that belongs to an earlier payload (a decoder that reports late) cannot
+            // be matched to its sealed bytes, so its plaintext is withheld instead.
+            for record in self.inner.drain_corrupt() {
+                let record = if record.payload.as_slice() == self.plain.as_slice() {
+                    CorruptRecord {
+                        payload: payload.to_vec(),
+                        ..record
+                    }
+                } else {
+                    withhold_payload(record)
+                };
+                self.corrupt.push(record);
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
         self.inner.flush()
+    }
+}
+
+/// Drop a decrypted corrupt record's plaintext, keeping its error.
+fn withhold_payload(record: CorruptRecord) -> CorruptRecord {
+    CorruptRecord {
+        format: record.format,
+        payload: Vec::new(),
+        error: format!("payload withheld: {}", record.error),
     }
 }
 
@@ -187,7 +217,10 @@ impl Codec for EncryptedCodec {
         output: Box<dyn Write + Send>,
         schema: Arc<Schema>,
     ) -> Result<Box<dyn BatchWriter>, SaciError> {
-        let enc_writer = EncryptingWriter::new(output, Arc::clone(&self.cipher));
+        // Resolved here, not at the first chunk, so a key provider outage reaches the caller
+        // with its own, retryable error.
+        let sealer = self.cipher.sealer()?;
+        let enc_writer = EncryptingWriter::with_sealer(output, Arc::clone(&self.cipher), sealer);
         let shared: SharedWriter = Arc::new(Mutex::new(Some(enc_writer)));
         let handle = Box::new(SharedEncryptingWrite {
             shared: Arc::clone(&shared),
@@ -357,7 +390,96 @@ mod tests {
         assert_eq!(corrupt[0].format, "ndjson");
         assert_eq!(corrupt[0].payload, b"not-valid-ciphertext");
         assert_eq!(corrupt[1].format, "ndjson");
-        assert_eq!(corrupt[1].payload, b"{not-valid-json");
+        assert_eq!(
+            corrupt[1].payload, bad_inner,
+            "the record keeps the sealed payload, never its plaintext"
+        );
+    }
+
+    /// An inner decoder that reports a corrupt record only at `flush`, the way Avro reports
+    /// a cast failure.
+    struct LateDecoder {
+        corrupt: Vec<CorruptRecord>,
+        last: Vec<u8>,
+    }
+
+    impl MessageDecoder for LateDecoder {
+        fn push(&mut self, payload: &[u8]) -> Result<(), SaciError> {
+            self.last = payload.to_vec();
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<Option<RecordBatch>, SaciError> {
+            self.corrupt.push(CorruptRecord {
+                format: "late",
+                payload: std::mem::take(&mut self.last),
+                error: "cast failed".to_string(),
+            });
+            Ok(None)
+        }
+
+        fn drain_corrupt(&mut self) -> Vec<CorruptRecord> {
+            std::mem::take(&mut self.corrupt)
+        }
+    }
+
+    struct LateCodec;
+
+    impl Codec for LateCodec {
+        fn format(&self) -> &'static str {
+            "late"
+        }
+
+        fn open_message_decoder(
+            &self,
+            _schema: Arc<Schema>,
+        ) -> Result<Box<dyn MessageDecoder>, SaciError> {
+            Ok(Box::new(LateDecoder {
+                corrupt: Vec::new(),
+                last: Vec::new(),
+            }))
+        }
+
+        fn message_shape(&self) -> Option<MessageShape> {
+            Some(MessageShape::PerRow)
+        }
+    }
+
+    #[test]
+    fn a_corrupt_record_reported_after_its_push_withholds_the_plaintext() {
+        let codec = EncryptedCodec::new(Arc::new(LateCodec), test_codec().cipher);
+        let sealed = codec.cipher.encrypt(b"secret-row", MESSAGE_AAD).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        let mut decoder = codec.open_message_decoder(schema).unwrap();
+        decoder.set_skip_corrupt(true);
+        decoder.push(&sealed).unwrap();
+        decoder.flush().unwrap();
+        let corrupt = decoder.drain_corrupt();
+
+        assert_eq!(corrupt.len(), 1);
+        assert!(
+            corrupt[0].payload.is_empty(),
+            "the plaintext must not be kept"
+        );
+        assert_eq!(corrupt[0].error, "payload withheld: cast failed");
+    }
+
+    #[test]
+    fn a_key_provider_outage_fails_open_writer_as_retryable() {
+        use crate::crypto::keys::probe::ProbeProvider;
+
+        let provider = Arc::new(ProbeProvider::new("k1", KeyMaterial::generate().unwrap()));
+        let cipher = Arc::new(Cipher::aes_256_gcm(provider.clone()));
+        let codec = EncryptedCodec::new(Arc::new(ArrowIpcCodec::new()), cipher);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        provider.set_down(true);
+        let err = codec
+            .open_writer(Box::new(std::io::sink()), schema)
+            .err()
+            .expect("no key, no writer");
+        assert!(err.is_retryable(), "got: {err}");
     }
 
     #[cfg(feature = "codec-ndjson")]

@@ -97,9 +97,14 @@ codec "orders_parquet" format="parquet" {
 }
 ```
 
-When `enabled` is `#true`, stream writes and reads use `SACS` v2 chunked AEAD framing: a 25-byte header that holds a random 16-byte stream id, then one sealed chunk per frame. Each chunk binds the header, its chunk index, and a final flag (bit 31 of the frame length) as authenticated data, so reordering, splicing a chunk from another stream, or truncation is detected. Message writes and reads (`kafka`, `nats`, `tcp`, `udp`) seal each message batch in `SACI` v2 envelopes. Version 1 streams and envelopes are refused. The underlying byte format (`csv`, `ndjson`, `parquet`, `avro`, or `arrow-ipc`) does not change.
+When `enabled` is `#true`, stream writes and reads use `SACS` v2 chunked AEAD framing: a 25-byte header that holds a random 16-byte stream id, then one sealed chunk per frame. Each chunk binds the header, its chunk index, and a final flag (bit 31 of the frame length) as authenticated data, so reordering, splicing a chunk from another stream, or truncation is detected. Message writes and reads (`kafka`, `nats`, `tcp`, `udp`) seal each message batch in `SACI` v2 envelopes. Every message shares one constant AAD, so a message replayed, reordered, or moved to another topic or subject still decrypts. Version 1 streams and envelopes are refused. The underlying byte format (`csv`, `ndjson`, `parquet`, `avro`, or `arrow-ipc`) does not change.
 
-A `file` sink that appends to an existing encrypted file starts a new stream after the old one, and a reader decrypts every stream in the file in order. A stream that ends before its final chunk fails the read with the byte offset where it stopped. A sink whose codec is encrypted is never rebuilt by [self-healing](@/service/operate/self-healing.md): a node-level `heal` block on it is refused.
+A `file` sink that appends to an existing encrypted file starts a new stream after the old one, and a reader decrypts every stream in the file in order. A stream that ends before its final chunk fails the read with the byte offset where it stopped. Truncation is detected within a stream, not at a stream boundary: a file cut exactly after one of its streams reads as the streams before the cut. A `file` sink whose codec is encrypted is never rebuilt by [self-healing](@/service/operate/self-healing.md): a node-level `heal` block on it is refused. Any other sink with an encrypted codec is rebuilt as its connector allows.
+
+Decrypted data can reach disk in two places:
+
+- Reading an encrypted file decrypts the whole stream into an unlinked temporary file, which the format reader then reads.
+- With `on_corrupt` other than `fail`, a corrupt record the format isolates from a decrypted file is stored decrypted in the dead letter store. A corrupt message keeps its sealed payload instead; one the format reports only after the next message or at the end of a window is stored with an empty payload and an error that starts with `payload withheld: `.
 
 ## 3. Encrypt fields or whole batches on a node
 
@@ -152,13 +157,13 @@ source "in" connector="peer" component="Order" {
 Two rules make this composition transparent to workflows:
 
 1. You declare the plain column types on both nodes. During build, `ServiceBuilder` rewrites the wire `field` definitions to `binary` (or `utf8` when `encoding="base64"`) for encrypted columns, or to `__saci_encrypted_payload` in `payload` mode, before constructing the underlying connector.
-2. Field names are authenticated as AAD alongside the ciphertext, so swapping ciphertext between two encrypted columns fails decryption. On decryption, values return with their exact original Arrow types and nullability.
+2. Field names are authenticated as AAD alongside the ciphertext, so swapping ciphertext between two encrypted columns fails decryption. A cell is bound to its column name, not its row, so moving a cell to another row of the same column is not detected. On decryption, values return with their exact original Arrow types and nullability.
 
 For formats that carry text rather than raw binary bytes (such as `csv` or `ndjson`), set `encoding "base64"`. `EncryptingSink` and `DecryptingSource` also wrap outside connector self-healing, so a recreated sink or source after a reconnect continues encrypting and decrypting.
 
 ## 4. Enable transport TLS and mutual TLS
 
-Connectors that speak TLS share `rustls` with the `aws-lc-rs` crypto provider and keep certificate verification on at all times. Handshakes offer the X25519MLKEM768 post-quantum hybrid key exchange first, then P-384, X25519 and P-256. Client connectors accept `tls` with `ca_file`, `cert_file`, `key_file`, `server_name`, and `use_platform_roots`; server listeners accept `tls` with `cert_file`, `key_file`, and `client_ca_file`.
+Connectors that speak TLS share `rustls` with the `aws-lc-rs` crypto provider and keep certificate verification on at all times. Handshakes offer the X25519MLKEM768 post-quantum hybrid key exchange first, then P-384, X25519 and P-256. The `peer` and `tcp` clients accept `tls` with `ca_file`, `cert_file`, `key_file`, `server_name`, and `use_platform_roots`. The OTLP sinks and pull sources accept `ca_file`, `cert_file`, `key_file`, and `use_platform_roots`, and refuse `server_name`: the url host must match the server certificate. The `http` client accepts `ca_file`, `cert_file`, and `key_file`. Server listeners accept `tls` with `cert_file`, `key_file`, and `client_ca_file`.
 
 | Connector | Where TLS lives | Mutual TLS | Page |
 |---|---|---|---|
@@ -168,7 +173,7 @@ Connectors that speak TLS share `rustls` with the `aws-lc-rs` crypto provider an
 | `otlp-metrics` / `otlp-logs` / `otlp-traces` | `config.tls` or `config.mode.tls` | `client_ca_file` + client `cert_file`/`key_file` | [OTLP metrics](@/service/connectors/otlp-metrics.md), [OTLP logs](@/service/connectors/otlp-logs.md), [OTLP traces](@/service/connectors/otlp-traces.md) |
 | `postgresql` | `connection.sslmode`, `sslrootcert`, `sslcert`, `sslkey` | client cert + `verify-ca` / `verify-full` | [PostgreSQL](@/service/connectors/postgresql.md) |
 | `mariadb` / MySQL | `connection.ssl_mode`, `ssl_ca` | TLS identity verification | [MariaDB](@/service/connectors/mariadb.md) |
-| `nats` | `connection.tls_*` and `tls_first` | client cert + CA verification | [NATS](@/service/connectors/nats.md) |
+| `nats` | `connection.tls { require tls_first root_certificates client_certificate client_key }` | `client_certificate` + `client_key` | [NATS](@/service/connectors/nats.md) |
 | `s3` | HTTPS endpoint + `connection.encryption` (`sse_s3`, `sse_kms`, `sse_c`) | endpoint HTTPS | [S3](@/service/connectors/s3.md) |
 | `turso` | `encryption.cipher` + `hexkey` (`aes256gcm`) | local page encryption | [Turso](@/service/connectors/turso.md) |
 
@@ -238,12 +243,15 @@ Set one and only one of `env`, `file`, `hex`, or `base64` on each `key`.
 
 ### tls (client connectors)
 
+The full set below is what `peer` and `tcp` take. The OTLP sinks and pull sources take every key but
+`server_name`; the `http` client takes `ca_file`, `cert_file`, and `key_file`.
+
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `ca_file` | string | none | PEM bundle of trusted CA certificates |
 | `cert_file` | string | none | client certificate chain PEM for mutual TLS; pairs with `key_file` |
 | `key_file` | string | none | client private key PEM; pairs with `cert_file` |
-| `server_name` | string | derived from URL or `connect` | optional SNI and hostname/IP override |
+| `server_name` | string | derived from `connect` | `peer` and `tcp` only: SNI and hostname/IP override |
 | `use_platform_roots` | bool | `#true` | keep OS platform trust roots alongside `ca_file`; `#false` trusts `ca_file` alone |
 
 ### tls (server listeners)

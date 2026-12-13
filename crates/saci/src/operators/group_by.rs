@@ -1,5 +1,6 @@
 //! Non-windowed relational `GROUP BY` aggregation operator.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
@@ -38,9 +39,10 @@ impl GroupBySystem {
     ///
     /// # Errors
     ///
-    /// Returns [`SaciError::Configuration`] when `aggregates` is empty or an
+    /// Returns [`SaciError::Configuration`] when `aggregates` is empty, an
     /// aggregate spec fails validation (for example an out-of-range
-    /// percentile).
+    /// percentile), or two output columns share a name (a repeated key, or
+    /// an aggregate whose output name equals a key or another aggregate's).
     pub fn new<I, S>(
         source_component: &str,
         target_component: &str,
@@ -59,13 +61,27 @@ impl GroupBySystem {
         for spec in &aggregates {
             spec.validate()?;
         }
+        let key_fields: Vec<String> = key_fields
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        let mut names = HashSet::with_capacity(key_fields.len() + aggregates.len());
+        let outputs = key_fields
+            .iter()
+            .cloned()
+            .chain(aggregates.iter().map(AggregateSpec::output_name));
+        for name in outputs {
+            if !names.insert(name.clone()) {
+                return Err(SaciError::configuration(format!(
+                    "group_by output column '{name}' appears twice; alias the aggregate \
+                     or drop the repeated key"
+                )));
+            }
+        }
         Ok(Self {
             source_component: intern_component_name(source_component),
             target_component: intern_component_name(target_component),
-            key_fields: key_fields
-                .into_iter()
-                .map(|s| s.as_ref().to_string())
-                .collect(),
+            key_fields,
             aggregates,
         })
     }
@@ -366,5 +382,22 @@ mod tests {
         };
         assert_eq!(values(0), vec![1, 2]);
         assert_eq!(values(1), vec![3]);
+    }
+
+    #[test]
+    fn colliding_output_names_are_refused() {
+        let err = GroupBySystem::new("Order", "S", ["count"], vec![AggregateSpec::count_all()])
+            .unwrap_err();
+        assert!(matches!(err, SaciError::Configuration { .. }), "{err:?}");
+        assert!(err.to_string().contains("'count'"), "{err}");
+        assert!(
+            GroupBySystem::new(
+                "Order",
+                "S",
+                ["region"],
+                vec![AggregateSpec::sum("amount"), AggregateSpec::sum("amount")],
+            )
+            .is_err()
+        );
     }
 }

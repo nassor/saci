@@ -107,7 +107,7 @@ which CI builds.
 crate-type = ["cdylib"]
 
 [dependencies]
-saci       = { version = "0.1", default-features = false, features = ["plugin"] }
+saci       = { version = "0.4", default-features = false, features = ["plugin"] }
 serde      = { workspace = true }
 ```
 

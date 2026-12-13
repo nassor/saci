@@ -67,7 +67,7 @@
 //!     let cancel = CancellationToken::new();
 //!     let _watchdog = spawn_watchdog(state.clone(), cancel.child_token());
 //!
-//!     let cfg = HttpConfig { bind: "127.0.0.1:8080".to_string(), enabled: true, control: true };
+//!     let cfg = HttpConfig { bind: "127.0.0.1:8080".to_string(), enabled: true, control: true, reload_body: false };
 //!     serve_http(&cfg, state, cancel).await.unwrap();
 //! }
 //! # }
@@ -228,7 +228,8 @@ impl ClusterSlot {
 /// lifecycle registry has no `/api/workflows`. In `mode "cluster"` the router
 /// carries `GET /api/cluster/members`, the three `POST /api/cluster/*` routes
 /// when `ServiceState::cluster_control` is set, and a 35 s request timeout
-/// in place of 10 s.
+/// in place of 10 s. The lifecycle backfill, reload and cursor-reset routes
+/// have no request timeout.
 ///
 /// The router is not bound to a port here; call [`serve_http`] for that.
 pub fn build_router(state: ServiceState) -> Router {
@@ -278,13 +279,17 @@ pub fn build_router(state: ServiceState) -> Router {
         Duration::from_secs(10)
     };
 
-    router
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            timeout,
-        ))
-        .with_state(state)
+    let mut router = router.layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        timeout,
+    ));
+    // Merged after the timeout layer, so a backfill, reload or cursor reset
+    // is not cut at the request timeout.
+    if state.lifecycle.is_some() {
+        router = router.merge(lifecycle::long_routes());
+    }
+
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
 /// Spawn the liveness watchdog task.
@@ -886,6 +891,7 @@ mod tests {
             bind: addr.to_string(),
             enabled: true,
             control: false,
+            reload_body: false,
         };
         let cancel = CancellationToken::new();
 
@@ -935,6 +941,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             enabled: true,
             control: false,
+            reload_body: false,
         };
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -955,6 +962,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             enabled: false,
             control: false,
+            reload_body: false,
         };
         let cancel = CancellationToken::new();
 
@@ -1020,6 +1028,123 @@ mod tests {
             .unwrap();
         assert_eq!(replay.status(), 404);
 
+        cancel.cancel();
+    }
+
+    /// A standalone state whose reload channel is answered by `answer`, and the bodies the
+    /// reload loop received.
+    fn reload_state(
+        reload_body: bool,
+        answer: impl Fn() -> Result<
+            crate::inspector_wire::ReloadReport,
+            super::super::lifecycle::ReloadError,
+        > + Send
+        + 'static,
+        delay: Duration,
+    ) -> (ServiceState, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        use super::super::lifecycle::{LifecycleRegistryBuilder, ReloadEnvelope};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ReloadEnvelope>();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Some(envelope) = rx.recv().await {
+                seen.lock().unwrap().push(envelope.kdl);
+                tokio::time::sleep(delay).await;
+                let _ = envelope.reply.send(answer());
+            }
+        });
+        let registry = LifecycleRegistryBuilder::new()
+            .reload_channel(tx)
+            .reload_body(reload_body)
+            .build();
+        let mut state = make_state(ServiceModeLabel::Standalone);
+        state.lifecycle = Some(Arc::new(registry));
+        (state, received)
+    }
+
+    #[tokio::test]
+    async fn a_reload_body_needs_reload_body_enabled() {
+        let ok = || Ok(crate::inspector_wire::ReloadReport::default());
+        let (state, received) = reload_state(false, ok, Duration::ZERO);
+        let (addr, cancel, _handle) = bind_server(state).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/reload");
+
+        let refused = client
+            .post(&url)
+            .body("mode \"standalone\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 403);
+        let text = refused.text().await.unwrap();
+        assert!(text.contains("reload_body #true"), "{text}");
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "a refused body reaches no reload"
+        );
+        let empty = client.post(&url).send().await.unwrap();
+        assert_eq!(empty.status(), 200);
+        assert_eq!(*received.lock().unwrap(), vec![None]);
+        cancel.cancel();
+
+        let (state, received) = reload_state(true, ok, Duration::ZERO);
+        let (addr, cancel, _handle) = bind_server(state).await;
+        let url = format!("http://{addr}/api/service/reload");
+        let accepted = client.post(&url).body("cfg").send().await.unwrap();
+        assert_eq!(accepted.status(), 200);
+        let empty = client.post(&url).send().await.unwrap();
+        assert_eq!(empty.status(), 200);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![Some("cfg".to_string()), None]
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_reload_applied_with_errors_is_500_and_a_refused_one_400() {
+        use super::super::lifecycle::ReloadError;
+        crate::service::install_aws_lc_rs_provider();
+        let client = reqwest::Client::new();
+        for (answer, status, text) in [
+            (
+                ReloadError::Applied("sink 'x' did not drain".to_string()),
+                500,
+                "reload applied with errors: sink 'x' did not drain",
+            ),
+            (
+                ReloadError::Rejected("bad config".to_string()),
+                400,
+                "reload failed: bad config",
+            ),
+        ] {
+            let (state, _) = reload_state(false, move || Err(answer.clone()), Duration::ZERO);
+            let (addr, cancel, _handle) = bind_server(state).await;
+            let resp = client
+                .post(format!("http://{addr}/api/reload"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status);
+            let body = resp.text().await.unwrap();
+            assert!(body.contains(text), "{body}");
+            cancel.cancel();
+        }
+    }
+
+    /// A reload outlasts the 10 s request timeout the other routes keep.
+    #[tokio::test]
+    async fn a_reload_is_not_cut_at_the_request_timeout() {
+        let ok = || Ok(crate::inspector_wire::ReloadReport::default());
+        let (state, _) = reload_state(false, ok, Duration::from_secs(11));
+        let (addr, cancel, _handle) = bind_server(state).await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/reload"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
         cancel.cancel();
     }
 }

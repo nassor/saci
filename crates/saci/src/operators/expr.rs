@@ -39,7 +39,11 @@ use arrow_arith::boolean::{and_kleene, is_not_null, is_null, not, or_kleene};
 use arrow_arith::numeric::{add, div, mul, neg, rem, sub};
 use arrow_array::builder::StringBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Decimal128Type, Float32Type, Float64Type, Int64Type, UInt32Type};
+use arrow_array::temporal_conversions::as_datetime_with_timezone;
+use arrow_array::timezone::Tz;
+use arrow_array::types::{
+    Decimal128Type, Float32Type, Float64Type, Int64Type, TimestampMillisecondType, UInt32Type,
+};
 use arrow_array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray, Datum, Decimal128Array,
     Float32Array, Float64Array, Int64Array, PrimitiveArray, RecordBatch, RecordBatchOptions,
@@ -232,11 +236,11 @@ pub enum ScalarFunc {
     /// `ABS(x)`: exact for integers and decimals; `ABS` of the minimum signed
     /// integer is an error.
     Abs,
-    /// `CEIL(x)`
+    /// `CEIL(x)` / `CEILING(x)`: returns `Float64`.
     Ceil,
-    /// `FLOOR(x)`
+    /// `FLOOR(x)`: returns `Float64`.
     Floor,
-    /// `ROUND(x[, decimals])`
+    /// `ROUND(x[, decimals])`: returns `Float64`.
     Round,
     /// `SQRT(x)`
     Sqrt,
@@ -250,7 +254,11 @@ pub enum ScalarFunc {
     NullIf,
     /// `EPOCH_MS(ts)` — extracts integer milliseconds since Unix epoch.
     EpochMs,
-    /// `DATE_TRUNC(unit, ts)` — truncates timestamp/epoch-ms to `'second'|'minute'|'hour'|'day'`.
+    /// `DATE_TRUNC(unit, ts)`: truncates a timestamp or epoch-ms value to a
+    /// `'millisecond'`, `'second'`, `'minute'`, `'hour'` or `'day'` boundary.
+    /// A zoned timestamp truncates in the wall time of its zone and keeps the
+    /// zone; one whose truncated wall time does not exist (a DST gap)
+    /// truncates in UTC.
     DateTrunc,
     /// `REGEXP_LIKE(s, pattern[, flags])` / `REGEXP_MATCH(s, pattern[, flags])`;
     /// `flags` is any of `i` (ignore case), `c` (case-sensitive), `m`
@@ -1431,10 +1439,15 @@ pub(crate) fn coerce_pair(
     if rt == DataType::Null {
         return Ok((l, r.map(|a| cast_array(a, &lt))?));
     }
+    // A narrowed literal has the normalised type, so the column side is
+    // brought to it as well (a dictionary to its values, `Float16` to
+    // `Float32`, a narrow decimal to `Decimal128`).
     if let Some(one) = ll.and_then(|lit| narrow_literal(lit, &rt, kind)) {
+        let r = cast_value(r, &normalize(&rt))?;
         return Ok((l.with_array(one), r));
     }
     if let Some(one) = rl.and_then(|lit| narrow_literal(lit, &lt, kind)) {
+        let l = cast_value(l, &normalize(&lt))?;
         return Ok((l, r.with_array(one)));
     }
     if kind == PairKind::Compare {
@@ -1803,10 +1816,11 @@ fn eval_in_list(
                 .collect();
             match narrowed {
                 Some(items) => {
+                    let probe = cast_value(lhs.clone(), &normalize(lhs.data_type()))?;
                     let mut parts = Vec::with_capacity(items.len());
                     for item in items {
                         parts.push(
-                            eq(&lhs, &Scalar::new(item))
+                            eq(&probe, &Scalar::new(item))
                                 .map_err(|e| SaciError::generic(format!("IN compare: {e}")))?,
                         );
                     }
@@ -2271,6 +2285,15 @@ fn eval_date_trunc(unit: &Value, ts: &Value, len: usize) -> SaciResult<Value> {
     let unit_col = StrCol::new(&units, unit.is_scalar());
     let ms = epoch_ms_array(ts.array())?;
     let ms_col = NumCol::<Int64Type>::new(&ms, ts.is_scalar());
+    let zone = match ts.data_type() {
+        DataType::Timestamp(_, Some(name)) => {
+            let tz = name.parse::<Tz>().map_err(|e| {
+                SaciError::configuration(format!("DATE_TRUNC time zone '{name}': {e}"))
+            })?;
+            Some((name.clone(), tz))
+        }
+        _ => None,
+    };
     let mut out: Vec<Option<i64>> = Vec::with_capacity(n);
     let mut step_of: Option<(&str, i64)> = None;
     for i in 0..n {
@@ -2286,15 +2309,43 @@ fn eval_date_trunc(unit: &Value, ts: &Value, len: usize) -> SaciResult<Value> {
                 step
             }
         };
-        let truncated = t
-            .checked_sub(t.rem_euclid(step))
-            .ok_or_else(|| SaciError::generic("DATE_TRUNC result out of range"))?;
+        let local = zone.as_ref().and_then(|(_, tz)| trunc_local(t, step, *tz));
+        let truncated = match local {
+            Some(v) => v,
+            None => t
+                .checked_sub(t.rem_euclid(step))
+                .ok_or_else(|| SaciError::generic("DATE_TRUNC result out of range"))?,
+        };
         out.push(Some(truncated));
     }
-    Ok(Value::from_shape(
-        Arc::new(TimestampMillisecondArray::from(out)),
-        scalar,
-    ))
+    let out = TimestampMillisecondArray::from(out).with_timezone_opt(zone.map(|(name, _)| name));
+    Ok(Value::from_shape(Arc::new(out), scalar))
+}
+
+/// Wall-clock milliseconds in `tz` of the instant `utc_ms`.
+fn local_ms(utc_ms: i64, tz: Tz) -> Option<i64> {
+    as_datetime_with_timezone::<TimestampMillisecondType>(utc_ms, tz)
+        .map(|d| d.naive_local().and_utc().timestamp_millis())
+}
+
+/// Truncates `utc_ms` to `step` in the wall time of `tz` and maps the result
+/// back to UTC, taking the earlier instant when the local time occurs twice.
+/// `None` when the truncated local time does not exist (a DST gap) or is out
+/// of range; the caller then truncates in UTC.
+fn trunc_local(utc_ms: i64, step: i64, tz: Tz) -> Option<i64> {
+    const DAY_MS: i64 = 86_400_000;
+    let local = local_ms(utc_ms, tz)?;
+    let target = local.checked_sub(local.rem_euclid(step))?;
+    // Zone offsets a day either side cover any single transition near
+    // `target`; a candidate is valid when it reads back as `target`.
+    [target.checked_sub(DAY_MS)?, target.checked_add(DAY_MS)?]
+        .into_iter()
+        .filter_map(|probe| {
+            let offset = local_ms(probe, tz)? - probe;
+            let candidate = target.checked_sub(offset)?;
+            (local_ms(candidate, tz)? == target).then_some(candidate)
+        })
+        .min()
 }
 
 fn eval_call(func: ScalarFunc, args: &[Expr], batch: &RecordBatch) -> SaciResult<Value> {
@@ -2871,6 +2922,13 @@ pub(crate) fn tokenize(input: &str) -> SaciResult<Vec<Token>> {
                 let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == quote {
+                        // A doubled quote is an escaped quote, as `''` is in
+                        // a string literal.
+                        if chars.get(i + 1) == Some(&quote) {
+                            s.push(quote);
+                            i += 2;
+                            continue;
+                        }
                         i += 1;
                         closed = true;
                         break;
@@ -4827,5 +4885,74 @@ mod semantics_tests {
         let same = sub_batch(&b, &all, &[&a_plus_one]).unwrap();
         assert!(Arc::ptr_eq(same.column(0), b.column(0)));
         assert_eq!(same.num_columns(), 3);
+    }
+
+    #[test]
+    fn a_narrowed_literal_meets_a_normalised_column() {
+        let dec64: ArrayRef = Arc::new(
+            arrow_array::Decimal64Array::from(vec![1050_i64, 10000])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        let half: ArrayRef =
+            arrow_cast::cast(&Float32Array::from(vec![0.5, 2.0]), &DataType::Float16).unwrap();
+        let dict: ArrayRef = Arc::new(
+            arrow_array::DictionaryArray::<arrow_array::types::Int8Type>::try_new(
+                arrow_array::Int8Array::from(vec![0, 1]),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            )
+            .unwrap(),
+        );
+        let b = batch(vec![("x", dec64), ("f", half), ("d", dict)]);
+        // 10.50 and 100.00.
+        assert_eq!(bools(&b, "x > 50"), [Some(false), Some(true)]);
+        assert_eq!(bools(&b, "50 < x"), [Some(false), Some(true)]);
+        assert_eq!(bools(&b, "x IN (100)"), [Some(false), Some(true)]);
+        assert_eq!(bools(&b, "f > 1"), [Some(false), Some(true)]);
+        let sum = eval_sql(&b, "d + 1").unwrap();
+        let sum = arrow_cast::cast(&sum, &DataType::Int64).unwrap();
+        assert_eq!(
+            sum.as_primitive::<Int64Type>().iter().collect::<Vec<_>>(),
+            [Some(2), Some(3)]
+        );
+    }
+
+    #[test]
+    fn date_trunc_truncates_in_the_inputs_zone() {
+        let zoned = |zone: &str, ms: Vec<i64>| -> ArrayRef {
+            Arc::new(TimestampMillisecondArray::from(ms).with_timezone(zone))
+        };
+        // 06:00 and 06:15 wall time at +05:30.
+        let b = batch(vec![(
+            "ts",
+            zoned("+05:30", vec![1_767_227_400_000, 1_767_228_300_000]),
+        )]);
+        assert_eq!(
+            bools(&b, "DATE_TRUNC('hour', ts) = ts"),
+            [Some(true), Some(false)]
+        );
+        let expected = DataType::Timestamp(TimeUnit::Millisecond, Some("+05:30".into()));
+        let out = eval_sql(&b, "DATE_TRUNC('hour', ts)").unwrap();
+        assert_eq!(out.data_type(), &expected);
+        assert_eq!(
+            Expr::parse("DATE_TRUNC('hour', ts)")
+                .unwrap()
+                .data_type(&b.schema())
+                .unwrap(),
+            expected
+        );
+
+        // 2026-03-08T15:00Z is 11:00 EDT on the day New York moves its
+        // clocks forward; local midnight was still EST, 05:00Z.
+        let b = batch(vec![(
+            "ts",
+            zoned("America/New_York", vec![1_772_982_000_000]),
+        )]);
+        let out = eval_sql(&b, "DATE_TRUNC('day', ts)").unwrap();
+        assert_eq!(
+            out.as_primitive::<arrow_array::types::TimestampMillisecondType>()
+                .value(0),
+            1_772_946_000_000
+        );
     }
 }

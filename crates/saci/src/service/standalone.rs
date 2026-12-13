@@ -139,6 +139,7 @@ use super::config::RunMode;
 use super::dlq::ReplayCtx;
 use super::flow::{Carry, FlowAdjustment, FlowController, FlowOutcome, FlowSample};
 use super::lifecycle::RunControl;
+use super::redb_state::SourceCursorMeta;
 #[cfg(feature = "windows")]
 use super::runner::advance_watermark;
 use super::runner::{
@@ -400,6 +401,24 @@ pub(crate) async fn run(
         .as_ref()
         .filter(|_| batch_resume)
         .map(|client| Checkpointer::new(Arc::clone(client), &workflow_id, Instant::now()));
+    // A checkpoint's arrival count spans runs: each source starts from its persisted cursor,
+    // which every checkpoint below also writes, as the stream runner seeds its count.
+    let mut items_base = vec![0u64; n];
+    if let Some(client) = state.as_ref().filter(|_| checkpointer.is_some()) {
+        for &si in &source_indices {
+            match client.load_source_cursor(&workflow_id, &ids[si]).await {
+                Ok(Some(meta)) => items_base[si] = meta.items_processed,
+                Ok(None) => {}
+                Err(e) => {
+                    if let Some(l) = &lineage {
+                        l.emit_fail(&workflow_id, &lineage_run_id, &e.message());
+                        l.flush().await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
     // A windowed processor node carries its state across passes whatever the
     // store says. A `window` block is the declaration that this node
     // accumulates event-time state over more than one pass, and a backlog
@@ -535,16 +554,39 @@ pub(crate) async fn run(
         {
             match runner::carried_blobs(&states, &runtimes, &processor_indices, &state_carry) {
                 Ok(blobs) => {
+                    let items = |si: usize| items_base[si] + node_stats[si].batches;
                     cp.take(
                         Instant::now(),
                         &ids,
                         &source_indices,
                         &sources,
-                        |si| node_stats[si].batches,
+                        items,
                         &processor_indices,
                         &blobs,
                     )
                     .await;
+                    if let Some(client) = &state {
+                        for &si in &source_indices {
+                            let meta = SourceCursorMeta {
+                                items_processed: items(si),
+                                last_batch_at_ms: wall_ms(),
+                            };
+                            if let Err(_e) = client
+                                .save_source_cursor(&workflow_id, &ids[si], meta)
+                                .await
+                            {
+                                #[cfg(feature = "tracing")]
+                                tracing::warn!(
+                                    workflow = %workflow_id,
+                                    source = %ids[si],
+                                    error = %_e,
+                                    "source cursor not written; the next checkpoint retries"
+                                );
+                                #[cfg(not(feature = "tracing"))]
+                                let _ = _e;
+                            }
+                        }
+                    }
                 }
                 Err(_e) => {
                     #[cfg(feature = "tracing")]
@@ -725,6 +767,12 @@ pub(crate) async fn run(
                                 match result {
                                     Ok(None) => {
                                         let corrupt = source.drain_corrupt();
+                                        super::dlq::warn_dropped_corrupt(
+                                            on_corrupt[i],
+                                            &workflow_id,
+                                            &ids[i],
+                                            &corrupt,
+                                        );
                                         if !corrupt.is_empty()
                                             && on_corrupt[i]
                                                 == crate::service::config::CorruptRecordPolicy::Dlq
@@ -739,6 +787,12 @@ pub(crate) async fn run(
                                     }
                                     Ok(Some(batch)) => {
                                         let corrupt = source.drain_corrupt();
+                                        super::dlq::warn_dropped_corrupt(
+                                            on_corrupt[i],
+                                            &workflow_id,
+                                            &ids[i],
+                                            &corrupt,
+                                        );
                                         if !corrupt.is_empty()
                                             && on_corrupt[i]
                                                 == crate::service::config::CorruptRecordPolicy::Dlq
@@ -767,6 +821,12 @@ pub(crate) async fn run(
                                     }
                                     Err(_e) => {
                                         let corrupt = source.drain_corrupt();
+                                        super::dlq::warn_dropped_corrupt(
+                                            on_corrupt[i],
+                                            &workflow_id,
+                                            &ids[i],
+                                            &corrupt,
+                                        );
                                         if !corrupt.is_empty()
                                             && on_corrupt[i]
                                                 == crate::service::config::CorruptRecordPolicy::Dlq
@@ -3275,6 +3335,144 @@ mod tests {
                 1,
                 "a clock step onto the tick must fire it once"
             );
+            driver_cancel.cancel();
+        };
+
+        let (stats, ()) = tokio::join!(built.run(options), driver);
+        stats.expect("cron run succeeds cleanly on cancel");
+    }
+
+    /// A [`PerPassSource`] that moves the wall clock to `jump_to` during its first pass.
+    struct ClockJumpSource {
+        inner: PerPassSource,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        jump_to: Option<u64>,
+    }
+
+    #[async_trait]
+    impl crate::io::Source for ClockJumpSource {
+        fn schema(&self) -> Arc<Schema> {
+            schema()
+        }
+
+        async fn next_batch(&mut self) -> crate::SaciResult<Option<RecordBatch>> {
+            if let Some(to) = self.jump_to.take() {
+                self.clock.store(to, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.next_batch().await
+        }
+
+        async fn finish(&mut self) -> crate::SaciResult<()> {
+            self.inner.finish().await
+        }
+    }
+
+    /// Yield to the runner and move the paused tokio clock by one wait slice.
+    async fn one_slice() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(tokio::time::Duration::from_millis(100)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticks_missed_during_a_pass_run_once_at_the_next_match() {
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(may_first_ms(10, 0, 30)));
+        let (sink, _delivered) = ProbeSink::new(SinkBehaviour::Quiet);
+        let built = BuiltWorkflow::builder("cron-w")
+            .source(
+                "src",
+                "V",
+                ClockJumpSource {
+                    inner: PerPassSource {
+                        served_this_pass: false,
+                        passes: Arc::clone(&passes),
+                    },
+                    clock: Arc::clone(&clock),
+                    // The 10:01 pass runs until 10:03:30, past the 10:02 and 10:03 ticks.
+                    jump_to: Some(may_first_ms(10, 3, 30)),
+                },
+            )
+            .sink("out", "V", sink)
+            .link("src", "out")
+            .run_mode(RunMode::Cron {
+                expr: "0 * * * * *".to_string(),
+                timezone: Some("UTC".to_string()),
+            })
+            .build()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let driver_cancel = cancel.clone();
+        let options = RunOptions::new(cancel).wall_clock({
+            let clock = Arc::clone(&clock);
+            move || clock.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let seen = || passes.load(std::sync::atomic::Ordering::SeqCst);
+        let driver = async {
+            one_slice().await;
+            clock.store(may_first_ms(10, 1, 0), std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                one_slice().await;
+            }
+            assert_eq!(
+                seen(),
+                1,
+                "the 10:01 tick runs once and the missed ticks do not"
+            );
+            clock.store(may_first_ms(10, 4, 0), std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                one_slice().await;
+            }
+            assert_eq!(seen(), 2, "the next match runs exactly one further pass");
+            driver_cancel.cancel();
+        };
+
+        let (stats, ()) = tokio::join!(built.run(options), driver);
+        stats.expect("cron run succeeds cleanly on cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_during_the_cron_wait_parks_and_a_resume_recomputes_the_target() {
+        let (built, passes) = cron_workflow("0 * * * * *");
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(may_first_ms(10, 0, 30)));
+        let (handle, gate) = crate::service::lifecycle::PauseHandle::new();
+        let control = crate::service::lifecycle::RunControl::new(CancellationToken::new(), gate);
+        let driver_cancel = control.cancel.clone();
+        let options = RunOptions::new(control).wall_clock({
+            let clock = Arc::clone(&clock);
+            move || clock.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let seen = || passes.load(std::sync::atomic::Ordering::SeqCst);
+        let parked = handle.parked();
+        let driver = async {
+            one_slice().await;
+            handle.request_pause();
+            one_slice().await;
+            assert!(
+                *parked.borrow(),
+                "a pause during the cron wait parks the runner"
+            );
+            // While parked the wall clock passes the 10:01 target the wait was holding.
+            clock.store(may_first_ms(10, 5, 30), std::sync::atomic::Ordering::SeqCst);
+            handle.request_resume();
+            for _ in 0..5 {
+                one_slice().await;
+            }
+            assert!(!*parked.borrow());
+            assert_eq!(
+                seen(),
+                0,
+                "the resumed wait targets 10:06, not the stale 10:01"
+            );
+            clock.store(may_first_ms(10, 6, 0), std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                one_slice().await;
+            }
+            assert_eq!(seen(), 1);
             driver_cancel.cancel();
         };
 

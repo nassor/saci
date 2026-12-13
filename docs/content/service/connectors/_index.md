@@ -208,7 +208,7 @@ connectors it keeps:
 
 ```toml
 [dependencies]
-saci = { version = "0.3", default-features = false, features = ["service", "connector-file", "codec-csv"] }
+saci = { version = "0.4", default-features = false, features = ["service", "connector-file", "codec-csv"] }
 ```
 
 Its `main` hands the connector to the same `serve` and `validate` subcommands as `saci-service`:

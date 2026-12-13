@@ -86,12 +86,17 @@ impl KeySpec {
         use crate::crypto::KeyMaterial;
 
         if let Some(var) = &self.env {
-            let val = std::env::var(var).map_err(|e| {
+            // The error never carries the variable's value: it may be key material.
+            let val = zeroize::Zeroizing::new(std::env::var(var).map_err(|e| {
+                let why = match e {
+                    std::env::VarError::NotPresent => "is not set",
+                    std::env::VarError::NotUnicode(_) => "is not valid UTF-8",
+                };
                 SaciError::configuration(format!(
-                    "encryption.key '{}': cannot read env var '{var}': {e}",
+                    "encryption.key '{}': env var '{var}' {why}",
                     self.id
                 ))
-            })?;
+            })?);
             let trimmed = val.trim();
             return if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
                 KeyMaterial::from_hex(trimmed)
@@ -495,6 +500,46 @@ mod tests {
         node(None)
             .validate("source 'in' decrypt", false)
             .expect("a source decrypt block without one is fine");
+    }
+
+    #[cfg(all(feature = "crypto", unix))]
+    #[test]
+    fn a_key_env_var_that_is_not_utf8_is_named_without_its_value() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let var = "SACI_TEST_KEY_NOT_UTF8";
+        let value = std::ffi::OsStr::from_bytes(b"secret\xff\xfekey");
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var(var, value) };
+        let spec = KeySpec {
+            id: "k1".to_string(),
+            env: Some(var.to_string()),
+            file: None,
+            hex: None,
+            base64: None,
+        };
+
+        let err = spec.load_material().expect_err("not a key");
+        let shown = err.to_string();
+        assert!(shown.contains("is not valid UTF-8"), "got: {shown}");
+        assert!(
+            !shown.contains("secret") && !shown.contains(&format!("{value:?}")),
+            "the value leaked: {shown}"
+        );
+    }
+
+    #[test]
+    fn source_decrypt_refuses_an_active_key() {
+        let mut spec = node(None);
+        spec.active_key = Some("k1".to_string());
+        let err = spec
+            .validate("source 'in' decrypt", false)
+            .expect_err("decryption reads the key id from each envelope");
+        assert!(
+            err.message()
+                .contains("'active_key' is not allowed on source decrypt"),
+            "got: {err}"
+        );
     }
 
     #[test]

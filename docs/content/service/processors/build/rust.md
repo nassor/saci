@@ -112,7 +112,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-saci = { version = "0.1", default-features = false, features = ["processor"] }
+saci = { version = "0.4", default-features = false, features = ["processor"] }
 # `#[derive(Component)]` requires `Serialize`/`Deserialize` alongside it, and
 # serde's own expansion names the literal `serde` crate at the call site, so it
 # is a direct dependency rather than a re-export.

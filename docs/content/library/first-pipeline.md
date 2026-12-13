@@ -41,7 +41,7 @@ Runs the same on Linux, macOS and Windows (PowerShell). Step 1 is done when
 ## 2. Add the dependencies
 
 The engine is `saci`, with its default `engine` feature; the code below imports it as `saci::`.
-Inside the clone, it is a path dependency (`saci = "0.1"` selects the crates.io release instead):
+Inside the clone, it is a path dependency (`saci = "0.4"` selects the crates.io release instead):
 
 ```toml,name=The Cargo.toml dependencies
 [dependencies]

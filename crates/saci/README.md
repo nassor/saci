@@ -24,7 +24,7 @@ the engine alone.
 
 ```toml
 [dependencies]
-saci = "0.1"
+saci = "0.4"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -80,7 +80,7 @@ async fn main() -> SaciResult<()> {
 }
 ```
 
-The package carries nine runnable examples in `examples/`. From a clone of the repository:
+The package carries ten runnable examples in `examples/`. From a clone of the repository:
 
 ```bash
 cargo run -p saci --example first_pipeline
@@ -99,7 +99,7 @@ pipeline built for wasm32-wasip3 against the `processor` feature, which leaves t
 
 ```toml
 [dependencies]
-saci = { version = "0.1", default-features = false, features = ["processor"] }
+saci = { version = "0.4", default-features = false, features = ["processor"] }
 ```
 
 [Your first pipeline](https://nassor.github.io/saci/service/first-pipeline/) writes a config and a

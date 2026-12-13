@@ -194,12 +194,14 @@ fn resolve_heal(
 
 /// What a sink's connector answers for a second build, narrowed by its bound codec.
 ///
-/// An encrypted codec seals a stream at `finish`, so a rebuilt sink would leave a second,
-/// unfinished stream in an appending file: the connector cannot see that, this can.
-fn sink_rebuild(rebuild: Rebuild, codec: Option<&CodecSpec>) -> Rebuild {
-    if codec
-        .and_then(|c| c.encryption.as_ref())
-        .is_some_and(|e| e.enabled)
+/// An encrypted codec seals a stream at `finish`, so a rebuilt `file` sink would leave a
+/// second, unfinished stream in the file it appends to: the connector cannot see that, this
+/// can. A sink that sends each batch or object on its own leaves no stream behind.
+fn sink_rebuild(rebuild: Rebuild, connector: &str, codec: Option<&CodecSpec>) -> Rebuild {
+    if connector == "file"
+        && codec
+            .and_then(|c| c.encryption.as_ref())
+            .is_some_and(|e| e.enabled)
     {
         Rebuild::No(
             "an encrypted stream is sealed once at finish, so a second build would leave \
@@ -208,6 +210,42 @@ fn sink_rebuild(rebuild: Rebuild, codec: Option<&CodecSpec>) -> Rebuild {
     } else {
         rebuild
     }
+}
+
+/// The formats whose readers and message decoders isolate one corrupt record.
+const ISOLATING_FORMATS: [&str; 3] = ["ndjson", "csv", "avro"];
+
+/// Refuse an `on_corrupt` other than `fail` on a source whose bound codec would isolate no
+/// record. An `ndjson`, `csv` or `avro` codec isolates a line or payload, an `encryption`
+/// block a message that does not decrypt, and a `decrypt` block a row whose field does not.
+/// A source without a codec isolates records itself or not at all, so it is not checked.
+fn check_on_corrupt(
+    spec: &super::config::SourceSpec,
+    on_corrupt: CorruptRecordPolicy,
+    workflow: &WorkflowSpec,
+) -> SaciResult<()> {
+    if on_corrupt == CorruptRecordPolicy::Fail || spec.decrypt.is_some() {
+        return Ok(());
+    }
+    let Some(codec) = spec
+        .codec
+        .as_deref()
+        .and_then(|tid| workflow.codecs.iter().find(|c| c.id == tid))
+    else {
+        return Ok(());
+    };
+    if ISOLATING_FORMATS.contains(&codec.format.as_str())
+        || codec.encryption.as_ref().is_some_and(|e| e.enabled)
+    {
+        return Ok(());
+    }
+    Err(SaciError::configuration(format!(
+        "source '{}': on_corrupt=\"{}\" needs an ndjson, csv or avro codec; '{}' cannot \
+         isolate a corrupt record",
+        spec.id,
+        on_corrupt.as_str(),
+        codec.format
+    )))
 }
 
 /// The reason of an answer for a connector this crate does not ship: an embedder's connector
@@ -298,17 +336,31 @@ pub(crate) fn reload_blockers(old: &WorkflowSpec, new: &WorkflowSpec) -> Vec<Str
 }
 
 /// The nodes of `candidate`, a backfill's copy of a workflow, that would take the very resource
-/// a node of the live workflow `live` holds: same role, id and connector, equal config, and a
-/// connector whose instances exclude each other.
+/// a node of the live workflow `live` holds: same role, id and connector, and either an equal
+/// config on a connector whose instances exclude each other, or a source that would share the
+/// live one's external read position ([`shared_position`]).
 pub(crate) fn backfill_conflicts(live: &WorkflowSpec, candidate: &WorkflowSpec) -> Vec<String> {
     let mut conflicts = Vec::new();
     for node in &candidate.sources {
+        let Some(live_node) = live
+            .sources
+            .iter()
+            .find(|l| l.id == node.id && l.connector == node.connector)
+        else {
+            continue;
+        };
         if let Some(reason) = exclusive_reason(&node.connector, Role::Source, &node.config)
-            && live.sources.iter().any(|l| {
-                l.id == node.id && l.connector == node.connector && l.config == node.config
-            })
+            && live_node.config == node.config
         {
             conflicts.push(format!("source '{}': {reason}", node.id));
+        } else if let Some(shared) =
+            shared_position(&node.connector, &live_node.config, &node.config)
+        {
+            conflicts.push(format!(
+                "source '{}': it would share the live workflow's {shared}; give the backfill \
+                 its own through a param",
+                node.id
+            ));
         }
     }
     for node in &candidate.sinks {
@@ -321,6 +373,58 @@ pub(crate) fn backfill_conflicts(live: &WorkflowSpec, candidate: &WorkflowSpec) 
         }
     }
     conflicts
+}
+
+/// The external read position two configs of one source connector would share, named for
+/// the error, or `None` when each keeps its own.
+///
+/// `kafka`: the same `group_id` (absent is `"saci"`) on the same `topic`. `nats`: the same
+/// `durable_name` or `consumer_name`. `postgresql`, `mariadb`, `turso`, `clickhouse`: the same
+/// `name` and `offset_table` (absent equals absent). `file`: the same `state_path`.
+fn shared_position(connector: &str, live: &ConfigValue, candidate: &ConfigValue) -> Option<String> {
+    fn top<'a>(config: &'a ConfigValue, key: &str) -> Option<&'a ConfigValue> {
+        config.get(key)
+    }
+    fn deep<'a>(config: &'a ConfigValue, key: &str) -> Option<&'a ConfigValue> {
+        match config {
+            ConfigValue::Object(map) => map
+                .get(key)
+                .or_else(|| map.values().find_map(|v| deep(v, key))),
+            ConfigValue::Array(items) => items.iter().find_map(|v| deep(v, key)),
+            _ => None,
+        }
+    }
+    fn text(value: &ConfigValue) -> String {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)
+    }
+    match connector {
+        "kafka" => {
+            let group =
+                |c: &ConfigValue| top(c, "group_id").map_or_else(|| "saci".to_string(), text);
+            let (g, other) = (group(live), group(candidate));
+            (g == other && top(live, "topic") == top(candidate, "topic"))
+                .then(|| format!("consumer group '{g}'"))
+        }
+        "nats" => ["durable_name", "consumer_name"].iter().find_map(|key| {
+            match (deep(live, key)?.as_str(), deep(candidate, key)?.as_str()) {
+                (Some(a), Some(b)) if a == b => Some(format!("JetStream consumer '{a}'")),
+                _ => None,
+            }
+        }),
+        "postgresql" | "mariadb" | "turso" | "clickhouse" => {
+            let name = top(live, "name")?;
+            (Some(name) == top(candidate, "name")
+                && deep(live, "offset_table") == deep(candidate, "offset_table"))
+            .then(|| format!("offset row '{}'", text(name)))
+        }
+        "file" => {
+            let path = deep(live, "state_path")?;
+            (Some(path) == deep(candidate, "state_path")).then(|| "watch state file".to_string())
+        }
+        _ => None,
+    }
 }
 
 /// The factory settings a hot reload changes, kept so a failed reload can put them back.
@@ -689,6 +793,25 @@ pub struct BuiltNode {
     pub(crate) edge_evolutions: Vec<EvolutionPolicy>,
     /// Policy for corrupt source records (`fail`, `drop`, `dlq`).
     pub(crate) on_corrupt: CorruptRecordPolicy,
+}
+
+/// `schema_evolution` set on the source or sink `id` itself, if any.
+fn node_evolution(
+    workflow: &WorkflowSpec,
+    id: &str,
+) -> Option<super::config::SchemaEvolutionConfig> {
+    workflow
+        .sources
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| s.schema_evolution)
+        .or_else(|| {
+            workflow
+                .sinks
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.schema_evolution)
+        })
 }
 
 impl BuiltNode {
@@ -1510,19 +1633,14 @@ impl ServiceBuilder {
                     workflow.id, link.to
                 ))
             })?;
+            // Link, then the `from` node's own setting, then the `to` node's, then the
+            // workflow's; an explicit node `strict` wins over the workflow default.
             let edge_evolution = link
                 .schema_evolution
+                .or_else(|| node_evolution(workflow, &link.from))
+                .or_else(|| node_evolution(workflow, &link.to))
+                .or(workflow.schema_evolution)
                 .map(|c| c.policy())
-                .or_else(|| {
-                    if !nodes[from].evolution.is_strict() {
-                        Some(nodes[from].evolution)
-                    } else if !nodes[to].evolution.is_strict() {
-                        Some(nodes[to].evolution)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| workflow.schema_evolution.map(|c| c.policy()))
                 .unwrap_or_else(EvolutionPolicy::strict);
             let partition_by = link.partition_mode()?;
             nodes[from].downstream.push(BuiltEdge {
@@ -1680,6 +1798,7 @@ impl ServiceBuilder {
         };
 
         let on_corrupt = spec.on_corrupt.unwrap_or_default();
+        check_on_corrupt(spec, on_corrupt, workflow)?;
         let bound = spec.codec.as_deref().map(|tid| build.codecs[tid].clone());
         let rebuilder = Rebuilder::new(
             build.registry.clone(),
@@ -1748,6 +1867,7 @@ impl ServiceBuilder {
             build.heal,
             sink_rebuild(
                 connector.rebuild(Role::Sink, &spec.config),
+                &spec.connector,
                 spec.codec
                     .as_deref()
                     .and_then(|tid| workflow.codecs.iter().find(|c| c.id == tid)),
@@ -2302,6 +2422,34 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn on_corrupt_is_refused_for_a_codec_that_cannot_isolate_a_record() {
+        let mut workflow = WorkflowSpec::new("wf");
+        workflow
+            .codecs
+            .push(crate::service::config::CodecSpec::new("pq", "parquet"));
+        workflow
+            .codecs
+            .push(crate::service::config::CodecSpec::new("nd", "ndjson"));
+        let mut source = SourceSpec::new("in", "file", "Row");
+        source.codec = Some("pq".to_string());
+
+        let err = check_on_corrupt(&source, CorruptRecordPolicy::Drop, &workflow)
+            .expect_err("parquet isolates no record");
+        assert_eq!(err.category(), "configuration");
+        assert_eq!(
+            err.message(),
+            "source 'in': on_corrupt=\"drop\" needs an ndjson, csv or avro codec; 'parquet' \
+             cannot isolate a corrupt record"
+        );
+        check_on_corrupt(&source, CorruptRecordPolicy::Fail, &workflow)
+            .expect("fail needs no isolation");
+
+        source.codec = Some("nd".to_string());
+        check_on_corrupt(&source, CorruptRecordPolicy::Dlq, &workflow)
+            .expect("ndjson isolates a line");
+    }
+
     // ── Test helpers ──────────────────────────────────────────────────────────
 
     struct NoopSystem;
@@ -2445,6 +2593,55 @@ mod tests {
                 branch: None,
                 partition_by: None,
             }]
+        );
+    }
+
+    #[cfg(feature = "connector-channel")]
+    #[test]
+    fn an_explicit_strict_source_wins_over_a_compatible_workflow() {
+        let mut workflow = empty_workflow("w");
+        workflow.schema_evolution = Some(EvolutionPolicy::compatible().into());
+        workflow.sources.push(SourceSpec {
+            heal: None,
+            flow_control: None,
+            id: "src1".to_string(),
+            name: None,
+            connector: "noop".to_string(),
+            codec: None,
+            component: "comp1".to_string(),
+            retry: RetryConfig::default(),
+            decrypt: None,
+            schema_evolution: Some(EvolutionPolicy::strict().into()),
+            on_corrupt: None,
+            config: ConfigValue::Object(ConfigMap::new()),
+        });
+        workflow.sinks.push(SinkSpec {
+            heal: None,
+            id: "sink1".to_string(),
+            name: None,
+            connector: "noop".to_string(),
+            codec: None,
+            component: "comp1".to_string(),
+            retry: RetryConfig::default(),
+            encrypt: None,
+            schema_evolution: None,
+            config: ConfigValue::Object(ConfigMap::new()),
+        });
+        workflow.links.push(super::super::config::LinkSpec {
+            from: "src1".to_string(),
+            to: "sink1".to_string(),
+            branch: None,
+            schema_evolution: None,
+            partition_by: None,
+        });
+        let service = ServiceBuilder::empty()
+            .connector(NoopConnector)
+            .build(&base_config(workflow))
+            .unwrap_or_else(|e| panic!("build failed: {e}"))
+            .remove(0);
+        assert_eq!(
+            service.nodes[0].edge_evolution(0),
+            EvolutionPolicy::strict()
         );
     }
 
@@ -3535,6 +3732,64 @@ workflow "w" {
         assert!(backfill_conflicts(&kafka, &kafka).is_empty());
     }
 
+    fn object(pairs: &[(&str, &str)]) -> ConfigValue {
+        ConfigValue::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), ConfigValue::String(v.to_string())))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_backfill_sharing_the_kafka_consumer_group_conflicts() {
+        let live = node_workflow("w", Some(("kafka", object(&[("topic", "orders")]))), None);
+        let conflicts = backfill_conflicts(&live, &live);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("consumer group 'saci'"),
+            "{conflicts:?}"
+        );
+        let own = node_workflow(
+            "w",
+            Some((
+                "kafka",
+                object(&[("topic", "orders"), ("group_id", "saci-backfill")]),
+            )),
+            None,
+        );
+        assert!(backfill_conflicts(&live, &own).is_empty());
+    }
+
+    #[test]
+    fn a_backfill_sharing_the_postgresql_offset_row_conflicts() {
+        let live = node_workflow(
+            "w",
+            Some(("postgresql", object(&[("name", "orders"), ("query", "a")]))),
+            None,
+        );
+        let same_row = node_workflow(
+            "w",
+            Some(("postgresql", object(&[("name", "orders"), ("query", "b")]))),
+            None,
+        );
+        let conflicts = backfill_conflicts(&live, &same_row);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("offset row 'orders'"),
+            "{conflicts:?}"
+        );
+        let own_table = node_workflow(
+            "w",
+            Some((
+                "postgresql",
+                object(&[("name", "orders"), ("offset_table", "backfill_offsets")]),
+            )),
+            None,
+        );
+        assert!(backfill_conflicts(&live, &own_table).is_empty());
+    }
+
     #[test]
     fn restore_settings_resyncs_the_dlq_registry() {
         let mut workflow = empty_workflow("w");
@@ -3554,14 +3809,15 @@ workflow "w" {
         assert!(registry.get("w").is_some(), "the rollback put it back");
     }
 
-    /// An encrypted sink is sealed once at finish: a heal rebuild would append a second,
-    /// unfinished stream, so the codec narrows the connector's answer.
+    /// An encrypted file sink is sealed once at finish: a heal rebuild would append a
+    /// second, unfinished stream, so the codec narrows the connector's answer. A sink that
+    /// is not a file keeps it.
     #[test]
-    fn an_encrypted_codec_forbids_a_sink_rebuild() {
+    fn an_encrypted_codec_forbids_a_file_sink_rebuild() {
         use super::super::config::{CodecEncryptionConfig, CodecSpec};
         let mut codec = CodecSpec::new("c", "csv");
         assert!(matches!(
-            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            sink_rebuild(Rebuild::Yes, "file", Some(&codec)),
             Rebuild::Yes
         ));
         codec.encryption = Some(CodecEncryptionConfig {
@@ -3569,7 +3825,11 @@ workflow "w" {
             algorithm: None,
             active_key: None,
         });
-        let narrowed = sink_rebuild(Rebuild::Yes, Some(&codec));
+        assert!(matches!(
+            sink_rebuild(Rebuild::Yes, "kafka", Some(&codec)),
+            Rebuild::Yes
+        ));
+        let narrowed = sink_rebuild(Rebuild::Yes, "file", Some(&codec));
         let Rebuild::No(reason) = narrowed else {
             panic!("an encrypted sink must not rebuild");
         };
@@ -3582,7 +3842,7 @@ workflow "w" {
         let refused = resolve_heal(
             Some(&local),
             &HealConfig::default(),
-            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            sink_rebuild(Rebuild::Yes, "file", Some(&codec)),
             "w",
             "sink",
             "out",
@@ -3592,7 +3852,7 @@ workflow "w" {
         let inherited = resolve_heal(
             None,
             &local,
-            sink_rebuild(Rebuild::Yes, Some(&codec)),
+            sink_rebuild(Rebuild::Yes, "file", Some(&codec)),
             "w",
             "sink",
             "out",

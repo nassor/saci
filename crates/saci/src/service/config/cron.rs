@@ -299,7 +299,9 @@ fn parse_field(
     if raw.is_empty() {
         return Err("empty field".to_string());
     }
-    let wildcard = raw == "*";
+    // `*/N` still spans the whole range, so it counts as unrestricted for the
+    // day-of-month and day-of-week rule, as in Vixie cron.
+    let wildcard = raw.starts_with('*');
     let mut bits = 0u64;
 
     for part in raw.split(',') {
@@ -400,7 +402,6 @@ fn parse_dow_name(s: &str) -> Option<u8> {
 }
 
 /// Parse an arbitrary ISO-8601/RFC3339 or unix-ms timestamp string to Unix milliseconds.
-#[allow(dead_code)]
 pub(crate) fn parse_timestamp_utc_ms(raw: &str, end_of_day_for_date: bool) -> Result<i64, String> {
     let trimmed = raw.trim();
     if trimmed.len() == 8
@@ -514,6 +515,21 @@ mod tests {
         assert_eq!(
             sched.next_after_ms(utc_ms(2026, 5, 15, 0, 0, 0)),
             Some(utc_ms(2026, 5, 22, 0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn a_stepped_star_day_field_is_unrestricted_for_the_dom_dow_rule() {
+        // `*/2` restricts DOM to odd days but counts as `*`, so DOM and DOW are
+        // intersected: odd-day Mondays only. May 2026's Mondays are 4, 11, 18, 25.
+        let sched = CronSchedule::parse("0 0 */2 * MON", None).expect("stepped dom");
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 5, 1, 0, 0, 0)),
+            Some(utc_ms(2026, 5, 11, 0, 0, 0))
+        );
+        assert_eq!(
+            sched.next_after_ms(utc_ms(2026, 5, 11, 0, 0, 0)),
+            Some(utc_ms(2026, 5, 25, 0, 0, 0))
         );
     }
 

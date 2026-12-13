@@ -424,14 +424,15 @@ replicates:
   rows a stage drained were already acknowledged to their senders. Every node of a workflow
   must use the same stage id; an undeclared operator
   stage is accepted and wakes every processor. `flush_outbox(wf)` re-routes entries queued under
-  an older ring hash, then sends to every due target concurrently and each target's queue strictly
+  an older ring hash, except the head of a queue whose send is in flight, which stays for that
+  send to pop, then sends to every due target concurrently and each target's queue strictly
   in order, with exponential backoff from 50 ms to a 5 s cap per failing target; it never holds
   the outbox lock across an await. A target's queue has one sender at a time: a flush marks the
   target `in_flight` (an `InFlight` guard clears it however the flush ends, a drop included) and a
   second flush skips a target already being sent to, so one frozen peer holds back no other
   target. `has_flushable(wf)` is true while some target is idle, due and non-empty, or an entry
-  waits under an older ring. An empty batch queues nothing, but a `hash` mode whose key columns
-  the batch lacks is refused whether or not it has rows.
+  other than an in-flight head waits under an older ring. An empty batch queues nothing, but a
+  `hash` mode whose key columns the batch lacks is refused whether or not it has rows.
   `flush_target` sends a clone of the queue head and pops it only after the ack, when the head
   still carries that sequence, so a dropped flush future loses nothing. Every failed send calls
   `exchange_send_failure` (`saci_exchange_send_failures_total`); the `exchange send failed`
@@ -474,7 +475,9 @@ replicates:
   (`CHECKPOINT_INTERVAL`; the first one an interval after the run starts), between arrivals with
   no carried tail, and logs a failed write and goes on. The stream runner checkpoints whenever a
   store is configured; the standalone runner only with `batch_resume`, since that is what persists
-  processor state. `apply_seeks` runs before the first poll in both runners, whatever
+  processor state. Both count a source's arrivals across runs: the stream runner seeds the count
+  from the source cursor and saves it per batch; the standalone runner seeds it from the cursor
+  and saves the cursor beside each checkpoint. `apply_seeks` runs before the first poll in both runners, whatever
   `batch_resume` says: it hands each source its queued seek (`pending_seek`), records the answer
   (`finish_seek`), logs a source that reports `Unsupported` and runs it from its own position, and
   fails the start on a seek error, which stays queued for the next start. `reset_workflow`
@@ -542,7 +545,9 @@ Key types:
   returns whether the queue emptied; `serve` calls it at exit for at most 5 seconds
   (`ALERT_FLUSH_BUDGET`, and within the shutdown deadline), so a `workflow_failed` from a runner
   that just exited still leaves. A delivery error names the target id, never the URL (Slack and
-  PagerDuty URLs are secrets).
+  PagerDuty URLs are secrets). `AlertsConfig::validate` refuses a `url`/`webhook_url` that is not `http`/`https`
+  (`check_http_url`, shared with `LineageConfig::validate`) and a header name or value reqwest
+  cannot send; the PagerDuty `summary` is cut to 1024 characters.
 - `LineageConfig`, `LineageDispatcher`, and `src/service/lineage.rs`: optional top-level `lineage`
   block (`enabled`, `endpoint`, `api_key`, `namespace`, `job_prefix`, `emit_on` = `"lifecycle"` |
   `"pass"`, `timeout_ms`) computing dataset and transitive `ColumnLineageDatasetFacet` provenance
@@ -555,7 +560,12 @@ Key types:
   `connector_uri`), so two connectors that name their resource alike stay distinct.
   `wants_pass_events()` is true while lineage is enabled with `emit_on "pass"`, kept current by
   `update_config`; a runner checks it before it builds per-pass row counts. Updated on
-  reload via `LineageDispatcher::update_config` and `update_workflow_nodes`.
+  reload via `LineageDispatcher::update_config` and `update_workflow_nodes`. `serve` attaches the
+  dispatcher to `ServiceState::lineage` only when `enabled`, so the routes answer 404 otherwise;
+  `ServiceConfig::validate` refuses `endpoint` under `mode "cluster"`. `enabled`/`timeout_ms` take
+  `"${VAR}"` strings (`de_bool_flexible`/`de_u64_flexible`). An unaliased aggregate takes
+  `AggregateSpec::output_name()` (through `operator_builder::parse_aggregate_string`), and a
+  `semi`/`anti` join carries only the left side's columns.
 - `ServiceEncryptionConfig` (`encryption { active_key "..." key "..." env|file|hex|base64 ... }`):
   optional top-level keyring and default AEAD algorithm (`aes-256-gcm` or `chacha20-poly1305`).
   Consumed by `codec.encryption` (`CodecEncryptionConfig`), `source.decrypt`, and `sink.encrypt`
@@ -563,8 +573,8 @@ Key types:
   per-node algorithm/key overrides on `sink.encrypt` only: a `source.decrypt` block reads the
   algorithm and key id from each envelope, so it refuses `algorithm` and `active_key`). When `source.decrypt` or `sink.encrypt` is set,
   `ServiceBuilder` rewrites the declared `field` entries to the wire type (`binary`/`utf8`) before
-  constructing the inner `Rebuilder` and wraps outside `HealingSource`/`HealingSink`. A sink whose
-  codec encrypts (`sink_rebuild`) answers `Rebuild::No`: it is sealed once at finish, so a rebuild
+  constructing the inner `Rebuilder` and wraps outside `HealingSource`/`HealingSink`. A `file` sink
+  whose codec encrypts (`sink_rebuild`) answers `Rebuild::No`: it is sealed once at finish, so a rebuild
   would append a second, unfinished stream, and `resolve_heal` refuses a local `heal` block on it
   and skips an inherited one. `KeySpec`'s `Debug` prints inline `hex`/`base64` key material as
   `[REDACTED]`. Embedders can
@@ -610,7 +620,9 @@ Key types:
   `src/service/operator_builder.rs` (`connector = "operator:<kind>"`), each a `Pipeline` runtime.
   The build checks column references against the input schema, refuses a `route` or `quality`
   output link whose branch label is missing or not declared, refuses an out-of-range numeric
-  option instead of clamping it, and names the workflow and the operator in every error. The
+  option instead of clamping it, refuses an empty `right_prefix` on the three join kinds and a
+  `deduplicate` `ttl_ms` without `time_field`, and names the workflow and the operator in every
+  error. The
   stateful kinds (`interval_join`, `lookup_join`, a stateful `deduplicate`, `window`, and `quality`
   with a stateful `unique` rule) are built on `Pipeline::live_state`, so the runners hold their
   state in memory (`NodeState`) and encode it only to persist it, with per-branch `BranchPayloads` row-split
@@ -678,12 +690,12 @@ Key types:
 - `Registry` plus `saci::connector::Connector`, re-exported from
   `saci::service`: the whole extension surface. `Registry::connector(name)` and
   `Registry::names()` enumerate what actually registered, the counterpart of `CodecRegistry::names`.
-- `BUILTIN_CONNECTOR_FEATURES` and `builtin_feature` (`src/service/factories.rs`): the sixteen
+- `BUILTIN_CONNECTOR_FEATURES` and `builtin_feature` (`src/service/factories.rs`): the eighteen
   connector names this crate carries, each paired with the feature that compiles it in
-  (`http` and `http-listen` are separate entries that share `connector-http`). Listed
-  unconditionally,
-  because a connector compiled out takes its `name` with it and the binary would otherwise
-  have no way to tell a connector it ships from a name nothing here provides. Read on the
+  (`http` and `http-listen` are separate entries that share `connector-http`, and
+  `otlp-logs`, `otlp-metrics` and `otlp-traces` share `connector-otlp`). Listed
+  unconditionally, because a connector compiled out takes its `name` with it and the binary would
+  otherwise have no way to tell a connector it ships from a name nothing here provides. Read on the
   failure path only, by `missing_factory_error`, which `build_source_node`, `build_sink_node`
   and both `Rebuilder` halves share: a miss on a tabled name names the `--features` flag that
   supplies it, a miss on any other name keeps the plain wording, so a user-defined connector is never
@@ -1172,7 +1184,9 @@ Key types:
   `docs/content/service/operate/dead-letter-queue.md`.
 - Backfill, cursor reset & live hot-reload (`src/service/backfill.rs`, `src/service/serve.rs`,
   `src/service/lifecycle.rs`): `parameterize_workflow` substitutes `${start_date}`, `${end_date}`,
-  and custom `${KEY}` params into workflow configs while forcing `RunMode::Once`;
+  and custom `${KEY}` params into workflow configs while forcing `RunMode::Once`; the params
+  reach the raw KDL through `ServiceConfig::from_kdl_with_overrides`, which inserts each value
+  literally (`\` and `"` escaped, no `${..}` re-expansion; `config::from_kdl_str_with_literals`);
   `apply_time_window` wraps sources with `TimeWindowSource` to filter batches against `time_field`
   within `[start_date, end_date]` (a batch wholly outside the window comes back empty, so the
   runner can drain the inner source's corrupt records; it forwards `set_skip_corrupt`,
@@ -1182,7 +1196,10 @@ Key types:
   dead letter queue, inspector or lineage. `--reset-state` clears that namespace's priors first;
   otherwise it continues from the previous backfill's. `backfill_conflicts` answers
   `LifecycleError::Conflict` (HTTP 409) when a node has the same id, connector and config as a
-  live one and `exclusive_reason` says instances of its connector exclude each other. That
+  live one and `exclusive_reason` says instances of its connector exclude each other, or when a
+  source would share the live source's external read position (`shared_position`: `kafka`
+  `group_id`, default `saci`, plus `topic`; `nats` `durable_name`/`consumer_name`; `name` plus
+  `offset_table` for `postgresql`, `mariadb`, `turso`, `clickhouse`; `file` `state_path`). That
   classifier (`builder.rs`) answers per built-in connector and role: `channel` always, `file`
   sinks, `redb`, listening sources (`tcp`/`udp`/`peer`, `http-listen`, a push `otlp-*` source)
   yes; `file` sources, `kafka`, `nats`, the databases, `s3`, `http`, `clickhouse`, `tcp`/`udp`/
@@ -1199,7 +1216,8 @@ Key types:
   compares workflow JSON specs + `.wasm`/`.so` artifact mtimes + global settings, then runs in
   stages: factory settings and the dead letter queue registry follow the new config; every added
   and changed workflow is built before anything stops (an error answers 400 and
-  `restore_settings` puts the factory back); a changed workflow whose new definition needs what
+  `restore_settings` puts the factory back; a changed `store` block is refused up front, since
+  the `RedbStateClient` stays on the old file); a changed workflow whose new definition needs what
   the running instance holds (`reload_blockers`: an exclusive connector resource, a plugin
   library path, a `dlq` store) cannot be built beside it, so it is sent as
   `ReloadPlan { spec, swap: Swap::StopFirst { previous, settings } }`: the supervisor stops the
@@ -1213,7 +1231,12 @@ Key types:
   start, `DlqRegistry` (`sync_with_config`), `AlertDispatcher` (`update_config`) and lineage
   follow, `Topology` updates, and the reloaded KDL bytes persist to `RedbStateClient`. A step that
   fails after the commit is collected, the remaining steps still run, and the reload then returns
-  the collected errors as its error.
+  the collected errors as its error. `apply_reload` answers `ReloadError::Rejected` (nothing
+  changed, `LifecycleError::ReloadFailed`, HTTP 400) or `ReloadError::Applied` (committed,
+  `LifecycleError::ReloadPartial`, HTTP 500). A reload body runs a client's configuration, so it
+  needs `http { reload_body #true }` (`HttpConfig::reload_body`, read once at startup into
+  `LifecycleRegistry::reload_body_allowed`); without it a non-empty body answers 403 and an empty
+  one re-reads the config file.
 - HTTP control plane: `/health`, `/ready`, `/metrics`, `/status` (axum-backed, prefers dynamic
   `LifecycleRegistry::standalone_entries()` with fallback to `state.standalone_stats`), plus the inspector's
   `/api/*` and `/ui` when `observability.inspector.enabled` is set, plus `GET /api/workflows`,
@@ -1222,7 +1245,9 @@ Key types:
   `POST /api/workflows/{id}/cursors/reset`, `POST /api/reload`, `POST /api/service/reload`, and
   `POST /api/service/{start,stop,pause,resume,restart}` (`src/service/http/lifecycle.rs`) when
   `ServiceState::lifecycle` is `Some`, which `serve` sets in standalone mode under
-  `http { control #true }` (the default). Every one of those groups is
+  `http { control #true }` (the default). The backfill, cursor-reset and two reload routes come
+  from `lifecycle::long_routes()`, merged after the 10 s `TimeoutLayer` is applied, so they have
+  no server timeout. Every one of those groups is
   **merged** rather than gated inside a handler, so a disabled inspector or a service with no
   lifecycle registry 404s instead of answering 403. A per-workflow `POST` answers `200` once the
   transition settled, `202` while it is still in progress, `404`/`409`/`503` for the three
@@ -1298,7 +1323,8 @@ Key types:
   `check_schema_compatibility`, and `evolve_batch` adapt batches across links, datasets, and
   healed sources/sinks (`HealingSource`/`HealingSink::with_evolution`). Configured in KDL via
   `schema_evolution` on `workflow`, `source`, `sink`, or `link` (`SchemaEvolutionConfig`); defaults
-  to `"strict"`.
+  to `"strict"`. An edge resolves link, then the `from` source's own setting, then the `to` sink's
+  (`builder.rs` `node_evolution`, so an explicit node `"strict"` wins), then workflow, then strict.
 - Source Corrupt-Record Isolation & Data Quality (`service/config/workflow.rs`, `service/dlq.rs`,
   `service/operator_builder.rs`, `operators/quality.rs`, `operators/expr.rs`):
   `SourceSpec::on_corrupt` (`CorruptRecordPolicy::{Fail, Drop, Dlq}`) configures

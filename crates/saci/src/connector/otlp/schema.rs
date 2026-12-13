@@ -31,8 +31,9 @@
 //! attribute, each in its JSON form: a string, a number, a boolean, an array,
 //! an object, or, for a `bytesValue`, the object `{"otel.bytes": "<base64>"}`.
 //! A `doubleValue` JSON has no number for travels as the string `"NaN"`,
-//! `"Infinity"` or `"-Infinity"`, the three the OTLP JSON mapping defines, and
-//! reads back as a double.
+//! `"Infinity"` or `"-Infinity"`, the three the OTLP JSON mapping defines. A
+//! sink exports such a string as a string attribute, and refuses a non-finite
+//! `Float64` cell of a non-canonical column.
 //!
 //! # Reserved attribute keys
 //!
@@ -1355,9 +1356,9 @@ impl SinkNumber {
             Cell::Null => Self::Double(1.0),
             Cell::Text(text) => match text.trim().parse::<i64>() {
                 Ok(number) => Self::Int(number),
-                Err(_) => Self::Double(finite(what, f64_of(cell).unwrap_or_default())?),
+                Err(_) => Self::Double(finite(SINK_WHAT, what, f64_of(cell).unwrap_or_default())?),
             },
-            Cell::F64(number) => Self::Double(finite(what, *number)?),
+            Cell::F64(number) => Self::Double(finite(SINK_WHAT, what, *number)?),
         })
     }
 
@@ -1445,6 +1446,11 @@ impl SinkRow {
         for slot in &columns.rest {
             let column = batch.schema().field(*slot).name().clone();
             if let Some(cell) = cell_at(batch, *slot, index) {
+                // A non-finite double would become the text "NaN" in JSON and
+                // export as a string attribute; refuse it as a double instead.
+                if let Cell::F64(number) = cell {
+                    finite(SINK_WHAT, &where_(&format!("attributes.{column}")), number)?;
+                }
                 attributes.insert(column, cell_to_json(&cell));
             }
         }
@@ -1504,8 +1510,12 @@ impl SinkRow {
 
         let attributes = json_into_attribute_list(attributes);
         let resource_attributes = json_into_attribute_list(resource_attributes);
-        finite_attributes(&where_("attributes"), &attributes)?;
-        finite_attributes(&where_("resource_attributes"), &resource_attributes)?;
+        finite_attributes(SINK_WHAT, &where_("attributes"), &attributes)?;
+        finite_attributes(
+            SINK_WHAT,
+            &where_("resource_attributes"),
+            &resource_attributes,
+        )?;
 
         Ok(Self {
             name: text(columns.name).unwrap_or_default(),
@@ -1765,7 +1775,7 @@ fn optional_f64(
         return Ok(None);
     };
     match json_f64(value) {
-        Some(number) => Ok(Some(finite(&format!("{what}.{key}"), number)?)),
+        Some(number) => Ok(Some(finite(SINK_WHAT, &format!("{what}.{key}"), number)?)),
         None => Err(SaciError::generic(format!(
             "{SINK_WHAT}: {what}.{key} must be a number, and it is {value}"
         ))),
@@ -1821,7 +1831,7 @@ fn f64_list(what: &str, object: &Map<String, Json>, key: &str) -> Result<Vec<f64
     let mut numbers = Vec::with_capacity(values.len());
     for value in values {
         match json_f64(value) {
-            Some(number) => numbers.push(finite(&format!("{what}.{key}"), number)?),
+            Some(number) => numbers.push(finite(SINK_WHAT, &format!("{what}.{key}"), number)?),
             None => {
                 return Err(SaciError::generic(format!(
                     "{SINK_WHAT}: {what}.{key} must hold numbers, and it holds {value}"
@@ -1893,18 +1903,25 @@ fn quantile_list(what: &str, object: &Map<String, Json>) -> Result<Vec<(f64, f64
 }
 
 /// Refuse a double JSON has no number for.
-fn finite(what: &str, value: f64) -> Result<f64, SaciError> {
+///
+/// `sink` names the connector in the error.
+fn finite(sink: &str, what: &str, value: f64) -> Result<f64, SaciError> {
     if value.is_finite() {
         Ok(value)
     } else {
         Err(SaciError::generic(format!(
-            "{SINK_WHAT}: {what} is {value}, and OTLP/JSON has no number for NaN or Infinity"
+            "{sink}: {what} is {value}, and OTLP/JSON has no number for NaN or Infinity"
         )))
     }
 }
 
-/// Refuse a non-finite double anywhere in an attribute list.
-pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(), SaciError> {
+/// Refuse a non-finite double anywhere in an attribute list; `sink` names
+/// the connector in the error.
+pub(crate) fn finite_attributes(
+    sink: &str,
+    what: &str,
+    attributes: &[KeyValue],
+) -> Result<(), SaciError> {
     // Nearly every list is finite, so the labels below are built only for the
     // one that is not.
     if !has_non_finite(attributes) {
@@ -1917,15 +1934,15 @@ pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(
             .and_then(|value| value.value.as_ref());
         match value {
             Some(any_value::Value::DoubleValue(number)) => {
-                finite(&format!("{what}.{}", attribute.key), *number)?;
+                finite(sink, &format!("{what}.{}", attribute.key), *number)?;
             }
             Some(any_value::Value::ArrayValue(array)) => {
                 for value in &array.values {
-                    finite_value(&format!("{what}.{}", attribute.key), value)?;
+                    finite_value(sink, &format!("{what}.{}", attribute.key), value)?;
                 }
             }
             Some(any_value::Value::KvlistValue(list)) => {
-                finite_attributes(what, &list.values)?;
+                finite_attributes(sink, what, &list.values)?;
             }
             _ => {}
         }
@@ -1935,6 +1952,7 @@ pub(crate) fn finite_attributes(what: &str, attributes: &[KeyValue]) -> Result<(
 
 /// [`finite_attributes`] for one column of one row, named only on failure.
 pub(crate) fn finite_attributes_at(
+    sink: &str,
     row: usize,
     column: &str,
     attributes: &[KeyValue],
@@ -1942,7 +1960,7 @@ pub(crate) fn finite_attributes_at(
     if !has_non_finite(attributes) {
         return Ok(());
     }
-    finite_attributes(&format!("row {row}'s {column}"), attributes)
+    finite_attributes(sink, &format!("row {row}'s {column}"), attributes)
 }
 
 /// Whether a double anywhere in the list is `NaN` or infinite.
@@ -1962,14 +1980,14 @@ fn any_value_non_finite(value: &AnyValue) -> bool {
 }
 
 /// Refuse a non-finite double inside one array element.
-fn finite_value(what: &str, value: &AnyValue) -> Result<(), SaciError> {
+fn finite_value(sink: &str, what: &str, value: &AnyValue) -> Result<(), SaciError> {
     match value.value.as_ref() {
-        Some(any_value::Value::DoubleValue(number)) => finite(what, *number).map(|_| ()),
+        Some(any_value::Value::DoubleValue(number)) => finite(sink, what, *number).map(|_| ()),
         Some(any_value::Value::ArrayValue(array)) => array
             .values
             .iter()
-            .try_for_each(|value| finite_value(what, value)),
-        Some(any_value::Value::KvlistValue(list)) => finite_attributes(what, &list.values),
+            .try_for_each(|value| finite_value(sink, what, value)),
+        Some(any_value::Value::KvlistValue(list)) => finite_attributes(sink, what, &list.values),
         _ => Ok(()),
     }
 }
@@ -2057,14 +2075,14 @@ pub(crate) fn json_into_attribute_list(object: Map<String, Json>) -> Vec<KeyValu
 }
 
 /// One JSON value as an OTLP attribute value, moving its strings.
+///
+/// A string stays a string, `"NaN"` and `"Infinity"` included: an attribute
+/// value that reads `NaN` is text, not a double.
 pub(crate) fn json_into_any_value(value: Json) -> AnyValue {
     let option = match value {
         Json::Null => None,
         Json::Bool(flag) => Some(any_value::Value::BoolValue(flag)),
-        Json::String(text) => match non_finite_double(&text) {
-            Some(number) => Some(any_value::Value::DoubleValue(number)),
-            None => Some(any_value::Value::StringValue(text)),
-        },
+        Json::String(text) => Some(any_value::Value::StringValue(text)),
         Json::Number(number) => match (number.as_i64(), number.as_u64()) {
             (Some(number), _) => Some(any_value::Value::IntValue(number)),
             (None, Some(number)) => Some(any_value::Value::IntValue(number as i64)),
@@ -2087,6 +2105,17 @@ pub(crate) fn json_into_any_value(value: Json) -> AnyValue {
         },
     };
     AnyValue { value: option }
+}
+
+/// One cell of a non-canonical column as an OTLP attribute value, moving its
+/// text. A `Float64` cell stays a double, so a NaN cell is still refused.
+pub(crate) fn cell_into_any_value(cell: Cell) -> AnyValue {
+    match cell {
+        Cell::F64(number) => AnyValue {
+            value: Some(any_value::Value::DoubleValue(number)),
+        },
+        other => json_into_any_value(cell_into_json(other)),
+    }
 }
 
 /// The bytes a `{"otel.bytes": "<base64>"}` object carries, `None` for any
@@ -2738,6 +2767,7 @@ pub(crate) fn cell_into_json(cell: Cell) -> Json {
 /// Refuse a non-finite double in one attribute value, naming the row and
 /// column only on failure.
 pub(crate) fn finite_any_value_at(
+    sink: &str,
     row: usize,
     column: &str,
     value: &AnyValue,
@@ -2745,7 +2775,7 @@ pub(crate) fn finite_any_value_at(
     if !any_value_non_finite(value) {
         return Ok(());
     }
-    finite_value(&format!("row {row}'s {column}"), value)
+    finite_value(sink, &format!("row {row}'s {column}"), value)
 }
 
 /// Flatten every row into the request's resource, scope and metric tree.
@@ -3317,7 +3347,8 @@ mod tests {
             }),
             key_strindex: 0,
         };
-        let error = finite_attributes("row 0's attributes", &[nested]).expect_err("NaN is refused");
+        let error = finite_attributes(SINK_WHAT, "row 0's attributes", &[nested])
+            .expect_err("NaN is refused");
         assert!(error.to_string().contains("inner"), "{error}");
     }
 }

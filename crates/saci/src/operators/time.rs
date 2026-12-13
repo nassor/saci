@@ -106,3 +106,16 @@ pub(crate) fn concat_non_empty(
     arrow_select::concat::concat_batches(schema, non_empty)
         .map_err(|e| SaciError::generic(format!("concat_non_empty error: {e}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_millisecond_negatives_round_toward_negative_infinity() {
+        let micros: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![-1, -1000, -1001]));
+        assert_eq!(to_ms_array(&micros).unwrap().values(), &[-1, -1, -2]);
+        let nanos: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![-1]));
+        assert_eq!(to_ms_array(&nanos).unwrap().values(), &[-1]);
+    }
+}

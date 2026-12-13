@@ -290,10 +290,11 @@ is the runnable example.
 | `connector` | string | required | which connector to build; see [Sources and sinks](@/service/connectors/_index.md) |
 | `component` | string | required | the rows this source produces, which its downstream processor must declare |
 | `codec` | string | none | id of the `codec` node whose format decodes its bytes; omitted by a connector that carries rows already |
-| `on_corrupt` | string | `"fail"` | corrupt source record handling: `"fail"`, `"drop"`, or `"dlq"` (routes offending payloads into the workflow's `dlq`; requires a workflow `dlq` block) |
+| `on_corrupt` | string | `"fail"` | corrupt source record handling: `"fail"`, `"drop"` (logs a warning with the count and drops them), or `"dlq"` (routes offending payloads into the workflow's `dlq`; requires a workflow `dlq` block). `"drop"` and `"dlq"` need a codec that isolates one record, `ndjson`, `csv` or `avro`, or a codec `encryption` block or a source `decrypt` block |
 | `retry` | child block | 4 attempts | per-node retry policy, below |
 | `flow_control` | child block | the top-level policy | admission override for this source; see [Flow control](@/service/operate/flow-control.md) |
 | `decrypt` | child block | none | decrypt fields or whole batches read from the source; see [Encryption and TLS](@/service/config/encryption.md) |
+| `schema_evolution` | string or block | none | schema drift policy for the links leaving this source, below [link](#link); an explicit `"strict"` here overrides the workflow's policy |
 | `config` | child block | empty | read verbatim by the connector; the keys are on the connector's own page |
 
 ### sink
@@ -307,6 +308,7 @@ is the runnable example.
 | `codec` | string | none | id of the `codec` node whose format encodes its bytes; omitted by a connector that takes rows directly |
 | `retry` | child block | 4 attempts | per-node retry policy, below |
 | `encrypt` | child block | none | encrypt fields or whole batches before writing to the sink; see [Encryption and TLS](@/service/config/encryption.md) |
+| `schema_evolution` | string or block | none | schema drift policy for the links entering this sink, below [link](#link); an explicit `"strict"` here overrides the workflow's policy |
 | `config` | child block | empty | read verbatim by the connector; the keys are on the connector's own page |
 
 ### operator
@@ -344,8 +346,22 @@ instead: [Embedding saci-service](@/library/service/_index.md).
 | `from` | string | required | the upstream `source`, `operator`, `wasm` or `plugin` node id |
 | `to` | string | required | the downstream `operator`, `wasm`, `plugin` or `sink` node id |
 | `branch` | string | none | labels the edge, so the upstream processor or router can choose it per batch or row |
-| `schema_evolution` | string or block | inherits workflow `schema_evolution` | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
+| `schema_evolution` | string or block | see below | schema drift policy for this edge (`"strict"`, `"compatible"`, `"additive"`, `"widen"`, or block flags) |
 | `partition_by` | string or block | none | in cluster mode, which peer each row on this edge goes to: `"customer_id"` or `"hash:a,b"` hash the named columns, `"round_robin"`, `"broadcast"` to every voter, `"gather:0"` to one ordinal. The block form is `partition_by mode="hash" { keys "a" "b" }`, with `target_ordinal=N` for `gather`; a key the mode does not use is refused. `gather` sends an ordinal past the ring to the last voter. A link between two processors carries exactly one component when it sets `partition_by`. Every voter reads the workflow's sources, so give each voter a disjoint share of the input, such as a per-node path through `${SACI_NODE_ID}`; a source every voter reads in full delivers each row once per voter. Outside cluster mode every partition is local, so the edge behaves as a plain link |
+
+An edge takes the first `schema_evolution` it finds: the link's own, then the
+`from` source's, then the `to` sink's, then the workflow's, and `"strict"` when
+none is set. The policies allow:
+
+| Policy | Allows |
+|---|---|
+| `"strict"` | nothing: every column name, type and nullability must match |
+| `"additive"` | a nullable column the target declares and the batch lacks, filled with nulls, and a batch column the target does not declare, dropped |
+| `"widen"` | a lossless type widening, such as `int32` to `int64`, `float32` to `float64`, `utf8` to `large_utf8` or `date32` to a timestamp |
+| `"compatible"` | everything `"additive"` and `"widen"` allow |
+
+The block form sets each of `add_nullable_columns`, `drop_extra_columns` and
+`widen_types` on its own.
 
 In a cluster DAG workflow a processor that no link targets runs on every pass of
 a voter, with no input rows, and its output goes down its links. A processor
@@ -379,6 +395,7 @@ is the workflow id in the message, and the quoted node ids are yours.
 | `workflow 'orders': id 'shared' is declared twice, as source and as sink` | Give the two nodes different ids; every kind shares one namespace. |
 | `workflow 'orders': source 'orders_in' names codec 'orders_csv', which is not declared` | Declare that `codec` node, or correct the id the source names. |
 | `workflow 'orders': source 'orders_in' sets on_corrupt="dlq" without a workflow 'dlq' block` | Declare a workflow `dlq` block, or change `on_corrupt` to `"drop"` or `"fail"`. |
+| `source 'orders_in': on_corrupt="drop" needs an ndjson, csv or avro codec; 'parquet' cannot isolate a corrupt record` | Remove `on_corrupt`, or read the data through an `ndjson`, `csv` or `avro` codec. |
 | `workflow 'orders': schema 'Order' is declared twice` | Rename one of the two `schema` nodes. |
 | `workflow 'orders': schema 'Order' declares no field` | Add a `field` line to the schema. |
 | `workflow 'orders': link 'enrich' -> 'enrich' links a node to itself` | Point `to` at a different node. |

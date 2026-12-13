@@ -252,13 +252,25 @@ impl Codec for AvroCodec {
 /// `config`:
 /// - `compression` (string, optional, default `"null"`): the object container
 ///   file block codec, one of `null`, `deflate`, `snappy`, `zstd`.
-/// - `schema_id` (integer, optional, default absent): the Confluent registry
-///   id. Set, messages are written Confluent-framed under it and payloads
-///   carrying it decode; absent, messages are written with single-object
-///   encoding and a Confluent payload is rejected. Single-object payloads
-///   decode either way.
+/// - `schema_id` (integer, optional, default absent): a static Confluent
+///   registry id, used when `registry_url` is unset. Set, messages are written
+///   Confluent-framed under it and payloads carrying it decode; absent, they
+///   are written with single-object encoding. Single-object payloads decode
+///   either way.
+/// - `registry_url` (string, optional): an external Confluent, Apicurio v2 or
+///   AWS Glue registry. Writer schemas resolve by each payload's prefix
+///   (`0x00` and a 4-byte id for Confluent, `0x00` and a 4- or 8-byte id for
+///   Apicurio, `0x03 0x00` and a 16-byte schema version UUID for Glue), and
+///   writing resolves or registers the batch's schema under `subject`.
+/// - `registry_kind`, `subject`, `auto_register`, `compatibility`,
+///   `apicurio_group`, `apicurio_eight_byte_id`, `apicurio_id_kind`,
+///   `glue_registry_name`, `glue_schema_name`, `aws_region`,
+///   `auth_basic_user`, `auth_basic_password`, `auth_bearer_token`: registry
+///   settings, each refused without `registry_url`. Glue signs with AWS SigV4
+///   from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, which must be set
+///   when the codec is built, and refuses the `auth_*` options.
 ///
-/// Both sit on one node: `config compression="zstd" schema_id=42`.
+/// For example `config compression="zstd" schema_id=42`.
 pub struct AvroCodecFactory;
 
 const AVRO_OPTIONS: &[&str] = &[
@@ -279,6 +291,44 @@ const AVRO_OPTIONS: &[&str] = &[
     "auth_basic_password",
     "auth_bearer_token",
 ];
+
+/// The options that configure the registry, each meaningless without
+/// `registry_url`.
+const REGISTRY_OPTIONS: &[&str] = &[
+    "registry_kind",
+    "subject",
+    "auto_register",
+    "compatibility",
+    "apicurio_group",
+    "apicurio_eight_byte_id",
+    "apicurio_id_kind",
+    "glue_registry_name",
+    "glue_schema_name",
+    "aws_region",
+    "auth_basic_user",
+    "auth_basic_password",
+    "auth_bearer_token",
+];
+
+/// The HTTP authentication options, which AWS Glue's SigV4 signing replaces.
+const HTTP_AUTH_OPTIONS: &[&str] = &[
+    "auth_basic_user",
+    "auth_basic_password",
+    "auth_bearer_token",
+];
+
+/// Refuse a Glue registry when `env` lacks either AWS key, which every
+/// request would otherwise fail on.
+fn require_aws_keys(env: impl Fn(&str) -> Option<String>) -> Result<(), SaciError> {
+    for key in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
+        if env(key).is_none() {
+            return Err(SaciError::configuration(format!(
+                "avro: registry_kind \"glue\" signs requests with AWS SigV4; {key} is not set"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn opt_str<'a>(options: &'a ConfigValue, key: &str) -> Result<Option<&'a str>, SaciError> {
     match options.get(key) {
@@ -329,68 +379,72 @@ impl CodecFactory for AvroCodecFactory {
             })?);
         }
 
-        if let Some(endpoint) = opt_str(options, "registry_url")? {
-            let kind = match opt_str(options, "registry_kind")? {
-                Some(raw) => SchemaRegistryKind::from_name(raw)?,
-                None => SchemaRegistryKind::Confluent,
-            };
-            let mut reg_cfg = match kind {
-                SchemaRegistryKind::Confluent => SchemaRegistryConfig::confluent(endpoint),
-                SchemaRegistryKind::Apicurio => SchemaRegistryConfig::apicurio(endpoint),
-                SchemaRegistryKind::Glue => {
-                    let region = opt_str(options, "aws_region")?.unwrap_or("us-east-1");
-                    SchemaRegistryConfig::glue(endpoint, region)
+        let Some(endpoint) = opt_str(options, "registry_url")? else {
+            if let Some(key) = REGISTRY_OPTIONS.iter().find(|k| options.get(k).is_some()) {
+                return Err(SaciError::configuration(format!(
+                    "avro: option '{key}' needs 'registry_url'"
+                )));
+            }
+            return Ok(Arc::new(codec));
+        };
+        let kind = match opt_str(options, "registry_kind")? {
+            Some(raw) => SchemaRegistryKind::from_name(raw)?,
+            None => SchemaRegistryKind::Confluent,
+        };
+        let mut reg_cfg = match kind {
+            SchemaRegistryKind::Confluent => SchemaRegistryConfig::confluent(endpoint),
+            SchemaRegistryKind::Apicurio => SchemaRegistryConfig::apicurio(endpoint),
+            SchemaRegistryKind::Glue => {
+                if let Some(key) = HTTP_AUTH_OPTIONS.iter().find(|k| options.get(k).is_some()) {
+                    return Err(SaciError::configuration(format!(
+                        "avro: option '{key}' does not apply to registry_kind \"glue\", which \
+                         signs requests with AWS SigV4"
+                    )));
                 }
-            };
-            if let Some(subject) = opt_str(options, "subject")? {
-                reg_cfg = reg_cfg.with_subject(subject);
+                require_aws_keys(|key| std::env::var(key).ok())?;
+                let region = opt_str(options, "aws_region")?.unwrap_or("us-east-1");
+                SchemaRegistryConfig::glue(endpoint, region)
             }
-            if let Some(auto_register) = opt_bool(options, "auto_register")? {
-                reg_cfg = reg_cfg.with_auto_register(auto_register);
-            }
-            if let Some(compat) = opt_str(options, "compatibility")? {
-                reg_cfg = reg_cfg.with_compatibility(CompatibilityMode::from_name(compat)?);
-            }
-            if let Some(group) = opt_str(options, "apicurio_group")? {
-                reg_cfg = reg_cfg.with_apicurio_group(group);
-            }
-            if let Some(eight_byte) = opt_bool(options, "apicurio_eight_byte_id")? {
-                reg_cfg = reg_cfg.with_apicurio_eight_byte_id(eight_byte);
-            }
-            if let Some(kind) = opt_str(options, "apicurio_id_kind")? {
-                reg_cfg = reg_cfg.with_apicurio_id_kind(ApicurioIdKind::from_name(kind)?);
-            }
-            if let Some(glue_reg) = opt_str(options, "glue_registry_name")? {
-                reg_cfg.glue_registry_name = glue_reg.to_string();
-            }
-            if let Some(glue_schema) = opt_str(options, "glue_schema_name")? {
-                reg_cfg.glue_schema_name = Some(glue_schema.to_string());
-            }
-            if let Some(token) = opt_str(options, "auth_bearer_token")? {
-                reg_cfg = reg_cfg.with_auth(RegistryAuth::Bearer {
-                    token: token.to_string(),
-                });
-            } else if let Some(user) = opt_str(options, "auth_basic_user")? {
-                let password = opt_str(options, "auth_basic_password")?.unwrap_or("");
-                reg_cfg = reg_cfg.with_auth(RegistryAuth::Basic {
-                    username: user.to_string(),
-                    password: password.to_string(),
-                });
-            } else if kind == SchemaRegistryKind::Glue
-                && let Some(region) = opt_str(options, "aws_region")?
-            {
-                reg_cfg = reg_cfg.with_auth(RegistryAuth::AwsSigV4 {
-                    access_key_id: None,
-                    secret_access_key: None,
-                    session_token: None,
-                    region: region.to_string(),
-                });
-            }
-            // Validate registry configuration eagerly at factory build time.
-            let client = Arc::new(SchemaRegistryClient::new(reg_cfg.clone())?);
-            codec = codec.schema_registry(reg_cfg);
-            let _ = codec.registry_client.set(client);
+        };
+        if let Some(subject) = opt_str(options, "subject")? {
+            reg_cfg = reg_cfg.with_subject(subject);
         }
+        if let Some(auto_register) = opt_bool(options, "auto_register")? {
+            reg_cfg = reg_cfg.with_auto_register(auto_register);
+        }
+        if let Some(compat) = opt_str(options, "compatibility")? {
+            reg_cfg = reg_cfg.with_compatibility(CompatibilityMode::from_name(compat)?);
+        }
+        if let Some(group) = opt_str(options, "apicurio_group")? {
+            reg_cfg = reg_cfg.with_apicurio_group(group);
+        }
+        if let Some(eight_byte) = opt_bool(options, "apicurio_eight_byte_id")? {
+            reg_cfg = reg_cfg.with_apicurio_eight_byte_id(eight_byte);
+        }
+        if let Some(kind) = opt_str(options, "apicurio_id_kind")? {
+            reg_cfg = reg_cfg.with_apicurio_id_kind(ApicurioIdKind::from_name(kind)?);
+        }
+        if let Some(glue_reg) = opt_str(options, "glue_registry_name")? {
+            reg_cfg.glue_registry_name = glue_reg.to_string();
+        }
+        if let Some(glue_schema) = opt_str(options, "glue_schema_name")? {
+            reg_cfg.glue_schema_name = Some(glue_schema.to_string());
+        }
+        if let Some(token) = opt_str(options, "auth_bearer_token")? {
+            reg_cfg = reg_cfg.with_auth(RegistryAuth::Bearer {
+                token: token.to_string(),
+            });
+        } else if let Some(user) = opt_str(options, "auth_basic_user")? {
+            let password = opt_str(options, "auth_basic_password")?.unwrap_or("");
+            reg_cfg = reg_cfg.with_auth(RegistryAuth::Basic {
+                username: user.to_string(),
+                password: password.to_string(),
+            });
+        }
+        // Validate registry configuration eagerly at factory build time.
+        let client = Arc::new(SchemaRegistryClient::new(reg_cfg.clone())?);
+        codec = codec.schema_registry(reg_cfg);
+        let _ = codec.registry_client.set(client);
         Ok(Arc::new(codec))
     }
 }
@@ -2307,6 +2361,107 @@ mod tests {
         decoder
             .push(&payload)
             .expect_err("no schema has globalId 5");
+    }
+
+    #[test]
+    fn a_refused_or_throttled_lookup_is_retried_not_isolated() {
+        // Schema id 1 is throttled, id 2 is refused for its credentials.
+        let (endpoint, _) = spawn_mock_server(|_, path, _| match path {
+            "/schemas/ids/1" => (429, "{}".to_string()),
+            _ => (401, "{}".to_string()),
+        });
+        let codec = AvroCodec::new().schema_registry(SchemaRegistryConfig::confluent(endpoint));
+        let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+        decoder.set_skip_corrupt(true);
+        for id in [1, 2] {
+            let payload = AvroCodec::new()
+                .schema_id(id)
+                .encode_messages(&one_row(1))
+                .expect("encode")
+                .remove(0);
+            let err = decoder.push(&payload).expect_err("the registry refused");
+            assert!(err.is_retryable(), "id {id}: {err}");
+        }
+        assert!(decoder.drain_corrupt().is_empty());
+    }
+
+    #[test]
+    fn a_truncated_registry_header_is_a_corrupt_record() {
+        let confluent = SchemaRegistryConfig::confluent("http://127.0.0.1:1");
+        for (config, payload) in [
+            (confluent.clone(), vec![0x03, 0x00, 1, 2]),
+            (confluent.clone(), vec![0x00, 0, 0]),
+            (
+                confluent.with_apicurio_eight_byte_id(true),
+                vec![0x00, 0, 0, 0, 0],
+            ),
+        ] {
+            let codec = AvroCodec::new().schema_registry(config);
+            let mut decoder = codec.open_message_decoder(schema()).expect("decoder opens");
+            decoder.set_skip_corrupt(true);
+            decoder.push(&payload).expect("isolated");
+            let corrupt = decoder.drain_corrupt();
+            assert_eq!(corrupt.len(), 1, "{payload:?}");
+            assert!(
+                corrupt[0].error.contains("truncated"),
+                "got: {}",
+                corrupt[0].error
+            );
+        }
+    }
+
+    #[test]
+    fn registry_options_need_a_registry_url() {
+        for key in [
+            "subject \"orders\"",
+            "registry_kind \"glue\"",
+            "auth_bearer_token \"t\"",
+        ] {
+            let Err(err) = AvroCodecFactory.build(&options(key)) else {
+                panic!("{key} without registry_url must be refused");
+            };
+            assert_eq!(err.category(), "configuration");
+            assert!(err.message().contains("needs 'registry_url'"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn glue_refuses_http_credentials_and_missing_aws_keys() {
+        for key in [
+            "auth_bearer_token \"t\"",
+            "auth_basic_user \"u\"",
+            "auth_basic_password \"p\"",
+        ] {
+            let Err(err) = AvroCodecFactory.build(&options(&format!(
+                "registry_url \"http://localhost:1\"\nregistry_kind \"glue\"\n{key}\n"
+            ))) else {
+                panic!("{key} does not apply to glue");
+            };
+            assert_eq!(err.category(), "configuration");
+            assert!(err.message().contains("SigV4"), "got: {err}");
+        }
+
+        let err = require_aws_keys(|key| (key == "AWS_ACCESS_KEY_ID").then(|| "ak".to_string()))
+            .expect_err("no secret key");
+        assert_eq!(err.category(), "configuration");
+        assert!(
+            err.message().contains("AWS_SECRET_ACCESS_KEY"),
+            "got: {err}"
+        );
+        require_aws_keys(|_| Some("set".to_string())).expect("both keys set");
+    }
+
+    #[test]
+    fn a_codec_debug_print_hides_the_registry_password() {
+        let codec = AvroCodec::new().schema_registry(
+            SchemaRegistryConfig::confluent("http://localhost:1").with_auth(RegistryAuth::Basic {
+                username: "u".to_string(),
+                password: "hunter2".to_string(),
+            }),
+        );
+        let shown = format!("{codec:?}");
+        assert!(!shown.contains("hunter2"), "password leaked: {shown}");
+        assert!(shown.contains("[REDACTED]"), "got: {shown}");
     }
 
     #[test]

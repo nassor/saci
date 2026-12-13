@@ -108,7 +108,7 @@ exactly one. Fill one in with
 | `workflow` | the graph: `codec` nodes, `schema` nodes, sources, `operator`/`wasm`/`plugin` processors, sinks, links, `dlq`, `schema_evolution`, and optional per-workflow `run`; see [Workflows and links](@/service/config/workflows.md) | required |
 | `store` | standalone persistence, a `store "redb"` block; see [Run modes and persistence](@/service/config/run-modes.md) | none |
 | `encryption` | keyring and default AEAD algorithm for encrypted codecs and nodes; see [Encryption and TLS](@/service/config/encryption.md) | none |
-| `http` | the control-plane address, `enabled`, and `control`; see [Logs, metrics and traces](@/service/operate/observability.md) and [Workflow lifecycle](@/service/operate/workflows.md) | `bind="0.0.0.0:8080"`, control on |
+| `http` | the control-plane address, `enabled`, `control`, and `reload_body` (accept a configuration in a reload body); see [Logs, metrics and traces](@/service/operate/observability.md) and [Workflow lifecycle](@/service/operate/workflows.md) | `bind="0.0.0.0:8080"`, control on, reload body off |
 | `observability` | log format and level, sampling, OTLP export, the in-process capture behind the dashboard; see [Logs, metrics and traces](@/service/operate/observability.md) | pretty at `error`, capture on |
 | `flow_control` | adaptive admission pacing and chunk sizing for every source; see [Flow control](@/service/operate/flow-control.md) | on, at hard-coded defaults |
 | `heal` | connector self-healing for every source and sink; see [Self-healing](@/service/operate/self-healing.md) | on, at defaults |
