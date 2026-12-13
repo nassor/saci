@@ -3,7 +3,7 @@
 `saci` and `saci-macros` share one version. The release process is in `AGENTS.md`, under
 "Releases".
 
-## Unreleased
+## 0.4.0 - 2026-12-13
 
 ### Added
 
