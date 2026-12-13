@@ -1647,13 +1647,25 @@ impl MatrixTls {
         )
     }
 
+    /// The client `tls` block. `with_platform_roots` adds `use_platform_roots
+    /// #false` and, with `server_name`, `server_name "localhost"`; OTLP refuses
+    /// `server_name`, and its url host is in the certificate already.
     fn client_tls_kdl(&self, indent: &str, with_platform_roots: bool) -> String {
-        let extra = if with_platform_roots {
-            format!(
+        self.client_tls_kdl_with(indent, with_platform_roots, true)
+    }
+
+    fn client_tls_kdl_with(
+        &self,
+        indent: &str,
+        with_platform_roots: bool,
+        server_name: bool,
+    ) -> String {
+        let extra = match (with_platform_roots, server_name) {
+            (true, true) => format!(
                 "\n{indent}    use_platform_roots #false\n{indent}    server_name \"localhost\""
-            )
-        } else {
-            String::new()
+            ),
+            (true, false) => format!("\n{indent}    use_platform_roots #false"),
+            (false, _) => String::new(),
         };
         format!(
             "{indent}tls {{\n\
@@ -3894,7 +3906,9 @@ async fn prepare_sink(
                  \x20       config {{\n            url \"{}\"\n            encoding \"protobuf\"\n{}\n{fields}\n        }}\n    }}",
                 case.sink.name(),
                 probe.url,
-                endpoints.local_tls.client_tls_kdl("            ", true)
+                endpoints
+                    .local_tls
+                    .client_tls_kdl_with("            ", true, false)
             );
             (
                 kdl,
