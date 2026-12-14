@@ -631,6 +631,14 @@ the in-process inspector (`src/inspector/`) with the `/ui` dashboard (`crates/sa
   optimization history or task references; no mermaid, ASCII art or tables as diagrams, use SVG;
   no AI writing patterns.
 
+## Pull requests
+
+Every change reaches `main` through a pull request, never a direct push, release commits
+included. Work on a branch, push it, and open the PR with `gh pr create --base main`. The `docs`
+workflow (`.github/workflows/docs.yml`) builds the Zola site on pull requests, and `ci.yml` runs
+the gates; a direct push to `main` skips that check and lands a broken docs build there. Merge
+only once both workflows pass on the PR (`gh pr checks <pr> --watch`).
+
 ## Releases
 
 `saci` and `saci-macros` publish to crates.io together under one version, and `CHANGELOG.md` at
@@ -659,9 +667,10 @@ Cutting release `X.Y.Z`:
    `cargo publish -p saci-macros -p saci --dry-run --allow-dirty`. The dry run must print no
    `unused dependency` warning; an `ignoring example` warning is expected for each example outside
    `crates/saci/`.
-5. Commit only the release files as `chore: release X.Y.Z`, tag it `vX.Y.Z` (always the `v`
-   prefix), and push `main` and the tag without force.
-6. Wait for CI on the pushed commit to pass: `gh run list --commit <sha>`, then
+5. Commit only the release files as `chore: release X.Y.Z` on a `release/X.Y.Z` branch, push it
+   and open a pull request against `main`. Merge it once its checks pass, then tag the merged
+   commit on `main` `vX.Y.Z` (always the `v` prefix) and push the tag without force.
+6. Wait for CI on the tagged commit to pass: `gh run list --commit <sha>`, then
    `gh run watch <id> --exit-status`. A failure stops the release.
 7. Publish from the tagged commit: `cargo publish -p saci-macros -p saci`. Cargo publishes
    `saci-macros` first and waits for the index before `saci`. With a dirty tree, publish from
