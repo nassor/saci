@@ -439,6 +439,29 @@ impl Harness {
         *self.stats[index].write().await = WorkflowStats::default();
     }
 
+    /// Poll until workflow `index` publishes a pass, or fail. After
+    /// [`Self::forget_stats`], that pass is one that ended after the call.
+    async fn await_pass(&self, index: usize) {
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        let mut last = serde_json::Value::Null;
+        while Instant::now() < deadline {
+            last = self
+                .get("/status")
+                .await
+                .json()
+                .await
+                .expect("status is JSON");
+            if last["standalone"][index]["iterations"]
+                .as_u64()
+                .is_some_and(|passes| passes >= 1)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("workflow {index} never finished a pass; last status: {last}");
+    }
+
     fn stop(self) {
         self.cancel.cancel();
     }
@@ -843,16 +866,40 @@ async fn a_channel_workflow_is_restartable_and_supports_rebuild_verbs() {
             assert!(drain_after["runs"].as_u64().unwrap_or(0) >= 3);
 
             // `drain` is a standalone run: it reads its source until it reports EOF or the
-            // workflow is stopped, and writes what it read when that pass ends. So the rows
-            // the rebuilt `bridged` run sends reach the file when it finishes and `drain`
-            // sees EOF, not when they arrive.
+            // workflow is stopped, and writes what it read when that pass ends. So the rows a
+            // `bridged` run sends reach the file when it finishes and `drain` sees EOF, not
+            // when they arrive.
             //
-            // Both restarted halves are alive here and the old runs are gone. Forget what
-            // the old `bridged` run published, wait for the new run to move its three rows
-            // into the channel, then stop it: its sink closing is what ends `drain`'s pass.
+            // The service restart stops the two halves in no fixed order, so the old `drain`
+            // run can take the rebuilt `bridged` run's channel and write its rows before it
+            // stops. A `bridged` run reads its file once, so nothing would then be left for
+            // the rebuilt `drain` run. Settle that first: stop `bridged`, then wait for a
+            // `drain` pass that ended after the stop, which has written whatever the rebuilt
+            // `bridged` run sent.
+            let response = harness.post("/api/workflows/bridged/stop").await;
+            assert!(
+                matches!(response.status().as_u16(), 200 | 202),
+                "stop is accepted: {}",
+                response.status()
+            );
+            harness.await_state("bridged", &["stopped"]).await;
+            harness.forget_stats(1).await;
+            harness.await_pass(1).await;
+
+            // A `bridged` run started now exists only beside the rebuilt `drain` run, so its
+            // rows reach the file through that run or not at all. Forget what the stopped
+            // run published, wait for the new run to move its three rows into the channel,
+            // then stop it: its sink closing is what ends `drain`'s pass.
             let before = std::fs::read_to_string(&output).unwrap_or_default();
             let delivered_before = before.lines().filter(|l| l.starts_with("1,")).count();
             harness.forget_stats(0).await;
+            let response = harness.post("/api/workflows/bridged/start").await;
+            assert!(
+                matches!(response.status().as_u16(), 200 | 202),
+                "start is accepted: {}",
+                response.status()
+            );
+            harness.await_state("bridged", &["running"]).await;
             harness.await_rows(3).await;
 
             let response = harness.post("/api/workflows/bridged/stop").await;
@@ -871,7 +918,7 @@ async fn a_channel_workflow_is_restartable_and_supports_rebuild_verbs() {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "the rebuilt bridge delivered nothing after the dual restart; output:\n{text}"
+                    "the drain rebuilt by the dual restart delivered nothing; output:\n{text}"
                 );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
