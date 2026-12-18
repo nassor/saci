@@ -798,8 +798,10 @@ The cases are split into 324 `#[ignore]`d tests, one per `{source, processor, fo
 named `live::<source>::<processor>::<format>` and each running its source against all 17 sinks,
 plus `live::maximal::workflow`. The `live_slices!` macro generates them from three hand-written
 lists. nextest runs every test in its own process, so the slices run in parallel and a slice
-starts no container: `cargo xtask matrix` (`xtask/src/matrix.rs`) generates an ephemeral CA +
-server + client TLS bundle (via `mariadb:11.8`'s `openssl`), starts Kafka, NATS (mTLS),
+starts no container: `cargo xtask matrix` (`xtask/src/matrix.rs`) pulls every image the host
+lacks, retrying a failed pull up to five times (`IMAGES` lists them; a new service's image goes
+there too), generates an ephemeral CA + server + client TLS bundle (via `mariadb:11.8`'s
+`openssl`), starts Kafka, NATS (mTLS),
 PostgreSQL (mTLS), RustFS, ClickHouse, MariaDB (TLS) and MySQL (TLS), creates the run's S3 bucket,
 and runs `cargo nextest run --profile matrix --run-ignored all` with the endpoints in
 `SACI_MATRIX_*` variables and the client TLS paths in `SACI_MATRIX_TLS_CA_FILE`,

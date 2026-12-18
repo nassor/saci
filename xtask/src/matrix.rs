@@ -13,7 +13,9 @@
 //! 1. Without `--archive-file`, build the two processor fixtures: the
 //!    `saci-processor-smoketest` component and the `saci-plugin-smoketest`
 //!    cdylib. An archive built with `--profile matrix` carries both.
-//! 2. Generate an ephemeral CA + server + client TLS bundle once using
+//! 2. Pull every image the run starts that the host does not hold yet,
+//!    retrying each a few times, since a registry answers the odd pull with a
+//!    `5xx`. Generate an ephemeral CA + server + client TLS bundle once using
 //!    `mariadb:11.8`'s `openssl` binary and start Kafka, NATS (TLS+mTLS),
 //!    PostgreSQL (TLS+mTLS), RustFS, ClickHouse, MariaDB (TLS) and MySQL (TLS)
 //!    all at once, each published on a loopback port, then create the run's S3
@@ -31,9 +33,9 @@
 //!    or not. A run killed with Ctrl-C leaves containers running; each carries
 //!    the `saci.matrix` label, which `docker ps --filter label=saci.matrix` lists.
 //!
-//! Exit codes: 10 docker not found, 11 a container did not start or publish
-//! its port, 12 the S3 bucket was never created. Any other failure exits with
-//! the failing tool's own code, nextest's included.
+//! Exit codes: 10 docker not found, 11 an image did not pull or a container
+//! did not start or publish its port, 12 the S3 bucket was never created. Any
+//! other failure exits with the failing tool's own code, nextest's included.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -67,6 +69,31 @@ const S3_SECRET_ACCESS_KEY: &str = "sacisecretkey";
 
 /// How long RustFS may take to accept the signed CreateBucket.
 const BUCKET_BUDGET: Duration = Duration::from_secs(180);
+
+const KAFKA_IMAGE: &str = "apache/kafka:3.9.0";
+const NATS_IMAGE: &str = "nats:2.11-alpine";
+const POSTGRES_IMAGE: &str = "postgres:18-alpine";
+const S3_IMAGE: &str = "rustfs/rustfs:1.0.0-rc.3";
+const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:24.8-alpine";
+/// The MariaDB server, and the `openssl` the TLS bundle is generated with.
+const MARIADB_IMAGE: &str = "mariadb:11.8";
+const MYSQL_IMAGE: &str = "mysql:8.4";
+
+/// Every image the run starts, pulled before any container.
+const IMAGES: [&str; 7] = [
+    KAFKA_IMAGE,
+    NATS_IMAGE,
+    POSTGRES_IMAGE,
+    S3_IMAGE,
+    CLICKHOUSE_IMAGE,
+    MARIADB_IMAGE,
+    MYSQL_IMAGE,
+];
+
+/// Pulls of one image before the run gives up on it.
+const PULL_ATTEMPTS: u32 = 5;
+/// The wait after the first failed pull, doubled after each further one.
+const PULL_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Run the matrix.
 pub fn run(args: &[String]) -> Result<()> {
@@ -208,7 +235,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
                     ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
                     ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
                 ]),
-                &["apache/kafka:3.9.0"],
+                &[KAFKA_IMAGE],
             ),
         },
         Service {
@@ -217,7 +244,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
             host_port: None,
             needs_tls: true,
             args: vec![
-                "nats:2.11-alpine".to_owned(),
+                NATS_IMAGE.to_owned(),
                 "-js".to_owned(),
                 "-sd".to_owned(),
                 "/tmp/nats".to_owned(),
@@ -240,7 +267,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
                 postgres_password,
                 "--entrypoint".to_owned(),
                 "sh".to_owned(),
-                "postgres:18-alpine".to_owned(),
+                POSTGRES_IMAGE.to_owned(),
                 "-c".to_owned(),
                 pg_tls_cmd,
             ],
@@ -257,7 +284,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
                     ("RUSTFS_ADDRESS", "0.0.0.0:9000"),
                     ("RUSTFS_CONSOLE_ENABLE", "false"),
                 ]),
-                &["rustfs/rustfs:1.0.0-rc.3"],
+                &[S3_IMAGE],
             ),
         },
         Service {
@@ -272,7 +299,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
             // password.
             args: with(
                 env(&[("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")]),
-                &["clickhouse/clickhouse-server:24.8-alpine"],
+                &[CLICKHOUSE_IMAGE],
             ),
         },
         Service {
@@ -288,7 +315,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
                     ("MARIADB_DATABASE", "saci"),
                 ]),
                 &[
-                    "mariadb:11.8",
+                    MARIADB_IMAGE,
                     "--max-connections=1000",
                     &format!("--ssl-ca={CONTAINER_TLS_DIR}/ca.crt"),
                     &format!("--ssl-cert={CONTAINER_TLS_DIR}/server.crt"),
@@ -308,7 +335,7 @@ fn services() -> Result<[Service; 7], std::io::Error> {
                     ("MYSQL_DATABASE", "saci"),
                 ]),
                 &[
-                    "mysql:8.4",
+                    MYSQL_IMAGE,
                     "--max-connections=1000",
                     &format!("--ssl-ca={CONTAINER_TLS_DIR}/ca.crt"),
                     &format!("--ssl-cert={CONTAINER_TLS_DIR}/server.crt"),
@@ -372,7 +399,7 @@ echo "===END==="
             "--rm",
             "--entrypoint",
             "sh",
-            "mariadb:11.8",
+            MARIADB_IMAGE,
             "-c",
             script,
         ])
@@ -381,7 +408,7 @@ echo "===END==="
         return ctx.fail(
             11,
             &[
-                "failed to generate ephemeral TLS certificates in mariadb:11.8",
+                &format!("failed to generate ephemeral TLS certificates in {MARIADB_IMAGE}"),
                 out.trim(),
             ],
         );
@@ -465,6 +492,7 @@ impl Containers<'_> {
     /// Start every service and return the `SACI_MATRIX_*` variables naming
     /// them.
     fn start(&self) -> Result<Vec<(&'static str, String)>> {
+        pull_images(self.ctx)?;
         let bundle = generate_tls_bundle(self.ctx)?;
         *lock(&self.tls_dir) = Some(bundle.dir.clone());
 
@@ -706,6 +734,64 @@ impl Drop for Containers<'_> {
         if let Some(dir) = lock(&self.tls_dir).take() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// Pull every image in [`IMAGES`] the host does not hold yet, concurrently.
+///
+/// A `docker run` pulls a missing image itself but tries once, and a registry
+/// answers the odd pull with a `5xx`; that one answer would fail the run.
+fn pull_images(ctx: &Ctx) -> Result<()> {
+    thread::scope(|scope| {
+        IMAGES
+            .map(|image| scope.spawn(move || pull(ctx, image)))
+            .into_iter()
+            .try_for_each(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(ctx.error(11, &["an image pull thread panicked"])))
+            })
+    })
+}
+
+/// Pull `image` unless the host holds it, retrying a failed pull with a
+/// doubling wait. A held image is left as it is, so a run on a host that
+/// cannot reach the registry still starts.
+fn pull(ctx: &Ctx, image: &str) -> Result<()> {
+    let (held, _) = ctx
+        .cmd("docker")?
+        .args(["image", "inspect", image])
+        .output_merged()?;
+    if held {
+        return Ok(());
+    }
+    let mut wait = PULL_BACKOFF;
+    let mut attempt = 1;
+    loop {
+        let (ok, out) = ctx
+            .cmd("docker")?
+            .args(["pull", "--quiet", image])
+            .output_merged()?;
+        if ok {
+            ctx.log(format!("pulled {image}"));
+            return Ok(());
+        }
+        if attempt == PULL_ATTEMPTS {
+            return ctx.fail(
+                11,
+                &[
+                    &format!("docker pull {image} failed {PULL_ATTEMPTS} times"),
+                    out.trim(),
+                ],
+            );
+        }
+        ctx.log(format!(
+            "docker pull {image} failed (attempt {attempt} of {PULL_ATTEMPTS}), retrying in {wait:?}: {}",
+            out.trim()
+        ));
+        thread::sleep(wait);
+        wait *= 2;
+        attempt += 1;
     }
 }
 
