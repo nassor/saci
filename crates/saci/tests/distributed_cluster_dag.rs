@@ -5055,11 +5055,13 @@ async fn sender_crash_mid_shuffle_rereads_without_loss() {
 
 /// The leader stops while the cluster works through 30 registered batches:
 /// the survivors elect a new leader and finish every batch, and the replica
-/// holds every batch's claim as completed and nothing poisoned. The lease
-/// outlasts the election, so a claim in flight on a survivor when the leader
-/// stops retries its writes until the new leader answers rather than waiting
-/// out the lease. A batch the stopped leader itself ran but never acknowledged
-/// waits out its lease and runs again on a survivor.
+/// holds a completed claim for every batch, no live lease and nothing
+/// poisoned. The lease outlasts the election, so a claim in flight on a
+/// survivor when the leader stops retries its writes until the new leader
+/// answers rather than waiting out the lease. A batch the stopped leader
+/// itself ran but never acknowledged waits out its lease and runs again on a
+/// survivor under a new claim; the expired claim stays in the replica as
+/// `Pending`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_stop_mid_registered_batches_completes_every_batch() {
     use saci::distributed::consensus::state_machine::dump_state;
@@ -5131,8 +5133,10 @@ async fn leader_stop_mid_registered_batches_completes_every_batch() {
         .await;
         // A batch the stopped leader ran but never acknowledged has run, yet
         // its claim stays open until the lease runs out and a survivor runs
-        // it again: wait for the survivors' replicas to commit every batch's
-        // claim as completed, not for the processors' counters.
+        // it again: wait for the survivors' replicas to commit a completed
+        // claim for every batch and hold no live lease, not for the
+        // processors' counters. A claim that expired or was released stays
+        // behind as `Pending` beside the claim that completed its batch.
         let all_completed = |c: &ClusterController| {
             let Ok((batches, claims, _, _, _)) = c.store().dump_state() else {
                 return false;
@@ -5147,7 +5151,7 @@ async fn leader_stop_mid_registered_batches_completes_every_batch() {
                 && completed == ids
                 && claims
                     .iter()
-                    .all(|(_, claim)| claim.status == ClaimStatus::Completed)
+                    .all(|(_, claim)| claim.status != ClaimStatus::Claimed)
         };
         wait_until(
             "every batch's claim completed",
@@ -5194,12 +5198,16 @@ async fn leader_stop_mid_registered_batches_completes_every_batch() {
         let (batches, claims, _, _, _) = dump_state(&db).expect("read the replica");
         let ids: BTreeSet<u64> = batches.iter().map(|b| b.batch_id).collect();
         assert_eq!(ids, (0..BATCHES).collect::<BTreeSet<u64>>(), "node {id}");
-        let open: Vec<_> = claims
+        let held: Vec<_> = claims
             .iter()
-            .filter(|(_, c)| c.status != ClaimStatus::Completed)
+            .filter(|(_, c)| c.status == ClaimStatus::Claimed)
             .collect();
-        assert!(open.is_empty(), "node {id}: claims not completed: {open:?}");
-        let completed: BTreeSet<u64> = claims.iter().map(|(_, c)| c.batch_id).collect();
+        assert!(held.is_empty(), "node {id}: claims still leased: {held:?}");
+        let completed: BTreeSet<u64> = claims
+            .iter()
+            .filter(|(_, c)| c.status == ClaimStatus::Completed)
+            .map(|(_, c)| c.batch_id)
+            .collect();
         assert_eq!(completed, ids, "node {id}: a batch has no completed claim");
     }
 }
